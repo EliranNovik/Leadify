@@ -10,6 +10,153 @@ export interface ContactInfo {
   isMain: boolean;
 }
 
+export type ContactEmailSearchHit = {
+  id: number;
+  name: string;
+  email: string;
+  leadNumber?: string | null;
+};
+
+/** Escape text for PostgREST `.or()` / `.ilike` filter values. */
+function escapeIlikePattern(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[%_,.()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatLeadNumberLabel(raw: string | null | undefined): string | null {
+  const value = String(raw || '').trim();
+  return value || null;
+}
+
+/**
+ * Search all CRM contacts (leads_contact) by name or email for compose To / Cc.
+ * Only returns rows that have a usable email address.
+ */
+export async function searchContactsWithEmail(
+  query: string,
+  opts?: { limit?: number; excludeEmails?: string[] },
+): Promise<ContactEmailSearchHit[]> {
+  const cleaned = escapeIlikePattern(query);
+  if (cleaned.length < 1) return [];
+
+  const limit = Math.max(1, Math.min(opts?.limit ?? 10, 25));
+  const exclude = new Set(
+    (opts?.excludeEmails || []).map((email) => String(email || '').trim().toLowerCase()).filter(Boolean),
+  );
+  const pattern = `%${cleaned}%`;
+
+  const { data, error } = await supabase
+    .from('leads_contact')
+    .select(
+      'id, name, email, newlead_id, lead_leadcontact(contact_id, newlead_id, lead_id, main)',
+    )
+    .not('email', 'is', null)
+    .neq('email', '')
+    .or(`name.ilike.${pattern},email.ilike.${pattern}`)
+    .order('name', { ascending: true })
+    .limit(Math.min(60, limit * 4));
+
+  if (error) {
+    console.error('Error searching contacts by email/name:', error);
+    return [];
+  }
+
+  type LinkRow = {
+    contactId: number;
+    newLeadId: string | null;
+    legacyLeadId: string | null;
+    email: string;
+    name: string;
+  };
+
+  const candidates: LinkRow[] = [];
+  const seenEmail = new Set<string>();
+  const newLeadIds = new Set<string>();
+  const legacyLeadIds = new Set<string>();
+
+  for (const row of data || []) {
+    const email = String(row?.email || '').trim();
+    if (!email || !email.includes('@')) continue;
+    const key = email.toLowerCase();
+    if (exclude.has(key) || seenEmail.has(key)) continue;
+    seenEmail.add(key);
+
+    const links = Array.isArray(row.lead_leadcontact)
+      ? row.lead_leadcontact
+      : row.lead_leadcontact
+        ? [row.lead_leadcontact]
+        : [];
+    const preferred =
+      links.find((link: any) => link?.main === true || link?.main === 'true' || link?.main === 't') ||
+      links[0] ||
+      null;
+
+    const newLeadId = String(
+      preferred?.newlead_id || row?.newlead_id || '',
+    ).trim() || null;
+    const legacyLeadId = String(preferred?.lead_id || '').trim() || null;
+    if (newLeadId) newLeadIds.add(newLeadId);
+    if (legacyLeadId) legacyLeadIds.add(legacyLeadId);
+
+    candidates.push({
+      contactId: Number(row.id),
+      newLeadId,
+      legacyLeadId,
+      email,
+      name: String(row?.name || '').trim() || email,
+    });
+    if (candidates.length >= limit) break;
+  }
+
+  const leadNumberByNewId = new Map<string, string>();
+  const leadNumberByLegacyId = new Map<string, string>();
+
+  await Promise.all([
+    newLeadIds.size
+      ? supabase
+          .from('leads')
+          .select('id, lead_number')
+          .in('id', [...newLeadIds])
+          .then(({ data: leads }) => {
+            for (const lead of leads || []) {
+              const id = String(lead?.id || '').trim();
+              const number = formatLeadNumberLabel(lead?.lead_number);
+              if (id && number) leadNumberByNewId.set(id, number);
+            }
+          })
+      : Promise.resolve(),
+    legacyLeadIds.size
+      ? supabase
+          .from('leads_lead')
+          .select('id, lead_number')
+          .in('id', [...legacyLeadIds])
+          .then(({ data: leads }) => {
+            for (const lead of leads || []) {
+              const id = String(lead?.id || '').trim();
+              const number = formatLeadNumberLabel(lead?.lead_number);
+              if (id && number) leadNumberByLegacyId.set(id, number);
+            }
+          })
+      : Promise.resolve(),
+  ]);
+
+  return candidates.map((row) => {
+    const leadNumber =
+      (row.newLeadId && leadNumberByNewId.get(row.newLeadId)) ||
+      (row.legacyLeadId && leadNumberByLegacyId.get(row.legacyLeadId)) ||
+      null;
+    return {
+      id: row.contactId,
+      name: row.name,
+      email: row.email,
+      leadNumber,
+    };
+  });
+}
+
 /**
  * Fetches all contacts for a lead from leads_contact and lead_leadcontact tables
  * @param leadId - The lead ID (UUID for new leads, numeric string for legacy)

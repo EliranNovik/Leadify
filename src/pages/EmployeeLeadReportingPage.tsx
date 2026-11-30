@@ -33,6 +33,7 @@ import {
   enrichAllocationLeadDisplayMeta,
   formatAllocationPercent,
   formatAllocationWorkedDuration,
+  isAllocationDisplayTotalComplete,
   formatLeadAllocationMissingDayMenuLabel,
   formatLeadAllocationMissingDayTabLabel,
   getJerusalemTodayIsoDate,
@@ -866,7 +867,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
   /*
    * Over 100% is blocked rather than rescaled: a day that adds up to 160% cannot be saved as what
    * the person meant, and quietly scaling it down submits numbers they never chose. Under 100% is
-   * still balanced up on save, which takes nothing away from them.
+   * saved exactly as entered — no balance-up on save.
    * Handling on its own still uses the lead total, so a lead-only day reads the same as before.
    */
   const overAllocatedBy =
@@ -879,12 +880,12 @@ const EmployeeLeadReportingPage: React.FC = () => {
     ? null
     : isOverAllocated
       ? `This day is ${dayTotalLabel}%. Take off ${formatAllocationPercent(overAllocatedBy)}% to save.`
-      : Math.abs(grandTotal - 100) <= 0.01
+      : isAllocationDisplayTotalComplete(grandTotal)
         ? 'This day is 100%. Ready to save.'
         : grandTotal > 0.01
-          ? `This day is ${dayTotalLabel}%. Saving will fill it to 100%.`
+          ? `This day is ${dayTotalLabel}%. Ready to save as entered.`
           : 'Nothing allocated yet.';
-  // Save is allowed whenever something is allocated; save itself normalizes to 100% + 10/30 other-work cap.
+  // Save is allowed whenever something is allocated and the day is not over 100%.
   const canSave = handlingSelected
     ? includedRows.length > 0 || Number(otherWorkPercent) > 0 || effortItems.length > 0
     : effortItems.length > 0;
@@ -1157,7 +1158,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
         const normalizedIncluded = normalized.rows.filter((row) => row.included);
         if (!isDailyAllocationValid(normalizedIncluded, normalized.otherWorkPercent, effectiveOtherMax)) {
           toast.error(
-            `Could not balance to 100% with other work capped at ${effectiveOtherMax}%. Adjust leads and try again.`,
+            `Allocation must be at most 100%, with other work capped at ${effectiveOtherMax}%. Adjust and try again.`,
           );
           return;
         }
@@ -1223,9 +1224,16 @@ const EmployeeLeadReportingPage: React.FC = () => {
           ...effortItems.map((item) => item.percent),
         ]);
         const scaledOther = scaled[leadRows.length] ?? 0;
+        const scaledSum = scaled.reduce((sum, value) => sum + value, 0);
+        if (scaledSum > 100.01) {
+          toast.error(
+            `Your day adds up to ${formatAllocationPercent(scaledSum)}%. You can allocate at most 100%.`,
+          );
+          return;
+        }
         if (handlingSelected && scaledOther > effectiveOtherMax + 0.01) {
           toast.error(
-            `Could not balance to 100% with other work capped at ${effectiveOtherMax}%. Adjust the split and try again.`,
+            `Other work is capped at ${effectiveOtherMax}%. Adjust the split and try again.`,
           );
           return;
         }
@@ -1425,6 +1433,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
         nextOther,
         violation.key,
         violation.maxAllowedPercent,
+        effortTotal,
       );
       nextRows = result.rows;
       nextOther = result.otherWorkPercent;
@@ -1791,6 +1800,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
                 otherWorkPercent,
                 leadKey,
                 maxAllowedPercent,
+                effortTotal,
               );
               setRows(result.rows);
               setOtherWorkPercent(result.otherWorkPercent);
@@ -1811,16 +1821,29 @@ const EmployeeLeadReportingPage: React.FC = () => {
             meetingsByEffort={meetingsByEffort}
             onDraftChange={(effortId, patch) => {
               if (isAllocationLocked) return;
-              setEffortDrafts((current) => ({
-                ...current,
-                [effortId]: {
-                  percent: current[effortId]?.percent ?? 0,
-                  departmentIds: current[effortId]?.departmentIds ?? [],
-                  firms: current[effortId]?.firms ?? [],
-                  leads: current[effortId]?.leads ?? [],
-                  ...patch,
-                },
-              }));
+              setEffortDrafts((current) => {
+                const previous = current[effortId];
+                const previousPercent = Number(previous?.percent || 0);
+                const requestedPercent =
+                  patch.percent != null ? Number(patch.percent) || 0 : previousPercent;
+                const othersTotal = Math.max(0, grandTotal - previousPercent);
+                const room = Math.max(0, 100 - othersTotal);
+                const nextPercent =
+                  patch.percent != null
+                    ? Math.max(0, Math.min(room, requestedPercent))
+                    : previousPercent;
+                return {
+                  ...current,
+                  [effortId]: {
+                    percent: nextPercent,
+                    departmentIds: previous?.departmentIds ?? [],
+                    firms: previous?.firms ?? [],
+                    leads: previous?.leads ?? [],
+                    ...patch,
+                    ...(patch.percent != null ? { percent: nextPercent } : null),
+                  },
+                };
+              });
             }}
           />
 

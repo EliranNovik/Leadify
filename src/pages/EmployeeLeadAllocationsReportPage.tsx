@@ -27,7 +27,7 @@ import {
 } from '../components/reports/ReportSortableTh';
 import {
   allocationEmployeeDateKey,
-  allocationPercentToWorkedMs,
+  allocationPercentToWorkedMsForDay,
   buildClientRouteFromAllocationRow,
   compareWorkedHoursToMin,
   buildAllocationClockInMsByEmployeeDate,
@@ -269,8 +269,9 @@ function rowSortMetrics(
   dayWorkedMs: number,
   salaryHourRateNis: number | null,
   budgetStatus: AllocationLeadBudgetStatus | null,
+  dayTotalPercent: number,
 ): { time: number; cost: number | null; max: number | null } {
-  const time = allocationPercentToWorkedMs(dayWorkedMs, row.percent);
+  const time = allocationPercentToWorkedMsForDay(dayWorkedMs, row.percent, dayTotalPercent);
   return {
     time,
     cost: workedMsAtHourlyRateToCostNis(time, salaryHourRateNis),
@@ -285,6 +286,7 @@ function sortAllocationRows(
   budgetByLeadKey: Map<string, AllocationLeadBudgetStatus>,
   sortKey: AllocationNumericSortKey | null,
   sortDir: ReportSortDir,
+  dayTotalPercent: number,
 ): AllocationReportRow[] {
   if (!sortKey) {
     return [...rows].sort((a, b) => {
@@ -301,12 +303,14 @@ function sortAllocationRows(
       dayWorkedMs,
       salaryHourRateNis,
       aKey ? budgetByLeadKey.get(aKey) ?? null : null,
+      dayTotalPercent,
     );
     const bMetrics = rowSortMetrics(
       b,
       dayWorkedMs,
       salaryHourRateNis,
       bKey ? budgetByLeadKey.get(bKey) ?? null : null,
+      dayTotalPercent,
     );
     return compareNullableNumbers(aMetrics[sortKey], bMetrics[sortKey], sortDir);
   });
@@ -402,14 +406,16 @@ function ReportTotalsBar({
           onClick={onMissingReportingClick}
         />
         <GradientSummaryCard
-          label="Total worked"
+          label="Total clocked"
           value={formatAllocationWorkedDuration(totals.totalWorkedMs)}
+          hint="Clock-in hours in range"
           icon={ClockIcon}
           gradientClassName={REPORT_SUMMARY_GRADIENTS[3]}
         />
         <GradientSummaryCard
-          label="Total cost"
+          label="Allocated cost"
           value={formatAllocationCostNis(totals.totalCostNis)}
+          hint="From reported shares of clocked time"
           icon={BanknotesIcon}
           gradientClassName={REPORT_SUMMARY_GRADIENTS[1]}
         />
@@ -774,12 +780,23 @@ function allocationRowKey(row: AllocationReportRow): string {
 }
 
 /** Sum of lead-row costs across all days: each row’s allocated hours × salary hourly rate. */
-function sumEmployeeAllocationRowCostsNis(group: EmployeeAllocationGroup): number | null {
+function sumEmployeeAllocationRowCostsNis(
+  group: EmployeeAllocationGroup,
+  effortPercentByEmployeeDate?: Map<string, number>,
+): number | null {
   if (group.salaryHourRateNis == null) return null;
   let total = 0;
   for (const day of group.days) {
+    const handlingPercent = day.rows.reduce((sum, row) => sum + (Number(row.percent) || 0), 0);
+    const dayKey = allocationEmployeeDateKey(group.employeeId, day.workDate);
+    const dayTotalPercent =
+      handlingPercent + (effortPercentByEmployeeDate?.get(dayKey) || 0);
     for (const row of day.rows) {
-      const workedMs = allocationPercentToWorkedMs(day.totalWorkedMs, row.percent);
+      const workedMs = allocationPercentToWorkedMsForDay(
+        day.totalWorkedMs,
+        row.percent,
+        dayTotalPercent,
+      );
       const rowCost = workedMsAtHourlyRateToCostNis(workedMs, group.salaryHourRateNis);
       if (rowCost != null) total += rowCost;
     }
@@ -790,6 +807,7 @@ function sumEmployeeAllocationRowCostsNis(group: EmployeeAllocationGroup): numbe
 type AllocationReportRowCardProps = {
   row: AllocationReportRow;
   totalWorkedMs: number;
+  dayTotalPercent: number;
   salaryHourRateNis: number | null;
   budgetStatus: AllocationLeadBudgetStatus | null;
   effortsLabel: string;
@@ -800,13 +818,14 @@ type AllocationReportRowCardProps = {
 function AllocationReportTableRow({
   row,
   totalWorkedMs,
+  dayTotalPercent,
   salaryHourRateNis,
   budgetStatus,
   effortsLabel,
   onOpenBudgetHistory,
   onReviewRequest,
 }: AllocationReportRowCardProps) {
-  const workedMs = allocationPercentToWorkedMs(totalWorkedMs, row.percent);
+  const workedMs = allocationPercentToWorkedMsForDay(totalWorkedMs, row.percent, dayTotalPercent);
   const rowCostNis = workedMsAtHourlyRateToCostNis(workedMs, salaryHourRateNis);
   const pending = budgetStatus?.budgetRequests.filter((r) => r.status === 'pending') ?? [];
   const overBudget = Boolean(budgetStatus?.exceedsCap);
@@ -913,6 +932,8 @@ type EmployeeAllocationSectionProps = {
   onSendOvertime: (dateKey: string) => void;
   subEffortNames: Map<number, string>;
   clockedIn: boolean;
+  /** Area-effort shares by employee+date, so day % includes Handling + other areas. */
+  effortPercentByEmployeeDate: Map<string, number>;
 };
 
 function EmployeeAllocationSection({
@@ -928,9 +949,11 @@ function EmployeeAllocationSection({
   onSendOvertime,
   subEffortNames,
   clockedIn,
+  effortPercentByEmployeeDate,
 }: EmployeeAllocationSectionProps) {
-  const totalCostNis = sumEmployeeAllocationRowCostsNis(group);
-  const showDayBreaks = multiDay && group.days.length > 1;
+  const totalCostNis = sumEmployeeAllocationRowCostsNis(group, effortPercentByEmployeeDate);
+  // Always show the day strip so allocated-% (and over-100%) is visible even for a single day.
+  const showDayBreaks = true;
 
   return (
     <section className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-gray-100">
@@ -983,6 +1006,14 @@ function EmployeeAllocationSection({
           </thead>
           <tbody>
             {group.days.map((day) => {
+              const handlingPercent = day.rows.reduce(
+                (sum, row) => sum + (Number(row.percent) || 0),
+                0,
+              );
+              const dayKey = allocationEmployeeDateKey(group.employeeId, day.workDate);
+              const effortPercent = effortPercentByEmployeeDate.get(dayKey) || 0;
+              const dayAllocatedPercent = handlingPercent + effortPercent;
+              const dayOverAllocated = Math.round(dayAllocatedPercent) > 100;
               const sortedRows = sortAllocationRows(
                 day.rows,
                 day.totalWorkedMs,
@@ -990,6 +1021,7 @@ function EmployeeAllocationSection({
                 budgetByLeadKey,
                 sortKey,
                 sortDir,
+                dayAllocatedPercent,
               );
               return (
                 <React.Fragment key={day.workDate}>
@@ -1001,7 +1033,24 @@ function EmployeeAllocationSection({
                             {formatAllocationGroupDateLabel(day.workDate)}
                           </span>
                           <span className="font-medium normal-case tracking-normal text-gray-500">
-                            {formatAllocationWorkedDuration(day.totalWorkedMs)} worked
+                            {day.totalWorkedMs > 0
+                              ? `${formatAllocationWorkedDuration(day.totalWorkedMs)} worked`
+                              : 'No clock-in'}
+                          </span>
+                          <span
+                            className={`font-semibold normal-case tracking-normal tabular-nums ${
+                              dayOverAllocated ? 'text-rose-600' : 'text-gray-500'
+                            }`}
+                            title={
+                              dayOverAllocated
+                                ? 'Handling + other areas add up to more than 100%'
+                                : effortPercent > 0
+                                  ? `Handling ${formatAllocationPercent(handlingPercent)}% · other areas ${formatAllocationPercent(effortPercent)}%`
+                                  : 'Sum of allocated shares for this day (Handling + other areas)'
+                            }
+                          >
+                            {formatAllocationPercent(dayAllocatedPercent)}% allocated
+                            {dayOverAllocated ? ' · over 100%' : ''}
                           </span>
                           {pendingOvertimeDates.has(day.workDate) ? (
                             <button
@@ -1023,6 +1072,7 @@ function EmployeeAllocationSection({
                         key={allocationRowKey(row)}
                         row={row}
                         totalWorkedMs={day.totalWorkedMs}
+                        dayTotalPercent={dayAllocatedPercent}
                         salaryHourRateNis={group.salaryHourRateNis}
                         budgetStatus={key ? budgetByLeadKey.get(key) ?? null : null}
                         effortsLabel={
@@ -1114,12 +1164,23 @@ function EffortAreaSection({
       return departmentLabel(a.targetDepartmentIds).localeCompare(departmentLabel(b.targetDepartmentIds));
     });
 
+  const dayTotals = new Map<string, number>();
+  for (const row of rows) {
+    const key = allocationEmployeeDateKey(row.employeeId, row.workDate);
+    dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(row.percent) || 0));
+  }
+
   let totalMs = 0;
   let totalCost = 0;
   let hasCost = false;
   for (const row of areaRows) {
-    const dayMs = clockInMsByEmployeeDate.get(allocationEmployeeDateKey(row.employeeId, row.workDate)) ?? 0;
-    const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+    const dayKey = allocationEmployeeDateKey(row.employeeId, row.workDate);
+    const dayMs = clockInMsByEmployeeDate.get(dayKey) ?? 0;
+    const workedMs = allocationPercentToWorkedMsForDay(
+      dayMs,
+      row.percent,
+      dayTotals.get(dayKey) || row.percent,
+    );
     totalMs += workedMs;
     const salary = salaryByEmployee.get(row.employeeId);
     const rate = salary != null ? salaryToHourlyRateNis(salary) : null;
@@ -1171,9 +1232,13 @@ function EffortAreaSection({
             <tbody>
               {areaRows.map((row) => {
                 const effort = effortDisplay(row.effortId, extraEfforts);
-                const dayMs =
-                  clockInMsByEmployeeDate.get(allocationEmployeeDateKey(row.employeeId, row.workDate)) ?? 0;
-                const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+                const dayKey = allocationEmployeeDateKey(row.employeeId, row.workDate);
+                const dayMs = clockInMsByEmployeeDate.get(dayKey) ?? 0;
+                const workedMs = allocationPercentToWorkedMsForDay(
+                  dayMs,
+                  row.percent,
+                  dayTotals.get(dayKey) || row.percent,
+                );
                 const salary = salaryByEmployee.get(row.employeeId);
                 const cost = workedMsAtHourlyRateToCostNis(
                   workedMs,
@@ -1658,6 +1723,26 @@ const EmployeeLeadAllocationsReportPage: React.FC = () => {
     };
   }, [isSuperUser, rows, scoreboardTargets]);
 
+  const dayTotalPercentByEmployeeDate = useMemo(() => {
+    const totals = new Map<string, number>();
+    const add = (employeeId: number, workDate: string, percent: number) => {
+      const key = allocationEmployeeDateKey(employeeId, String(workDate).slice(0, 10));
+      totals.set(key, (totals.get(key) || 0) + (Number(percent) || 0));
+    };
+    for (const row of scopedHandlingRows) add(row.employee_id, row.work_date, row.percent);
+    for (const row of scopedEffortRows) add(row.employeeId, row.workDate, row.percent);
+    return totals;
+  }, [scopedEffortRows, scopedHandlingRows]);
+
+  const effortPercentByEmployeeDate = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const row of scopedEffortRows) {
+      const key = allocationEmployeeDateKey(row.employeeId, row.workDate);
+      totals.set(key, (totals.get(key) || 0) + (Number(row.percent) || 0));
+    }
+    return totals;
+  }, [scopedEffortRows]);
+
   const allocationLines = useMemo(() => {
     const lines: {
       employeeId: number;
@@ -1679,8 +1764,14 @@ const EmployeeLeadAllocationsReportPage: React.FC = () => {
       return [(key && leadForDepartment.get(key)) || combinedGermanAustrian(scoreboardTargets)];
     };
     for (const row of scopedHandlingRows) {
-      const dayMs = clockInMsByEmployeeDate.get(allocationEmployeeDateKey(row.employee_id, row.work_date)) ?? 0;
-      const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+      const workDate = String(row.work_date || '').slice(0, 10);
+      const dayKey = allocationEmployeeDateKey(row.employee_id, workDate);
+      const dayMs = clockInMsByEmployeeDate.get(dayKey) ?? 0;
+      const workedMs = allocationPercentToWorkedMsForDay(
+        dayMs,
+        row.percent,
+        dayTotalPercentByEmployeeDate.get(dayKey) || row.percent,
+      );
       const rate = salaryToHourlyRateNis(avgMonthlySalaryByEmployee.get(row.employee_id));
       lines.push({
         employeeId: row.employee_id,
@@ -1688,14 +1779,19 @@ const EmployeeLeadAllocationsReportPage: React.FC = () => {
         photoUrl: row.employee_photo_url,
         departmentName: row.department_name,
         forDepartments: handlingFor(row),
-        workDate: String(row.work_date || '').slice(0, 10),
+        workDate,
         workedMs,
         costNis: workedMsAtHourlyRateToCostNis(workedMs, rate),
       });
     }
     for (const row of scopedEffortRows) {
-      const dayMs = clockInMsByEmployeeDate.get(allocationEmployeeDateKey(row.employeeId, row.workDate)) ?? 0;
-      const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+      const dayKey = allocationEmployeeDateKey(row.employeeId, row.workDate);
+      const dayMs = clockInMsByEmployeeDate.get(dayKey) ?? 0;
+      const workedMs = allocationPercentToWorkedMsForDay(
+        dayMs,
+        row.percent,
+        dayTotalPercentByEmployeeDate.get(dayKey) || row.percent,
+      );
       const rate = salaryToHourlyRateNis(avgMonthlySalaryByEmployee.get(row.employeeId));
       const names = row.targetDepartmentIds
         .map((id) => departments.find((dept) => dept.id === id)?.name || '')
@@ -1716,6 +1812,7 @@ const EmployeeLeadAllocationsReportPage: React.FC = () => {
   }, [
     avgMonthlySalaryByEmployee,
     clockInMsByEmployeeDate,
+    dayTotalPercentByEmployeeDate,
     departments,
     leadForDepartment,
     leadForReady,
@@ -1911,7 +2008,7 @@ const EmployeeLeadAllocationsReportPage: React.FC = () => {
     for (const group of employeeGroups) {
       uniqueEmployees.add(group.employeeId);
       totalWorkedMs += group.totalWorkedMs;
-      const employeeCost = sumEmployeeAllocationRowCostsNis(group);
+      const employeeCost = sumEmployeeAllocationRowCostsNis(group, effortPercentByEmployeeDate);
       if (employeeCost != null) {
         totalCostNis += employeeCost;
         hasAnyCost = true;
@@ -1934,7 +2031,13 @@ const EmployeeLeadAllocationsReportPage: React.FC = () => {
       totalCostNis: hasAnyCost ? Math.round(totalCostNis * 100) / 100 : null,
       overBudgetLeadCount,
     };
-  }, [employeeGroups, visibleMissingReporting.length, budgetByLeadKey, scopedHandlingRows]);
+  }, [
+    budgetByLeadKey,
+    effortPercentByEmployeeDate,
+    employeeGroups,
+    scopedHandlingRows,
+    visibleMissingReporting.length,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2228,6 +2331,49 @@ const EmployeeLeadAllocationsReportPage: React.FC = () => {
             clockedInIds={clockedInIds}
             onClose={() => setMissingReportingModalOpen(false)}
           />
+
+          {visibleEmployeeGroups.length === 0 ? (
+            <p className="rounded-2xl bg-white px-5 py-10 text-center text-sm text-gray-500 shadow-sm ring-1 ring-gray-100">
+              No handling allocations match these filters.
+            </p>
+          ) : (
+            <div className="space-y-4">
+              {visibleEmployeeGroups.map((group) => (
+                <EmployeeAllocationSection
+                  key={group.employeeId}
+                  group={group}
+                  multiDay={multiDayView}
+                  budgetByLeadKey={budgetByLeadKey}
+                  sortKey={sortKey}
+                  sortDir={sortDir}
+                  onSort={handleSort}
+                  onOpenBudgetHistory={(status, row) =>
+                    setHistoryLead({
+                      label: `#${row.lead_number} · ${row.client_name}`,
+                      status,
+                    })
+                  }
+                  onReviewRequest={setReviewRequest}
+                  pendingOvertimeDates={
+                    new Set(
+                      [...pendingOvertimeByKey.entries()]
+                        .filter(([, pending]) => pending.employeeId === group.employeeId)
+                        .map(([, pending]) => pending.dateKey),
+                    )
+                  }
+                  onSendOvertime={(dateKey) => {
+                    const pending = pendingOvertimeByKey.get(
+                      allocationEmployeeDateKey(group.employeeId, dateKey),
+                    );
+                    if (pending) setOvertimeTarget(pending);
+                  }}
+                  subEffortNames={subEffortNames}
+                  clockedIn={clockedInIds.has(group.employeeId)}
+                  effortPercentByEmployeeDate={effortPercentByEmployeeDate}
+                />
+              ))}
+            </div>
+          )}
           </>
           )}
 

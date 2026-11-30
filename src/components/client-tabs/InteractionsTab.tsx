@@ -128,7 +128,7 @@ import {
 } from '../../lib/mailboxApi';
 import { useMailboxReconnect } from '../../contexts/MailboxReconnectContext';
 import { useAuthContext } from '../../contexts/AuthContext';
-import { fetchLeadContacts } from '../../lib/contactHelpers';
+import { fetchLeadContacts, searchContactsWithEmail } from '../../lib/contactHelpers';
 import type { ContactInfo } from '../../lib/contactHelpers';
 import {
   consumeInteractionsCommunicationPreset,
@@ -2023,12 +2023,18 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   
   // Employee autocomplete state for compose
   const [composeEmployees, setComposeEmployees] = useState<Array<{ email: string; name: string }>>([]);
-  const [composeToSuggestions, setComposeToSuggestions] = useState<Array<{ email: string; name: string }>>([]);
-  const [composeCcSuggestions, setComposeCcSuggestions] = useState<Array<{ email: string; name: string }>>([]);
+  const [composeToSuggestions, setComposeToSuggestions] = useState<
+    Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }>
+  >([]);
+  const [composeCcSuggestions, setComposeCcSuggestions] = useState<
+    Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }>
+  >([]);
   const [showComposeToSuggestions, setShowComposeToSuggestions] = useState(false);
   const [showComposeCcSuggestions, setShowComposeCcSuggestions] = useState(false);
   const composeToSuggestionsRef = useRef<HTMLDivElement>(null);
   const composeCcSuggestionsRef = useRef<HTMLDivElement>(null);
+  const composeRecipientSearchSeqRef = useRef(0);
+  const composeRecipientSearchTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!showCompose) setShowComposeCcField(false);
@@ -2537,18 +2543,153 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     }
   };
 
-  // Search employees locally for compose
-  const searchComposeEmployees = (searchText: string): Array<{ email: string; name: string }> => {
-    if (!searchText || searchText.trim().length < 1) return [];
-    
-    const searchLower = searchText.trim().toLowerCase();
-    return composeEmployees
-      .filter(emp => 
-        emp.name.toLowerCase().includes(searchLower) || 
-        emp.email.toLowerCase().includes(searchLower)
-      )
-      .slice(0, 10); // Limit to 10 results
-  };
+  const getComposeSelectedEmails = useCallback(
+    () => [...composeToRecipients, ...composeCcRecipients],
+    [composeToRecipients, composeCcRecipients],
+  );
+
+  /** Instant local matches (this lead + team) while the DB search catches up. */
+  const searchComposeRecipientsLocal = useCallback(
+    (
+      searchText: string,
+    ): Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }> => {
+      if (!searchText || searchText.trim().length < 1) return [];
+
+      const searchLower = searchText.trim().toLowerCase();
+      const selected = new Set(getComposeSelectedEmails().map((email) => email.toLowerCase()));
+      const matchesQuery = (name: string, email: string) =>
+        name.toLowerCase().includes(searchLower) || email.toLowerCase().includes(searchLower);
+      const currentLeadNumber =
+        client?.lead_number != null ? String(client.lead_number).trim() || null : null;
+
+      const contactResults: Array<{
+        email: string;
+        name: string;
+        kind: 'contact' | 'team';
+        leadNumber?: string | null;
+      }> = [];
+      const seen = new Set<string>();
+
+      const pushContact = (emailRaw: string | null | undefined, nameRaw: string | null | undefined) => {
+        const email = String(emailRaw || '').trim();
+        if (!email || !emailRegex.test(email)) return;
+        const key = email.toLowerCase();
+        if (selected.has(key) || seen.has(key)) return;
+        if (!matchesQuery(String(nameRaw || ''), email)) return;
+        seen.add(key);
+        contactResults.push({
+          email,
+          name: String(nameRaw || '').trim() || email,
+          kind: 'contact',
+          leadNumber: currentLeadNumber,
+        });
+      };
+
+      pushContact(client?.email, client?.name);
+      for (const contact of leadContacts) {
+        pushContact(contact.email, contact.name);
+      }
+
+      const teamResults = composeEmployees
+        .filter((emp) => {
+          const key = emp.email.toLowerCase();
+          if (selected.has(key) || seen.has(key)) return false;
+          return matchesQuery(emp.name, emp.email);
+        })
+        .map((emp) => {
+          seen.add(emp.email.toLowerCase());
+          return { email: emp.email, name: emp.name, kind: 'team' as const, leadNumber: null };
+        });
+
+      return [...contactResults, ...teamResults].slice(0, 10);
+    },
+    [
+      client?.email,
+      client?.lead_number,
+      client?.name,
+      composeEmployees,
+      getComposeSelectedEmails,
+      leadContacts,
+    ],
+  );
+
+  const applyComposeRecipientSuggestions = useCallback(
+    (
+      type: 'to' | 'cc',
+      results: Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }>,
+    ) => {
+      if (type === 'to') {
+        setComposeToSuggestions(results);
+        setShowComposeToSuggestions(results.length > 0);
+      } else {
+        setComposeCcSuggestions(results);
+        setShowComposeCcSuggestions(results.length > 0);
+      }
+    },
+    [],
+  );
+
+  const runComposeRecipientSearch = useCallback(
+    (searchText: string, type: 'to' | 'cc') => {
+      const trimmed = searchText.trim();
+      if (!trimmed) {
+        applyComposeRecipientSuggestions(type, []);
+        return;
+      }
+
+      // Show local hits immediately
+      const local = searchComposeRecipientsLocal(trimmed);
+      applyComposeRecipientSuggestions(type, local);
+
+      if (composeRecipientSearchTimerRef.current) {
+        window.clearTimeout(composeRecipientSearchTimerRef.current);
+      }
+      const seq = ++composeRecipientSearchSeqRef.current;
+      composeRecipientSearchTimerRef.current = window.setTimeout(() => {
+        void (async () => {
+          const selected = getComposeSelectedEmails();
+          const dbHits = await searchContactsWithEmail(trimmed, {
+            limit: 10,
+            excludeEmails: selected,
+          });
+          if (seq !== composeRecipientSearchSeqRef.current) return;
+
+          const seen = new Set(selected.map((email) => email.toLowerCase()));
+          const merged: Array<{
+            email: string;
+            name: string;
+            kind: 'contact' | 'team';
+            leadNumber?: string | null;
+          }> = [];
+
+          for (const hit of dbHits) {
+            const key = hit.email.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push({
+              email: hit.email,
+              name: hit.name,
+              kind: 'contact',
+              leadNumber: hit.leadNumber,
+            });
+          }
+          // Keep team matches that the DB search would not return
+          for (const row of local.filter((item) => item.kind === 'team')) {
+            const key = row.email.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push(row);
+          }
+          applyComposeRecipientSuggestions(type, merged.slice(0, 10));
+        })();
+      }, 220);
+    },
+    [
+      applyComposeRecipientSuggestions,
+      getComposeSelectedEmails,
+      searchComposeRecipientsLocal,
+    ],
+  );
 
   const handleComposeRecipientKeyDown = (type: 'to' | 'cc') => (event: React.KeyboardEvent<HTMLInputElement>) => {
     const value = type === 'to' ? composeToInput : composeCcInput;
@@ -2624,37 +2765,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                 setComposeRecipientError(null);
               }
               
-              // Search employees immediately as user types
-              if (newValue.trim().length > 0) {
-                const results = searchComposeEmployees(newValue.trim());
-                if (type === 'to') {
-                  setComposeToSuggestions(results);
-                  setShowComposeToSuggestions(results.length > 0);
-                } else {
-                  setComposeCcSuggestions(results);
-                  setShowComposeCcSuggestions(results.length > 0);
-                }
-              } else {
-                if (type === 'to') {
-                  setComposeToSuggestions([]);
-                  setShowComposeToSuggestions(false);
-                } else {
-                  setComposeCcSuggestions([]);
-                  setShowComposeCcSuggestions(false);
-                }
-              }
+              runComposeRecipientSearch(newValue, type);
             }}
             onFocus={() => {
-              // Show suggestions if we have them or search again
               if (value.trim().length > 0) {
-                const results = searchComposeEmployees(value.trim());
-                if (type === 'to') {
-                  setComposeToSuggestions(results);
-                  setShowComposeToSuggestions(results.length > 0);
-                } else {
-                  setComposeCcSuggestions(results);
-                  setShowComposeCcSuggestions(results.length > 0);
-                }
+                runComposeRecipientSearch(value, type);
               }
             }}
             onBlur={() => {
@@ -2689,26 +2804,67 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           )}
         </div>
         
-        {/* Autocomplete Suggestions Dropdown */}
+        {/* Contact / team autocomplete */}
         {showSuggestions && suggestions.length > 0 && (
           <div
             ref={suggestionsRef}
-            className="absolute z-50 w-full mt-1 bg-white border border-gray-300 rounded-md shadow-lg max-h-60 overflow-y-auto"
-            onMouseDown={(e) => e.preventDefault()} // Prevent input blur on click
+            className="absolute z-[80] mt-1 w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl"
+            onMouseDown={(e) => e.preventDefault()}
           >
-            {suggestions.map((suggestion, index) => (
-              <div
-                key={`${type}-suggestion-${index}-${suggestion.email}`}
-                className="px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm border-b border-gray-100 last:border-b-0"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  addComposeRecipient(type, suggestion.email);
-                }}
-              >
-                <div className="font-medium text-gray-900">{suggestion.name}</div>
-                <div className="text-xs text-gray-500">{suggestion.email}</div>
-              </div>
-            ))}
+            <div className="border-b border-slate-100 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+              Matching contacts
+            </div>
+            <div className="max-h-60 overflow-y-auto">
+              {suggestions.map((suggestion, index) => (
+                <button
+                  key={`${type}-suggestion-${index}-${suggestion.email}`}
+                  type="button"
+                  className="flex w-full items-start gap-3 px-3 py-2.5 text-left text-sm hover:bg-slate-50"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    addComposeRecipient(type, suggestion.email);
+                  }}
+                >
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-violet-50 text-xs font-semibold text-violet-700">
+                    {(suggestion.name && suggestion.name !== suggestion.email
+                      ? suggestion.name
+                      : suggestion.email
+                    )
+                      .slice(0, 1)
+                      .toUpperCase()}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2">
+                      <span className="truncate font-medium text-slate-900">{suggestion.email}</span>
+                      <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        {suggestion.kind === 'contact' ? 'Contact' : 'Team'}
+                      </span>
+                    </span>
+                    {(suggestion.name &&
+                      suggestion.name.trim() &&
+                      suggestion.name.trim().toLowerCase() !== suggestion.email.toLowerCase()) ||
+                    suggestion.leadNumber ? (
+                      <span className="block truncate text-xs text-slate-500">
+                        {suggestion.name &&
+                        suggestion.name.trim() &&
+                        suggestion.name.trim().toLowerCase() !== suggestion.email.toLowerCase()
+                          ? suggestion.name
+                          : null}
+                        {suggestion.name &&
+                        suggestion.name.trim() &&
+                        suggestion.name.trim().toLowerCase() !== suggestion.email.toLowerCase() &&
+                        suggestion.leadNumber
+                          ? ' · '
+                          : null}
+                        {suggestion.leadNumber ? (
+                          <span className="font-medium text-slate-600">{suggestion.leadNumber}</span>
+                        ) : null}
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </div>

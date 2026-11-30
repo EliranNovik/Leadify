@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
+import { useAuthContext } from '../contexts/AuthContext';
 import { fetchAiMessageSuggestion } from '../lib/aiMessageSuggestion';
 import { XMarkIcon, MagnifyingGlassIcon, PaperAirplaneIcon, PaperClipIcon, ChevronDownIcon, PlusIcon, DocumentTextIcon, DocumentCheckIcon, UserIcon, SparklesIcon, LinkIcon, UserPlusIcon, CheckIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, TrashIcon, InboxIcon, EnvelopeIcon, ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
 import { toast } from 'react-hot-toast';
@@ -18,7 +19,7 @@ import {
   downloadAttachmentFromBackend,
   fetchEmailBodyFromBackend,
 } from '../lib/mailboxApi';
-import { fetchLeadContacts } from '../lib/contactHelpers';
+import { fetchLeadContacts, searchContactsWithEmail } from '../lib/contactHelpers';
 import type { ContactInfo } from '../lib/contactHelpers';
 import { searchLeads } from '../lib/legacyLeadsApi';
 import type { CombinedLead } from '../lib/legacyLeadsApi';
@@ -651,12 +652,18 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
   // Employee autocomplete state
   const [employees, setEmployees] = useState<Array<{ email: string; name: string }>>([]);
   const [employeePhotoMap, setEmployeePhotoMap] = useState<Map<string, string>>(new Map());
-  const [toSuggestions, setToSuggestions] = useState<Array<{ email: string; name: string }>>([]);
-  const [ccSuggestions, setCcSuggestions] = useState<Array<{ email: string; name: string }>>([]);
+  const [toSuggestions, setToSuggestions] = useState<
+    Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }>
+  >([]);
+  const [ccSuggestions, setCcSuggestions] = useState<
+    Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }>
+  >([]);
   const [showToSuggestions, setShowToSuggestions] = useState(false);
   const [showCcSuggestions, setShowCcSuggestions] = useState(false);
   const toSuggestionsRef = useRef<HTMLDivElement>(null);
   const ccSuggestionsRef = useRef<HTMLDivElement>(null);
+  const recipientSearchSeqRef = useRef(0);
+  const recipientSearchTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!showCompose) setShowCcField(false);
@@ -751,14 +758,22 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
   const isFetchingRef = useRef(false);
   const isSettingUpContactRef = useRef(false);
   const [setupComplete, setSetupComplete] = useState(false);
-  const [userId, setUserId] = useState<string | null>(null);
-  const [userEmail, setUserEmail] = useState<string>('');
+  const {
+    user: authUser,
+    userFullName: authUserFullName,
+    isSuperUser: authIsSuperUser,
+    supabaseSessionReady,
+  } = useAuthContext();
+  // Prefer AuthContext so we never compete with GoTrue for the Navigator auth lock via getUser().
+  const userId = authUser?.id ? String(authUser.id) : null;
+  const userEmail = typeof authUser?.email === 'string' ? authUser.email : '';
+  const currentUserFullName = (authUserFullName || '').trim();
+  const isSuperuser = authUser ? authIsSuperUser : null;
   const [databaseUserId, setDatabaseUserId] = useState<string | number | null>(null); // Database user ID for read_by
   const [mailboxStatus, setMailboxStatus] = useState<{ connected: boolean; lastSync?: string | null; error?: string | null }>({
     connected: false,
   });
   const [downloadingAttachments, setDownloadingAttachments] = useState<Record<string, boolean>>({});
-  const [currentUserFullName, setCurrentUserFullName] = useState('');
 
   // State for lead contacts (all contacts associated with the selected lead)
   const [leadContacts, setLeadContacts] = useState<ContactInfo[]>([]);
@@ -766,7 +781,6 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
 
   // State for role-based filtering
   const [currentUserEmployeeId, setCurrentUserEmployeeId] = useState<number | null>(null);
-  const [isSuperuser, setIsSuperuser] = useState<boolean | null>(null);
   const [showMyContactsOnly, setShowMyContactsOnly] = useState<boolean>(true);
 
   useEffect(() => {
@@ -879,90 +893,69 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
   }, [templateDropdownOpen]);
 
   useEffect(() => {
+    if (!authUser) {
+      setDatabaseUserId(null);
+      setCurrentUserEmployeeId(null);
+      return;
+    }
+    // Non-superusers always stay on "my contacts".
+    if (!authIsSuperUser) {
+      setShowMyContactsOnly(true);
+    }
+    // Wait until AuthContext finished hydrating the JWT so the users query is authenticated.
+    if (!supabaseSessionReady) return;
+
     let isMounted = true;
-    const loadAuthUser = async () => {
+    const loadDbUser = async () => {
       try {
-        const { data } = await supabase.auth.getUser();
+        // Regular PostgREST reads — no auth.getUser(), so no Navigator lock fight.
+        let userRow: {
+          id: string | number;
+          employee_id: number | null;
+        } | null = null;
+
+        if (authUser.id) {
+          const { data, error } = await supabase
+            .from('users')
+            .select('id, employee_id')
+            .eq('auth_id', authUser.id)
+            .maybeSingle();
+          if (!error && data) userRow = data;
+        }
+
+        if (!userRow && userEmail.includes('@')) {
+          const { data, error } = await supabase
+            .from('users')
+            .select('id, employee_id')
+            .eq('email', userEmail)
+            .maybeSingle();
+          if (!error && data) userRow = data;
+        }
+
         if (!isMounted) return;
-        const authUser = data?.user;
-        if (authUser) {
-          setUserId(authUser.id);
-          setUserEmail(authUser.email || '');
-
-          // Fetch database user ID from users table for read_by field
-          if (authUser.email && authUser.email.includes('@')) {
-            // Try by email first
-            const { data: userRow, error } = await supabase
-              .from('users')
-              .select('id, full_name, email, employee_id, is_superuser')
-              .eq('email', authUser.email)
-              .maybeSingle();
-
-            if (!error && userRow) {
-              setDatabaseUserId(userRow.id);
-              if (userRow.full_name) {
-                setCurrentUserFullName(userRow.full_name);
-              }
-              if (userRow.employee_id && typeof userRow.employee_id === 'number') {
-                setCurrentUserEmployeeId(userRow.employee_id);
-              }
-              // Set superuser status
-              const superuserStatus = userRow.is_superuser === true;
-              setIsSuperuser(superuserStatus);
-              // For non-superusers, always show only their contacts (no tabs)
-              if (!superuserStatus) {
-                setShowMyContactsOnly(true);
-              }
-            } else {
-              // Try by auth_id if email lookup fails
-              const { data: userByAuthId, error: authIdError } = await supabase
-                .from('users')
-                .select('id, full_name, email, employee_id, is_superuser')
-                .eq('auth_id', authUser.id)
-                .maybeSingle();
-
-              if (!authIdError && userByAuthId) {
-                setDatabaseUserId(userByAuthId.id);
-                if (userByAuthId.full_name) {
-                  setCurrentUserFullName(userByAuthId.full_name);
-                }
-                if (userByAuthId.employee_id && typeof userByAuthId.employee_id === 'number') {
-                  setCurrentUserEmployeeId(userByAuthId.employee_id);
-                }
-                // Set superuser status
-                const superuserStatus = userByAuthId.is_superuser === true;
-                setIsSuperuser(superuserStatus);
-                // For non-superusers, always show only their contacts (no tabs)
-                if (!superuserStatus) {
-                  setShowMyContactsOnly(true);
-                }
-              }
-            }
-          }
+        if (userRow) {
+          setDatabaseUserId(userRow.id);
+          setCurrentUserEmployeeId(
+            typeof userRow.employee_id === 'number' ? userRow.employee_id : null,
+          );
         } else {
-          setUserId(null);
-          setUserEmail('');
           setDatabaseUserId(null);
-          setCurrentUserFullName('');
           setCurrentUserEmployeeId(null);
         }
       } catch (error) {
-        console.error('Failed to load authenticated user for EmailThreadModal:', error);
+        console.error('Failed to load users-table row for EmailThreadModal:', error);
         if (isMounted) {
-          setUserId(null);
-          setUserEmail('');
           setDatabaseUserId(null);
-          setCurrentUserFullName('');
           setCurrentUserEmployeeId(null);
         }
       }
     };
 
-    loadAuthUser();
+    void loadDbUser();
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [authUser, authIsSuperUser, userEmail, supabaseSessionReady]);
 
   const refreshMailboxStatus = useCallback(async () => {
     if (!userId) return;
@@ -1117,18 +1110,147 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
     }
   };
 
-  // Search employees locally
-  const searchEmployees = (searchText: string): Array<{ email: string; name: string }> => {
-    if (!searchText || searchText.trim().length < 1) return [];
+  const getSelectedRecipientEmails = useCallback(
+    () => [...toRecipients, ...ccRecipients],
+    [toRecipients, ccRecipients],
+  );
 
-    const searchLower = searchText.trim().toLowerCase();
-    return employees
-      .filter(emp =>
-        emp.name.toLowerCase().includes(searchLower) ||
-        emp.email.toLowerCase().includes(searchLower)
-      )
-      .slice(0, 10); // Limit to 10 results
-  };
+  const searchRecipientsLocal = useCallback(
+    (
+      searchText: string,
+    ): Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }> => {
+      if (!searchText || searchText.trim().length < 1) return [];
+
+      const searchLower = searchText.trim().toLowerCase();
+      const selected = new Set(getSelectedRecipientEmails().map((email) => email.toLowerCase()));
+      const matchesQuery = (name: string, email: string) =>
+        name.toLowerCase().includes(searchLower) || email.toLowerCase().includes(searchLower);
+      const currentLeadNumber =
+        selectedContact?.lead_number != null
+          ? String(selectedContact.lead_number).trim() || null
+          : null;
+
+      const contactResults: Array<{
+        email: string;
+        name: string;
+        kind: 'contact' | 'team';
+        leadNumber?: string | null;
+      }> = [];
+      const seen = new Set<string>();
+
+      const pushContact = (emailRaw: string | null | undefined, nameRaw: string | null | undefined) => {
+        const email = String(emailRaw || '').trim();
+        if (!email || !emailRegex.test(email)) return;
+        const key = email.toLowerCase();
+        if (selected.has(key) || seen.has(key)) return;
+        if (!matchesQuery(String(nameRaw || ''), email)) return;
+        seen.add(key);
+        contactResults.push({
+          email,
+          name: String(nameRaw || '').trim() || email,
+          kind: 'contact',
+          leadNumber: currentLeadNumber,
+        });
+      };
+
+      pushContact(selectedContact?.email, selectedContact?.name);
+      for (const contact of leadContacts) {
+        pushContact(contact.email, contact.name);
+      }
+
+      const teamResults = employees
+        .filter((emp) => {
+          const key = emp.email.toLowerCase();
+          if (selected.has(key) || seen.has(key)) return false;
+          return matchesQuery(emp.name, emp.email);
+        })
+        .map((emp) => {
+          seen.add(emp.email.toLowerCase());
+          return { email: emp.email, name: emp.name, kind: 'team' as const, leadNumber: null };
+        });
+
+      return [...contactResults, ...teamResults].slice(0, 10);
+    },
+    [
+      employees,
+      getSelectedRecipientEmails,
+      leadContacts,
+      selectedContact?.email,
+      selectedContact?.lead_number,
+      selectedContact?.name,
+    ],
+  );
+
+  const applyRecipientSuggestions = useCallback(
+    (
+      type: 'to' | 'cc',
+      results: Array<{ email: string; name: string; kind: 'contact' | 'team'; leadNumber?: string | null }>,
+    ) => {
+      if (type === 'to') {
+        setToSuggestions(results);
+        setShowToSuggestions(results.length > 0);
+      } else {
+        setCcSuggestions(results);
+        setShowCcSuggestions(results.length > 0);
+      }
+    },
+    [],
+  );
+
+  const runRecipientSearch = useCallback(
+    (searchText: string, type: 'to' | 'cc') => {
+      const trimmed = searchText.trim();
+      if (!trimmed) {
+        applyRecipientSuggestions(type, []);
+        return;
+      }
+
+      const local = searchRecipientsLocal(trimmed);
+      applyRecipientSuggestions(type, local);
+
+      if (recipientSearchTimerRef.current) {
+        window.clearTimeout(recipientSearchTimerRef.current);
+      }
+      const seq = ++recipientSearchSeqRef.current;
+      recipientSearchTimerRef.current = window.setTimeout(() => {
+        void (async () => {
+          const selected = getSelectedRecipientEmails();
+          const dbHits = await searchContactsWithEmail(trimmed, {
+            limit: 10,
+            excludeEmails: selected,
+          });
+          if (seq !== recipientSearchSeqRef.current) return;
+
+          const seen = new Set(selected.map((email) => email.toLowerCase()));
+          const merged: Array<{
+            email: string;
+            name: string;
+            kind: 'contact' | 'team';
+            leadNumber?: string | null;
+          }> = [];
+          for (const hit of dbHits) {
+            const key = hit.email.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push({
+              email: hit.email,
+              name: hit.name,
+              kind: 'contact',
+              leadNumber: hit.leadNumber,
+            });
+          }
+          for (const row of local.filter((item) => item.kind === 'team')) {
+            const key = row.email.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push(row);
+          }
+          applyRecipientSuggestions(type, merged.slice(0, 10));
+        })();
+      }, 220);
+    },
+    [applyRecipientSuggestions, getSelectedRecipientEmails, searchRecipientsLocal],
+  );
 
   const handleRecipientKeyDown = (type: 'to' | 'cc') => (event: React.KeyboardEvent<HTMLInputElement>) => {
     const value = type === 'to' ? toInput : ccInput;
@@ -1204,37 +1326,11 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
                 setRecipientError(null);
               }
 
-              // Search employees immediately as user types
-              if (newValue.trim().length > 0) {
-                const results = searchEmployees(newValue.trim());
-                if (type === 'to') {
-                  setToSuggestions(results);
-                  setShowToSuggestions(results.length > 0);
-                } else {
-                  setCcSuggestions(results);
-                  setShowCcSuggestions(results.length > 0);
-                }
-              } else {
-                if (type === 'to') {
-                  setToSuggestions([]);
-                  setShowToSuggestions(false);
-                } else {
-                  setCcSuggestions([]);
-                  setShowCcSuggestions(false);
-                }
-              }
+              runRecipientSearch(newValue, type);
             }}
             onFocus={() => {
-              // Show suggestions if we have them or search again
               if (value.trim().length > 0) {
-                const results = searchEmployees(value.trim());
-                if (type === 'to') {
-                  setToSuggestions(results);
-                  setShowToSuggestions(results.length > 0);
-                } else {
-                  setCcSuggestions(results);
-                  setShowCcSuggestions(results.length > 0);
-                }
+                runRecipientSearch(value, type);
               }
             }}
             onBlur={() => {
@@ -1269,26 +1365,67 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
           )}
         </div>
 
-        {/* Autocomplete Suggestions Dropdown */}
+        {/* Contact / team autocomplete */}
         {showSuggestions && suggestions.length > 0 && (
           <div
             ref={suggestionsRef}
-            className="absolute z-50 w-full mt-1 bg-white border border-gray-300 rounded-md shadow-lg max-h-60 overflow-y-auto"
-            onMouseDown={(e) => e.preventDefault()} // Prevent input blur on click
+            className="absolute z-[80] mt-1 w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl"
+            onMouseDown={(e) => e.preventDefault()}
           >
-            {suggestions.map((suggestion, index) => (
-              <div
-                key={`${type}-suggestion-${index}-${suggestion.email}`}
-                className="px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm border-b border-gray-100 last:border-b-0"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  addRecipient(type, suggestion.email);
-                }}
-              >
-                <div className="font-medium text-gray-900">{suggestion.name}</div>
-                <div className="text-xs text-gray-500">{suggestion.email}</div>
-              </div>
-            ))}
+            <div className="border-b border-slate-100 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+              Matching contacts
+            </div>
+            <div className="max-h-60 overflow-y-auto">
+              {suggestions.map((suggestion, index) => (
+                <button
+                  key={`${type}-suggestion-${index}-${suggestion.email}`}
+                  type="button"
+                  className="flex w-full items-start gap-3 px-3 py-2.5 text-left text-sm hover:bg-slate-50"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    addRecipient(type, suggestion.email);
+                  }}
+                >
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-violet-50 text-xs font-semibold text-violet-700">
+                    {(suggestion.name && suggestion.name !== suggestion.email
+                      ? suggestion.name
+                      : suggestion.email
+                    )
+                      .slice(0, 1)
+                      .toUpperCase()}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2">
+                      <span className="truncate font-medium text-slate-900">{suggestion.email}</span>
+                      <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        {suggestion.kind === 'contact' ? 'Contact' : 'Team'}
+                      </span>
+                    </span>
+                    {(suggestion.name &&
+                      suggestion.name.trim() &&
+                      suggestion.name.trim().toLowerCase() !== suggestion.email.toLowerCase()) ||
+                    suggestion.leadNumber ? (
+                      <span className="block truncate text-xs text-slate-500">
+                        {suggestion.name &&
+                        suggestion.name.trim() &&
+                        suggestion.name.trim().toLowerCase() !== suggestion.email.toLowerCase()
+                          ? suggestion.name
+                          : null}
+                        {suggestion.name &&
+                        suggestion.name.trim() &&
+                        suggestion.name.trim().toLowerCase() !== suggestion.email.toLowerCase() &&
+                        suggestion.leadNumber
+                          ? ' · '
+                          : null}
+                        {suggestion.leadNumber ? (
+                          <span className="font-medium text-slate-600">{suggestion.leadNumber}</span>
+                        ) : null}
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </div>

@@ -14,7 +14,7 @@ import {
 } from '../lib/employeeDepartmentTotals';
 import {
   allocationEmployeeDateKey,
-  allocationPercentToWorkedMs,
+  allocationPercentToWorkedMsForDay,
   buildAllocationClockInMsByEmployeeDate,
   buildClientRouteFromAllocationRow,
   fetchAllocationReport,
@@ -445,10 +445,26 @@ function HoursAllocationEmployeePage() {
           chatUserId: current?.chatUserId || null,
         }));
       }
+      const dayTotals = new Map<string, number>();
+      for (const row of mineHandling) {
+        const key = allocationEmployeeDateKey(row.employee_id, String(row.work_date || '').slice(0, 10));
+        dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(row.percent) || 0));
+      }
+      for (const row of mineEffort) {
+        const key = allocationEmployeeDateKey(row.employeeId, row.workDate);
+        dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(row.percent) || 0));
+      }
+
       const next: HoursLine[] = [
         ...mineHandling.map((row) => {
-          const dayMs = clockMs.get(allocationEmployeeDateKey(row.employee_id, row.work_date)) ?? 0;
-          const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+          const workDate = String(row.work_date || '').slice(0, 10);
+          const dayKey = allocationEmployeeDateKey(row.employee_id, workDate);
+          const dayMs = clockMs.get(dayKey) ?? 0;
+          const workedMs = allocationPercentToWorkedMsForDay(
+            dayMs,
+            row.percent,
+            dayTotals.get(dayKey) || row.percent,
+          );
           const meta = row.is_other_work
             ? null
             : row.new_lead_id
@@ -459,7 +475,7 @@ function HoursAllocationEmployeePage() {
           return {
             key: `handling-${row.allocation_id}-${row.work_date}-${row.is_other_work ? 'other' : row.lead_number}-${row.percent}`,
             area: 'handling' as const,
-            workDate: String(row.work_date || '').slice(0, 10),
+            workDate,
             title: row.is_other_work ? 'Other work' : `#${row.lead_number}`,
             subtitle: row.is_other_work ? 'Not on a lead' : row.client_name,
             category: row.is_other_work ? 'Other work' : 'Lead',
@@ -475,8 +491,13 @@ function HoursAllocationEmployeePage() {
         }),
         ...mineEffort.map((row) => {
           const effort = effortById(row.effortId);
-          const dayMs = clockMs.get(allocationEmployeeDateKey(row.employeeId, row.workDate)) ?? 0;
-          const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+          const dayKey = allocationEmployeeDateKey(row.employeeId, row.workDate);
+          const dayMs = clockMs.get(dayKey) ?? 0;
+          const workedMs = allocationPercentToWorkedMsForDay(
+            dayMs,
+            row.percent,
+            dayTotals.get(dayKey) || row.percent,
+          );
           const forDepartments =
             row.targetDepartmentIds.length > 0
               ? row.targetDepartmentIds.map(departmentLabel).map((name) => name.trim()).filter(Boolean)

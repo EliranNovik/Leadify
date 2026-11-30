@@ -434,9 +434,13 @@ const supabaseGlobal = globalThis as typeof globalThis & { __leadifySupabase?: S
 
 /**
  * One tab at a time may refresh the rotating token.
- * Matches GoTrue's navigatorLock semantics (timeout 0 → throw with isAcquireTimeout),
- * but caps "wait forever" (-1) so a frozen/long-lived tab cannot block new tabs
- * on loading forever.
+ * Matches GoTrue's navigatorLock semantics (timeout 0 → try immediately),
+ * but caps "wait forever" (-1) so a frozen/long-lived tab cannot block new tabs.
+ *
+ * On timeout we still run `fn()` under an in-tab queue instead of throwing: a stuck
+ * cross-tab lock used to fail every getSession/getUser and cascade into Header /
+ * mailbox / profile fetch errors. Skipping the exclusive cross-tab lock is safer
+ * than leaving the whole CRM unauthenticated for that load.
  */
 class NavigatorLockAcquireTimeoutError extends Error {
   isAcquireTimeout = true;
@@ -449,16 +453,29 @@ class NavigatorLockAcquireTimeoutError extends Error {
 /** Hard ceiling even when GoTrue asks to wait indefinitely (-1). */
 const AUTH_LOCK_MAX_WAIT_MS = 8000;
 
-async function supabaseAuthLock<T>(name: string, acquireTimeout: number, fn: () => Promise<T>): Promise<T> {
+/** Serialize auth work inside this JS realm (HMR-safe via globalThis). */
+const authLockGlobal = globalThis as typeof globalThis & {
+  __leadifyAuthLockChain?: Promise<unknown>;
+};
+authLockGlobal.__leadifyAuthLockChain =
+  authLockGlobal.__leadifyAuthLockChain ?? Promise.resolve();
+
+function enqueueAuthLockWork<T>(fn: () => Promise<T>): Promise<T> {
+  const run = authLockGlobal.__leadifyAuthLockChain!.then(fn, fn);
+  authLockGlobal.__leadifyAuthLockChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function requestNavigatorAuthLock<T>(
+  name: string,
+  timeoutMs: number,
+  fn: () => Promise<T>,
+): Promise<T> {
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (!locks?.request) return fn();
-
-  const timeoutMs =
-    acquireTimeout < 0
-      ? AUTH_LOCK_MAX_WAIT_MS
-      : acquireTimeout === 0
-        ? 0
-        : Math.min(acquireTimeout, AUTH_LOCK_MAX_WAIT_MS);
 
   if (timeoutMs === 0) {
     return locks.request(name, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
@@ -499,6 +516,32 @@ async function supabaseAuthLock<T>(name: string, acquireTimeout: number, fn: () 
   } finally {
     window.clearTimeout(timer);
   }
+}
+
+async function supabaseAuthLock<T>(name: string, acquireTimeout: number, fn: () => Promise<T>): Promise<T> {
+  const timeoutMs =
+    acquireTimeout < 0
+      ? AUTH_LOCK_MAX_WAIT_MS
+      : acquireTimeout === 0
+        ? 0
+        : Math.min(acquireTimeout, AUTH_LOCK_MAX_WAIT_MS);
+
+  return enqueueAuthLockWork(async () => {
+    try {
+      return await requestNavigatorAuthLock(name, timeoutMs, fn);
+    } catch (err) {
+      if (err instanceof NavigatorLockAcquireTimeoutError || (err as { isAcquireTimeout?: boolean })?.isAcquireTimeout) {
+        if (DEBUG_AUTH) {
+          console.warn(
+            '[supabase auth] navigator lock timed out; continuing with in-tab serialization only',
+            name,
+          );
+        }
+        return fn();
+      }
+      throw err;
+    }
+  });
 }
 
 export const supabase =

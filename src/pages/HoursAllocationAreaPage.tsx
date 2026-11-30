@@ -22,7 +22,7 @@ import {
 import { fetchAgreementScoreboardDepartments } from '../lib/scoreboardDepartments';
 import {
   allocationEmployeeDateKey,
-  allocationPercentToWorkedMs,
+  allocationPercentToWorkedMsForDay,
   buildAllocationClockInMsByEmployeeDate,
   buildClientRouteFromAllocationRow,
   fetchAllocationReport,
@@ -483,11 +483,30 @@ function HoursAllocationAreaPage() {
       };
 
       if (area === 'handling') {
-        const rows = await fetchAllocationReport({
-          fromDate: dateRange.fromDate,
-          toDate: dateRange.toDate,
-          employeeSearch: employeePage ? undefined : debouncedEmployeeSearch || undefined,
-        });
+        const [rows, effortRowsForTotals] = await Promise.all([
+          fetchAllocationReport({
+            fromDate: dateRange.fromDate,
+            toDate: dateRange.toDate,
+            employeeSearch: employeePage ? undefined : debouncedEmployeeSearch || undefined,
+          }),
+          fetchEffortAllocationReport({
+            fromDate: dateRange.fromDate,
+            toDate: dateRange.toDate,
+            employeeSearch: employeePage ? undefined : debouncedEmployeeSearch || undefined,
+          }).catch((error) => {
+            if (isMissingEffortAllocationsTable(error)) return [];
+            throw error;
+          }),
+        ]);
+        const dayTotals = new Map<string, number>();
+        for (const row of rows) {
+          const key = allocationEmployeeDateKey(row.employee_id, String(row.work_date).slice(0, 10));
+          dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(row.percent) || 0));
+        }
+        for (const row of effortRowsForTotals) {
+          const key = allocationEmployeeDateKey(row.employeeId, row.workDate);
+          dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(row.percent) || 0));
+        }
         const clockMs = await clockMsFor(rows.map((row) => row.work_date));
         const salaryMap = await fetchAverageGrossSalaryLastMonths(
           Array.from(new Set(rows.map((row) => row.employee_id))),
@@ -536,8 +555,14 @@ function HoursAllocationAreaPage() {
         );
         setLines(
           rows.map((row) => {
-            const dayMs = clockMs.get(allocationEmployeeDateKey(row.employee_id, row.work_date)) ?? 0;
-            const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+            const workDate = String(row.work_date).slice(0, 10);
+            const dayKey = allocationEmployeeDateKey(row.employee_id, workDate);
+            const dayMs = clockMs.get(dayKey) ?? 0;
+            const workedMs = allocationPercentToWorkedMsForDay(
+              dayMs,
+              row.percent,
+              dayTotals.get(dayKey) || row.percent,
+            );
             const gross = salaryMap.get(row.employee_id);
             const rate = gross != null ? salaryToHourlyRateNis(gross) : null;
             const meta = row.is_other_work
@@ -572,13 +597,28 @@ function HoursAllocationAreaPage() {
         return;
       }
 
-      const rows = (
-        await fetchEffortAllocationReport({
+      const [effortRowsAll, handlingRowsForTotals] = await Promise.all([
+        fetchEffortAllocationReport({
           fromDate: dateRange.fromDate,
           toDate: dateRange.toDate,
           employeeSearch: employeePage ? undefined : debouncedEmployeeSearch || undefined,
-        })
-      ).filter((row) => row.area === area);
+        }),
+        fetchAllocationReport({
+          fromDate: dateRange.fromDate,
+          toDate: dateRange.toDate,
+          employeeSearch: employeePage ? undefined : debouncedEmployeeSearch || undefined,
+        }),
+      ]);
+      const rows = effortRowsAll.filter((row) => row.area === area);
+      const dayTotals = new Map<string, number>();
+      for (const row of handlingRowsForTotals) {
+        const key = allocationEmployeeDateKey(row.employee_id, String(row.work_date).slice(0, 10));
+        dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(row.percent) || 0));
+      }
+      for (const row of effortRowsAll) {
+        const key = allocationEmployeeDateKey(row.employeeId, row.workDate);
+        dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(row.percent) || 0));
+      }
       const clockMs = await clockMsFor(rows.map((row) => row.workDate));
       const salaryMap = await fetchAverageGrossSalaryLastMonths(
         Array.from(new Set(rows.map((row) => row.employeeId))),
@@ -590,8 +630,13 @@ function HoursAllocationAreaPage() {
       setLines(
         rows.map((row) => {
           const effort = effortById(row.effortId);
-          const dayMs = clockMs.get(allocationEmployeeDateKey(row.employeeId, row.workDate)) ?? 0;
-          const workedMs = allocationPercentToWorkedMs(dayMs, row.percent);
+          const dayKey = allocationEmployeeDateKey(row.employeeId, row.workDate);
+          const dayMs = clockMs.get(dayKey) ?? 0;
+          const workedMs = allocationPercentToWorkedMsForDay(
+            dayMs,
+            row.percent,
+            dayTotals.get(dayKey) || row.percent,
+          );
           const gross = salaryMap.get(row.employeeId);
           const rate = gross != null ? salaryToHourlyRateNis(gross) : null;
           const forDepartments =

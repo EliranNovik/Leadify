@@ -1340,6 +1340,14 @@ export function formatAllocationPercent(value: number): string {
   return String(Math.round(Number(value || 0)));
 }
 
+/**
+ * True when the on-screen whole percent reads as exactly 100%.
+ * Minute snapping often lands on 99.6–99.9 / 100.1–100.4, which still display as 100%.
+ */
+export function isAllocationDisplayTotalComplete(totalPercent: number): boolean {
+  return Math.round(Number(totalPercent) || 0) === ALLOCATION_MAX_TOTAL_PERCENT;
+}
+
 export type LeadAllocationRowState = {
   key: string;
   lead_type: LeadReportingType;
@@ -1452,18 +1460,29 @@ function normalizeOtherWorkCap(maxOtherWorkPercent: number | undefined): number 
 }
 
 /**
- * Freely set one lead's percent (0–100) without moving other leads or other work.
- * Caps / 100% balancing happen on save via {@link normalizeAllocationForSave}.
+ * Freely set one lead's percent without moving other leads or other work.
+ * Clamped so the whole day (leads + other work + reservedOutsidePercent, e.g. efforts)
+ * never exceeds 100%. Under-100% is left as entered.
  */
 export function setLeadAllocationPercentDraft(
   rows: LeadAllocationRowState[],
   otherWorkPercent: number,
   leadKey: string,
   nextValue: number,
+  reservedOutsidePercent: number = 0,
 ): LeadAllocationBucketsState {
-  const value = Math.round(clampAllocationPercent(nextValue) * 100) / 100;
+  const other = Math.max(0, Number(otherWorkPercent) || 0);
+  const reserved = Math.max(0, Number(reservedOutsidePercent) || 0);
+  const otherIncludedSum = rows
+    .filter((row) => row.included && row.key !== leadKey)
+    .reduce((sum, row) => sum + Math.max(0, Number(row.percent) || 0), 0);
+  const room = Math.max(
+    0,
+    ALLOCATION_MAX_TOTAL_PERCENT - other - otherIncludedSum - reserved,
+  );
+  const value = Math.min(room, Math.round(clampAllocationPercent(nextValue) * 100) / 100);
   return {
-    otherWorkPercent: Number(otherWorkPercent) || 0,
+    otherWorkPercent: other,
     rows: rows.map((row) => {
       if (row.key !== leadKey) return row;
       if (!row.included) return row;
@@ -1474,17 +1493,22 @@ export function setLeadAllocationPercentDraft(
 
 /**
  * Set other-work percent without moving lead rows.
- * Always clamped to the 10%/30% other-work cap (and 0–100).
+ * Clamped to the 10%/30% other-work cap and to the room left under 100%
+ * (after leads and any reservedOutsidePercent such as efforts).
  */
 export function setOtherWorkAllocationPercentDraft(
   rows: LeadAllocationRowState[],
   nextValue: number,
   maxOtherWorkPercent: number = 100,
+  reservedOutsidePercent: number = 0,
 ): LeadAllocationBucketsState {
   const cap = normalizeOtherWorkCap(maxOtherWorkPercent);
+  const leadSum = sumIncludedLeadPercents(rows);
+  const reserved = Math.max(0, Number(reservedOutsidePercent) || 0);
+  const room = Math.max(0, ALLOCATION_MAX_TOTAL_PERCENT - leadSum - reserved);
   const value = Math.round(clampAllocationPercent(nextValue) * 100) / 100;
   return {
-    otherWorkPercent: Math.min(value, cap),
+    otherWorkPercent: Math.min(value, cap, room),
     rows,
   };
 }
@@ -1548,84 +1572,50 @@ export function setAllLeadsIncludedDraft(
 }
 
 /**
- * On save: scale chosen leads + other work to 100%, then enforce the other-work
- * cap (30% at/below base hours, 10% with overtime) by pouring any excess into leads.
+ * On save: keep the percents the user entered (under 100% is fine).
+ * Never scale a short day up to 100%, and never rewrite rows to absorb other-work cap overflow —
+ * invalid caps / over-100% totals are refused by validation instead.
  */
 export function normalizeAllocationForSave(
   rows: LeadAllocationRowState[],
   otherWorkPercent: number,
   maxOtherWorkPercent: number = 100,
 ): LeadAllocationBucketsState {
+  const cap = normalizeOtherWorkCap(maxOtherWorkPercent);
   const included = rows.filter((row) => row.included);
+
   if (included.length === 0) {
+    const otherOnly = Math.min(
+      cap,
+      Math.round(clampAllocationPercent(otherWorkPercent) * 100) / 100,
+    );
     return {
-      otherWorkPercent: 100,
+      otherWorkPercent: otherOnly,
       rows: rows.map((row) => ({ ...row, percent: 0, pinned: false })),
     };
   }
 
-  const otherWeight = Math.max(0, Number(otherWorkPercent) || 0);
-  const leadWeights = included.map((row) => Math.max(0, Number(row.percent) || 0));
-  const weightSum = leadWeights.reduce((sum, w) => sum + w, 0) + otherWeight;
-
-  let nextOther: number;
-  let nextLeadPercents: number[];
-
-  if (weightSum <= 0) {
-    nextOther = 0;
-    nextLeadPercents = distributeAllocationTotal(100, included.length);
-  } else {
-    nextOther = (otherWeight / weightSum) * 100;
-    nextLeadPercents = leadWeights.map((w) => (w / weightSum) * 100);
-  }
-
-  const cap = normalizeOtherWorkCap(maxOtherWorkPercent);
-  if (nextOther > cap) {
-    const excess = nextOther - cap;
-    nextOther = cap;
-    const leadSum = nextLeadPercents.reduce((sum, p) => sum + p, 0);
-    if (leadSum > 0) {
-      nextLeadPercents = nextLeadPercents.map((p) => p + excess * (p / leadSum));
-    } else {
-      nextLeadPercents = distributeAllocationTotal(100 - cap, included.length);
-    }
-  }
-
-  const roundedLeads = nextLeadPercents.map((p) => Math.max(0, Math.round(p)));
-  let roundedOther = Math.max(0, Math.round(nextOther));
-  let leadRoundedSum = roundedLeads.reduce((sum, p) => sum + p, 0);
-  let drift = 100 - (leadRoundedSum + roundedOther);
-
-  if (drift !== 0 && roundedLeads.length > 0) {
-    const last = roundedLeads.length - 1;
-    roundedLeads[last] = Math.max(0, roundedLeads[last] + drift);
-    leadRoundedSum = roundedLeads.reduce((sum, p) => sum + p, 0);
-    drift = 100 - (leadRoundedSum + roundedOther);
-    if (drift !== 0) {
-      roundedOther = Math.max(0, roundedOther + drift);
-    }
-  }
-
-  if (roundedOther > cap) {
-    const overflow = roundedOther - cap;
-    roundedOther = cap;
-    if (roundedLeads.length > 0) {
-      roundedLeads[roundedLeads.length - 1] = Math.max(
-        0,
-        roundedLeads[roundedLeads.length - 1] + overflow,
-      );
-    }
-  }
-
-  let index = 0;
   const nextRows = rows.map((row) => {
     if (!row.included) return { ...row, percent: 0, pinned: false };
-    const percent = roundedLeads[index] ?? 0;
-    index += 1;
-    return { ...row, percent, pinned: false };
+    return {
+      ...row,
+      percent: Math.round(clampAllocationPercent(row.percent) * 100) / 100,
+      pinned: false,
+    };
   });
+  const nextOther = Math.min(
+    cap,
+    Math.round(clampAllocationPercent(otherWorkPercent) * 100) / 100,
+  );
 
-  return { otherWorkPercent: roundedOther, rows: nextRows };
+  const leadSum = sumIncludedLeadPercents(nextRows);
+  const grand = leadSum + nextOther;
+  if (grand > ALLOCATION_MAX_TOTAL_PERCENT + PERCENT_TOLERANCE) {
+    // Leave values as entered so the page can show the over-100% error; do not rescale.
+    return { otherWorkPercent: nextOther, rows: nextRows };
+  }
+
+  return { otherWorkPercent: nextOther, rows: nextRows };
 }
 
 /**
@@ -1908,16 +1898,17 @@ export function isDailyAllocationValid(
 ): boolean {
   const other = Number(otherWorkPercent || 0);
   const cappedMax = Math.max(0, Math.min(100, Number(maxOtherWorkPercent) || 100));
-  if (other > cappedMax + PERCENT_TOLERANCE) return false;
+  if (other < 0 || other > cappedMax + PERCENT_TOLERANCE) return false;
   const leadTotal = allocationPercentTotal(leadItems);
   const grand = leadTotal + other;
-  if (Math.abs(grand - 100) > PERCENT_TOLERANCE) return false;
+  if (grand <= PERCENT_TOLERANCE) return false;
+  if (grand > ALLOCATION_MAX_TOTAL_PERCENT + PERCENT_TOLERANCE) return false;
   if (other > 0 && leadItems.length === 0) return true;
   if (leadItems.length === 0) return false;
   return leadItems.every((item) => Number(item.percent) > 0);
 }
 
-/** Leads, other work, and area efforts together fill the day. */
+/** Leads, other work, and area efforts together may fill up to 100% of the day. */
 export function isCombinedAllocationValid(
   leadItems: { percent: number }[],
   otherWorkPercent: number,
@@ -1926,7 +1917,7 @@ export function isCombinedAllocationValid(
 ): boolean {
   const other = Number(otherWorkPercent || 0);
   const cappedMax = Math.max(0, Math.min(100, Number(maxOtherWorkPercent) || 100));
-  if (other > cappedMax + PERCENT_TOLERANCE) return false;
+  if (other < 0 || other > cappedMax + PERCENT_TOLERANCE) return false;
   if (leadItems.some((item) => !(Number(item.percent) > 0))) return false;
   if (effortItems.length === 0) return false;
   if (effortItems.some((item) => !(Number(item.percent) > 0) || !effortById(item.effortId))) {
@@ -1934,22 +1925,34 @@ export function isCombinedAllocationValid(
   }
   const grand =
     allocationPercentTotal(leadItems) + other + allocationPercentTotal(effortItems);
-  return Math.abs(grand - 100) <= PERCENT_TOLERANCE;
+  if (grand <= PERCENT_TOLERANCE) return false;
+  return grand <= ALLOCATION_MAX_TOTAL_PERCENT + PERCENT_TOLERANCE;
 }
 
-/** Grow a short day up to 100% without changing the mix. The largest share absorbs rounding. */
+/**
+ * Prepare shares for save: keep under-100% totals as entered, refuse to quietly rescale over 100%.
+ * Rounding drift on an exact 100% mix is absorbed by the largest share.
+ */
 export function scaleSharesTo100(values: number[]): number[] {
   const safe = values.map((value) => Math.max(0, Number(value) || 0));
   const sum = safe.reduce((total, value) => total + value, 0);
   if (sum <= 0) return safe.map(() => 0);
-  const scaled = safe.map((value) => Math.round((value / sum) * 10000) / 100);
-  const drift = Math.round((100 - scaled.reduce((total, value) => total + value, 0)) * 100) / 100;
+  if (sum > ALLOCATION_MAX_TOTAL_PERCENT + PERCENT_TOLERANCE) {
+    return safe.map((value) => Math.round(value * 100) / 100);
+  }
+  if (sum < ALLOCATION_MAX_TOTAL_PERCENT - PERCENT_TOLERANCE) {
+    return safe.map((value) => Math.round(value * 100) / 100);
+  }
+  const scaled = safe.map((value) => Math.round(value * 100) / 100);
+  const drift =
+    Math.round((ALLOCATION_MAX_TOTAL_PERCENT - scaled.reduce((total, value) => total + value, 0)) * 100) /
+    100;
   if (drift !== 0) {
     let index = 0;
     scaled.forEach((value, i) => {
       if (value > scaled[index]) index = i;
     });
-    scaled[index] = Math.round((scaled[index] + drift) * 100) / 100;
+    scaled[index] = Math.max(0, Math.round((scaled[index] + drift) * 100) / 100);
   }
   return scaled;
 }
@@ -1979,10 +1982,10 @@ export async function saveDailyAllocation(params: {
         params.maxOtherWorkPercent ?? 100,
       )
     ) {
-      throw new Error('Leads, other work, and efforts must total 100%.');
+      throw new Error('Leads, other work, and efforts must add up to at most 100%.');
     }
   } else if (!isDailyAllocationValid(params.items, otherWorkPercent, params.maxOtherWorkPercent ?? 100)) {
-    throw new Error('Leads and other work must total 100%.');
+    throw new Error('Leads and other work must add up to at most 100%.');
   }
 
   const now = new Date().toISOString();
@@ -2703,6 +2706,31 @@ export function allocationPercentToWorkedMs(totalWorkedMs: number, percent: numb
   const safeTotal = Math.max(0, totalWorkedMs);
   const safePercent = Math.max(0, Math.min(100, Number(percent) || 0));
   return Math.round((safeTotal * safePercent) / 100);
+}
+
+/**
+ * When a day's shares add up past 100%, shrink this row's percent so reported time/cost
+ * cannot exceed the clocked day. Under-100% days are left as entered.
+ */
+export function effectiveAllocationPercentForDay(
+  percent: number,
+  dayTotalPercent: number,
+): number {
+  const safePercent = Math.max(0, Number(percent) || 0);
+  const dayTotal = Math.max(0, Number(dayTotalPercent) || 0);
+  if (dayTotal <= ALLOCATION_MAX_TOTAL_PERCENT + PERCENT_TOLERANCE) return safePercent;
+  return (safePercent * ALLOCATION_MAX_TOTAL_PERCENT) / dayTotal;
+}
+
+export function allocationPercentToWorkedMsForDay(
+  totalWorkedMs: number,
+  percent: number,
+  dayTotalPercent: number,
+): number {
+  return allocationPercentToWorkedMs(
+    totalWorkedMs,
+    effectiveAllocationPercentForDay(percent, dayTotalPercent),
+  );
 }
 
 /** Snap a share to the nearest minute of the day, inside the allowed range. */

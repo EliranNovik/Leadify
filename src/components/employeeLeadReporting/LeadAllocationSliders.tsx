@@ -11,6 +11,7 @@ import {
   formatAllocationPercent,
   formatAllocationWorkedDuration,
   allocationPercentToWorkedMs,
+  isAllocationDisplayTotalComplete,
   snapAllocationPercent,
   setLeadAllocationPercentDraft,
   setOtherWorkAllocationPercentDraft,
@@ -575,10 +576,12 @@ const LeadAllocationSliders: React.FC<LeadAllocationSlidersProps> = ({
   const someSelected = includedRows.length > 0 && !allSelected;
   const grandTotal = dailyAllocationGrandTotal(includedRows, otherWorkPercent);
   const shownTotal = dayTotalPercent ?? grandTotal;
-  const isTotalValid = Math.abs(shownTotal - 100) <= 0.01;
+  const reservedOutsidePercent = Math.max(0, shownTotal - grandTotal);
+  // Match the badge label (rounded whole %), not a raw float equality check.
+  const isTotalValid = isAllocationDisplayTotalComplete(shownTotal);
   /*
-   * Over 100% is a different thing from under it: under, saving balances the day up, while over is
-   * refused — so it gets its own colour and label instead of the amber "will balance".
+   * Over 100% is refused (and drafts clamp so it should not be reachable). Under 100% is saved as
+   * entered — no silent balance-up — so the amber total only means the day is not full yet.
    */
   const overAllocatedBy = allocationOverflowPercent(includedRows, otherWorkPercent);
   const isOverAllocated =
@@ -590,7 +593,9 @@ const LeadAllocationSliders: React.FC<LeadAllocationSlidersProps> = ({
   };
 
   const setOtherWork = (percent: number) => {
-    applyChange(setOtherWorkAllocationPercentDraft(rows, percent, otherWorkCap));
+    applyChange(
+      setOtherWorkAllocationPercentDraft(rows, percent, otherWorkCap, reservedOutsidePercent),
+    );
   };
 
   const setIncluded = (key: string, included: boolean) => {
@@ -604,7 +609,9 @@ const LeadAllocationSliders: React.FC<LeadAllocationSlidersProps> = ({
   };
 
   const setLeadPercent = (key: string, percent: number) => {
-    applyChange(setLeadAllocationPercentDraft(rows, otherWorkPercent, key, percent));
+    applyChange(
+      setLeadAllocationPercentDraft(rows, otherWorkPercent, key, percent, reservedOutsidePercent),
+    );
   };
 
   return (

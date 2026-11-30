@@ -7,12 +7,35 @@ import {
   formatLeadAllocationMissingDayMenuLabel,
   formatLeadAllocationMissingDayTabLabel,
   isAllocationOverAllocated,
+  effectiveAllocationPercentForDay,
+  isAllocationDisplayTotalComplete,
+  isDailyAllocationValid,
+  normalizeAllocationForSave,
+  scaleSharesTo100,
+  setLeadAllocationPercentDraft,
+  setOtherWorkAllocationPercentDraft,
   splitMissingAllocationDatesByWeek,
+  type LeadAllocationRowState,
 } from './employeeLeadReporting';
 
 /** Lead rows as the allocation sliders hold them. */
 function leads(...percents: number[]): { percent: number }[] {
   return percents.map((percent) => ({ percent }));
+}
+
+function draftRows(
+  ...entries: Array<{ key: string; percent: number; included?: boolean }>
+): LeadAllocationRowState[] {
+  return entries.map((entry) => ({
+    key: entry.key,
+    lead_type: 'new',
+    new_lead_id: entry.key,
+    legacy_lead_id: null,
+    lead_number: entry.key,
+    client_name: entry.key,
+    percent: entry.percent,
+    included: entry.included !== false,
+  }));
 }
 
 test('a day that adds up to exactly 100% is not over-allocated', () => {
@@ -22,9 +45,61 @@ test('a day that adds up to exactly 100% is not over-allocated', () => {
 });
 
 test('an under-allocated day is not blocked', () => {
-  // Saving balances it up to 100%, which takes nothing away from the person.
+  // Under 100% is allowed and saved as entered — only over 100% is refused.
   assert.equal(allocationOverflowPercent(leads(40, 20), 0), 0);
   assert.equal(isAllocationOverAllocated(leads(40, 20), 0), false);
+});
+
+test('a day that displays as 100% counts as complete even with minute snap drift', () => {
+  assert.equal(isAllocationDisplayTotalComplete(100), true);
+  assert.equal(isAllocationDisplayTotalComplete(99.6), true);
+  assert.equal(isAllocationDisplayTotalComplete(100.4), true);
+  assert.equal(isAllocationDisplayTotalComplete(99.4), false);
+  assert.equal(isAllocationDisplayTotalComplete(100.5), false);
+});
+
+test('over-100% report days shrink shares so clocked time is not exceeded', () => {
+  assert.equal(effectiveAllocationPercentForDay(50, 80), 50);
+  assert.equal(effectiveAllocationPercentForDay(60, 150), 40);
+  assert.equal(effectiveAllocationPercentForDay(90, 150), 60);
+});
+
+test('normalizeAllocationForSave keeps under-100% percents as entered', () => {
+  const rows = draftRows({ key: 'a', percent: 25 }, { key: 'b', percent: 15 });
+  const saved = normalizeAllocationForSave(rows, 10, 30);
+  assert.equal(saved.otherWorkPercent, 10);
+  assert.deepEqual(
+    saved.rows.filter((row) => row.included).map((row) => row.percent),
+    [25, 15],
+  );
+  assert.equal(isDailyAllocationValid(saved.rows.filter((r) => r.included), saved.otherWorkPercent, 30), true);
+});
+
+test('normalizeAllocationForSave does not invent a full day when other work is alone under the cap', () => {
+  const saved = normalizeAllocationForSave([], 40, 30);
+  assert.equal(saved.otherWorkPercent, 30);
+  assert.equal(isDailyAllocationValid([], saved.otherWorkPercent, 30), true);
+});
+
+test('scaleSharesTo100 leaves a short day alone', () => {
+  assert.deepEqual(scaleSharesTo100([20, 10, 5]), [20, 10, 5]);
+});
+
+test('draft setters refuse to push a day over 100%', () => {
+  const rows = draftRows({ key: 'a', percent: 60 }, { key: 'b', percent: 30 });
+  const nextLead = setLeadAllocationPercentDraft(rows, 10, 'a', 80);
+  assert.equal(
+    nextLead.rows.find((row) => row.key === 'a')?.percent,
+    60,
+  );
+  const nextOther = setOtherWorkAllocationPercentDraft(rows, 40, 30);
+  assert.equal(nextOther.otherWorkPercent, 10);
+});
+
+test('draft setters reserve outside shares such as efforts', () => {
+  const rows = draftRows({ key: 'a', percent: 40 });
+  const next = setLeadAllocationPercentDraft(rows, 10, 'a', 90, 30);
+  assert.equal(next.rows.find((row) => row.key === 'a')?.percent, 60);
 });
 
 test('an empty day is not over-allocated', () => {

@@ -11,7 +11,7 @@ import {
 } from 'recharts';
 import {
   allocationEmployeeDateKey,
-  allocationPercentToWorkedMs,
+  allocationPercentToWorkedMsForDay,
   formatAllocationCostNis,
   formatAllocationWorkedDuration,
   salaryToHourlyRateNis,
@@ -31,6 +31,8 @@ const AREA_COLOR: Record<WorkAreaId, string> = {
   development: '#4f46e5',
 };
 
+const OTHER_WORK_COLOR = '#64748b';
+
 function effortName(effortId: string, extraEfforts: WorkEffort[]): string {
   return effortById(effortId)?.name || extraEfforts.find((effort) => effort.id === effortId)?.name || effortId;
 }
@@ -47,12 +49,13 @@ function sliceCost(
   employeeId: number,
   workDate: string,
   percent: number,
+  dayTotalPercent: number,
   clockInMsByEmployeeDate: Map<string, number>,
   salaryByEmployee: Map<number, number>,
 ): { workedMs: number; costNis: number } {
   const dayMs =
     clockInMsByEmployeeDate.get(allocationEmployeeDateKey(employeeId, workDate.slice(0, 10))) ?? 0;
-  const workedMs = allocationPercentToWorkedMs(dayMs, percent);
+  const workedMs = allocationPercentToWorkedMsForDay(dayMs, percent, dayTotalPercent);
   const gross = salaryByEmployee.get(employeeId);
   const cost = workedMsAtHourlyRateToCostNis(
     workedMs,
@@ -73,8 +76,16 @@ const AllocationAreaOverview: React.FC<{
   const model = useMemo(() => {
     const areas = new Map<WorkAreaId, { workedMs: number; costNis: number }>();
     for (const id of AREA_ORDER) areas.set(id, { workedMs: 0, costNis: 0 });
+    const otherWork = { workedMs: 0, costNis: 0 };
     const byBucket = new Map<string, Record<WorkAreaId, number>>();
     const efforts = new Map<string, { area: WorkAreaId; name: string; workedMs: number; costNis: number }>();
+    const dayTotals = new Map<string, number>();
+    const bumpDayTotal = (employeeId: number, workDate: string, percent: number) => {
+      const key = allocationEmployeeDateKey(employeeId, workDate.slice(0, 10));
+      dayTotals.set(key, (dayTotals.get(key) || 0) + (Number(percent) || 0));
+    };
+    for (const row of handlingRows) bumpDayTotal(row.employee_id, String(row.work_date), row.percent);
+    for (const row of effortRows) bumpDayTotal(row.employeeId, row.workDate, row.percent);
 
     const add = (area: WorkAreaId, date: string, workedMs: number, costNis: number) => {
       const bucket = areas.get(area)!;
@@ -92,21 +103,31 @@ const AllocationAreaOverview: React.FC<{
     };
 
     for (const row of handlingRows) {
+      const workDate = String(row.work_date).slice(0, 10);
+      const dayKey = allocationEmployeeDateKey(row.employee_id, workDate);
       const slice = sliceCost(
         row.employee_id,
-        row.work_date,
+        workDate,
         row.percent,
+        dayTotals.get(dayKey) || row.percent,
         clockInMsByEmployeeDate,
         salaryByEmployee,
       );
-      add('handling', String(row.work_date).slice(0, 10), slice.workedMs, slice.costNis);
+      if (row.is_other_work) {
+        otherWork.workedMs += slice.workedMs;
+        otherWork.costNis += slice.costNis;
+        continue;
+      }
+      add('handling', workDate, slice.workedMs, slice.costNis);
     }
 
     for (const row of effortRows) {
+      const dayKey = allocationEmployeeDateKey(row.employeeId, row.workDate);
       const slice = sliceCost(
         row.employeeId,
         row.workDate,
         row.percent,
+        dayTotals.get(dayKey) || row.percent,
         clockInMsByEmployeeDate,
         salaryByEmployee,
       );
@@ -130,8 +151,10 @@ const AllocationAreaOverview: React.FC<{
         hours: Math.round((value.workedMs / 3600000) * 10) / 10,
       };
     });
-    const totalMs = areaRows.reduce((sum, row) => sum + row.workedMs, 0);
-    const totalCost = Math.round(areaRows.reduce((sum, row) => sum + row.costNis, 0) * 100) / 100;
+    otherWork.costNis = Math.round(otherWork.costNis * 100) / 100;
+    const totalMs = areaRows.reduce((sum, row) => sum + row.workedMs, 0) + otherWork.workedMs;
+    const totalCost =
+      Math.round((areaRows.reduce((sum, row) => sum + row.costNis, 0) + otherWork.costNis) * 100) / 100;
     const dates = [...byBucket.keys()].filter(Boolean).sort();
     const weekly = dates.length > 14;
     const trendMap = new Map<string, Record<WorkAreaId, number>>();
@@ -157,7 +180,7 @@ const AllocationAreaOverview: React.FC<{
       .sort((a, b) => b.workedMs - a.workedMs)
       .slice(0, 6);
 
-    return { areaRows, totalMs, totalCost, trend, weekly, topEfforts };
+    return { areaRows, otherWork, totalMs, totalCost, trend, weekly, topEfforts };
   }, [clockInMsByEmployeeDate, customEfforts, effortRows, handlingRows, salaryByEmployee]);
 
   if (model.totalMs <= 0 && model.totalCost <= 0) return null;
@@ -169,7 +192,7 @@ const AllocationAreaOverview: React.FC<{
           <div>
             <h2 className="text-sm font-semibold text-gray-900">Where the time went</h2>
             <p className="mt-0.5 text-xs text-gray-500">
-              Handling, marketing, sales, finances, and development for the current filters.
+              Handling leads, other work, marketing, sales, finances, and development for the current filters.
               {model.weekly ? ' Days are grouped by week.' : ''}
               {hint ? ` ${hint}` : ''}
             </p>
@@ -181,7 +204,7 @@ const AllocationAreaOverview: React.FC<{
           </p>
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-5">
+        <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
           {model.areaRows.map((area) => {
             const share = model.totalMs > 0 ? Math.round((area.workedMs / model.totalMs) * 100) : 0;
             const body = (
@@ -209,6 +232,21 @@ const AllocationAreaOverview: React.FC<{
               </div>
             );
           })}
+          <div className="rounded-xl bg-gray-50 px-3 py-2.5">
+            <p className="flex items-center gap-1.5 text-xs font-semibold text-gray-700">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: OTHER_WORK_COLOR }} />
+              Other work
+            </p>
+            <p className="mt-1 text-sm font-bold text-gray-900">
+              {formatAllocationWorkedDuration(model.otherWork.workedMs)}
+            </p>
+            <p className="text-[11px] text-gray-500">
+              {model.totalMs > 0
+                ? Math.round((model.otherWork.workedMs / model.totalMs) * 100)
+                : 0}
+              % · {formatAllocationCostNis(model.otherWork.costNis)}
+            </p>
+          </div>
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-5">
