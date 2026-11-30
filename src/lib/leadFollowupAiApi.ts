@@ -346,7 +346,7 @@ export function formatRequiredDocumentLinksBlock(links: FollowupDocumentLinks): 
   if (links.invoiceUrl) lines.push(`- invoice: ${links.invoiceUrl}`);
   if (links.portalUrl) lines.push(`- portal: ${links.portalUrl}`);
   if (!lines.length) return '';
-  return `REQUIRED LINKS — copy the exact https URL onto its own line when the staff asks for that document. Never invent a URL. Never use example.com.\n${lines.join('\n')}`;
+  return `REQUIRED LINKS — when the staff asks for that document, paste the exact https URL on its own line. The CRM turns each URL into a short clickable label (Agreement Link, Power of Attorney, Invoice, Client Portal). Never invent a URL. Never use example.com.\n${lines.join('\n')}`;
 }
 
 export function withRequiredDocumentLinks(caseFile: string): string {
@@ -357,6 +357,16 @@ export function withRequiredDocumentLinks(caseFile: string): string {
 const REAL_CONTRACT_URL_RE = /https?:\/\/[^\s]*\/(?:public-contract|public-legacy-contract)\/[^\s<>)"']+/i;
 const REAL_POA_URL_RE = /https?:\/\/[^\s]*\/poa\/[^\s<>)"']+/i;
 const REAL_INVOICE_URL_RE = /https?:\/\/[^\s]*\/public-proforma(?:-legacy)?\/[^\s<>)"']+/i;
+const REAL_PORTAL_URL_RE = /https?:\/\/[^\s]*\/portal\/[^\s<>)"']+/i;
+const BARE_HTTPS_URL_RE = /https?:\/\/[^\s<>"')\]]+/gi;
+const MARKDOWN_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gi;
+
+export const CRM_EMAIL_LINK_LABELS = {
+  contract: 'Agreement Link',
+  poa: 'Power of Attorney',
+  invoice: 'Invoice',
+  portal: 'Client Portal',
+} as const;
 
 function insertUrlBeforeSignoff(draft: string, url: string): string {
   const closeRe =
@@ -366,6 +376,98 @@ function insertUrlBeforeSignoff(draft: string, url: string): string {
     return `${draft.slice(0, match.index).trimEnd()}\n\n${url}\n\n${draft.slice(match.index)}`;
   }
   return `${draft.trimEnd()}\n\n${url}\n`;
+}
+
+function escapeEmailLinkLabel(label: string): string {
+  return String(label)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function labeledEmailAnchor(url: string, label: string): string {
+  const cleanUrl = String(url || '').trim().replace(/[.,;)+]+$/, '');
+  if (!cleanUrl) return '';
+  const safeHref = cleanUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeEmailLinkLabel(label)}</a>`;
+}
+
+function labelForCrmEmailUrl(url: string, links?: FollowupDocumentLinks | null): string | null {
+  const clean = String(url || '').trim().replace(/[.,;)+]+$/, '');
+  if (!clean) return null;
+  if (links?.portalUrl && clean === links.portalUrl) return CRM_EMAIL_LINK_LABELS.portal;
+  if (links?.poaUrl && clean === links.poaUrl) return CRM_EMAIL_LINK_LABELS.poa;
+  if (links?.invoiceUrl && clean === links.invoiceUrl) return CRM_EMAIL_LINK_LABELS.invoice;
+  if (links?.contractSigningUrl && clean === links.contractSigningUrl) return CRM_EMAIL_LINK_LABELS.contract;
+  if (REAL_PORTAL_URL_RE.test(clean)) return CRM_EMAIL_LINK_LABELS.portal;
+  if (REAL_POA_URL_RE.test(clean)) return CRM_EMAIL_LINK_LABELS.poa;
+  if (REAL_INVOICE_URL_RE.test(clean)) return CRM_EMAIL_LINK_LABELS.invoice;
+  if (REAL_CONTRACT_URL_RE.test(clean)) return CRM_EMAIL_LINK_LABELS.contract;
+  return null;
+}
+
+/**
+ * Turn bare CRM URLs (and markdown [Label](url) forms) into short clickable anchors.
+ * Contract URLs become the rich Agreement Link preview card when previewHtml is enabled.
+ */
+export function shortenCrmLinksInEmailDraft(
+  draft: string,
+  links?: FollowupDocumentLinks | null,
+  options?: { previewHtml?: boolean },
+): string {
+  if (!draft.trim()) return draft;
+
+  const blocks: string[] = [];
+  const stash = (html: string) => {
+    const token = `@@CRMLINKBLOCK${blocks.length}@@`;
+    blocks.push(html);
+    return token;
+  };
+
+  let next = String(draft)
+    .replace(/<a\s+[^>]*>[\s\S]*?<\/a>/gi, (match) => stash(match))
+    .replace(/<div\b[^>]*data-contract-preview[\s\S]*?<\/div>/gi, (match) => stash(match));
+
+  next = next.replace(MARKDOWN_LINK_RE, (_match, label: string, url: string) => {
+    const crmLabel = labelForCrmEmailUrl(url, links);
+    if (!crmLabel && !REAL_CONTRACT_URL_RE.test(url) && !REAL_POA_URL_RE.test(url) && !REAL_INVOICE_URL_RE.test(url) && !REAL_PORTAL_URL_RE.test(url)) {
+      return stash(labeledEmailAnchor(url, String(label || '').trim() || url));
+    }
+    if (REAL_CONTRACT_URL_RE.test(url) || (links?.contractSigningUrl && url === links.contractSigningUrl)) {
+      return url; // leave bare for applyContractLinkPreviewHtml
+    }
+    return stash(labeledEmailAnchor(url, crmLabel || String(label || '').trim() || url));
+  });
+
+  next = next.replace(BARE_HTTPS_URL_RE, (url) => {
+    const clean = url.replace(/[.,;)+]+$/, '');
+    const trailing = url.slice(clean.length);
+    if (REAL_CONTRACT_URL_RE.test(clean) || (links?.contractSigningUrl && clean === links.contractSigningUrl)) {
+      return `${clean}${trailing}`;
+    }
+    const label = labelForCrmEmailUrl(clean, links);
+    if (!label) return url;
+    return `${stash(labeledEmailAnchor(clean, label))}${trailing}`;
+  });
+
+  if (options?.previewHtml !== false) {
+    next = applyContractLinkPreviewHtml(next);
+  } else {
+    next = next.replace(BARE_HTTPS_URL_RE, (url) => {
+      const clean = url.replace(/[.,;)+]+$/, '');
+      const trailing = url.slice(clean.length);
+      if (!REAL_CONTRACT_URL_RE.test(clean) && !(links?.contractSigningUrl && clean === links.contractSigningUrl)) {
+        return url;
+      }
+      return `${stash(labeledEmailAnchor(clean, CRM_EMAIL_LINK_LABELS.contract))}${trailing}`;
+    });
+  }
+
+  blocks.forEach((html, index) => {
+    next = next.replace(`@@CRMLINKBLOCK${index}@@`, html);
+  });
+  return next;
 }
 
 export function applyCrmDocumentLinksToEmailDraft(
@@ -404,11 +506,7 @@ export function applyCrmDocumentLinksToEmailDraft(
     }
   }
 
-  if (options?.previewHtml !== false && links.contractSigningUrl && wantsContract) {
-    next = applyContractLinkPreviewHtml(next);
-  }
-
-  return next;
+  return shortenCrmLinksInEmailDraft(next, links, options);
 }
 
 const EXPERT_ELIGIBILITY_HEADING = 'EXPERT ELIGIBILITY:';

@@ -110,6 +110,20 @@ const QUALITY_EVENT_LABEL: Record<string, string> = {
   memory_not_loaded: 'Preferences were not loaded',
 };
 
+function knowledgeWriteErrorToast(message?: string): string | null {
+  if (!message) return null;
+  if (/Failed to fetch|Load failed|NetworkError|internet connection appears to be offline/i.test(message)) {
+    return 'Network is offline. Reconnect, refresh, then save again.';
+  }
+  if (/permission denied|row-level security|rls|42501|PGRST301/i.test(message)) {
+    return 'Could not save. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql (superuser + auth_id required).';
+  }
+  if (/ai_knowledge|schema cache|does not exist/i.test(message)) {
+    return 'Run sql/2026-11-30_rmq_ai_control_superuser_write.sql, then save again.';
+  }
+  return message;
+}
+
 function memoryStatusLabel(status: MemoryUseReview['status']): string {
   if (status === 'used') return 'Used';
   if (status === 'missed') return 'Missed';
@@ -123,6 +137,87 @@ function memoryStatusClass(status: MemoryUseReview['status']): string {
   if (status === 'missed' || status === 'not_sent') return 'text-red-600';
   if (status === 'not_checked') return 'text-amber-600';
   return 'text-gray-400';
+}
+
+type LearningHealth = 'healthy' | 'weak' | 'broken' | 'new';
+
+type RememberedRow = {
+  id: string;
+  userId: string;
+  fact: string;
+  category: string;
+  sourceType: string;
+  evidenceCount: number;
+  at: string | null;
+  name: string;
+  photo: string | null;
+  review: MemoryUseReview;
+};
+
+type LearningEmployeeRow = {
+  userId: string;
+  name: string;
+  photo: string | null;
+  prefs: number;
+  autoSaved: number;
+  toolSaved: number;
+  reinforced: number;
+  followed: number;
+  missed: number;
+  waiting: number;
+  notSent: number;
+  chats: number;
+  lastLearned: string | null;
+  health: LearningHealth;
+};
+
+function isAutoMemorySource(sourceType: string): boolean {
+  return /auto_turn|chat_summary|summary_flush|heuristic/i.test(sourceType || '');
+}
+
+function learningHealthFor(row: {
+  prefs: number;
+  followed: number;
+  missed: number;
+  notSent: number;
+  chats: number;
+}): LearningHealth {
+  const tested = row.followed + row.missed;
+  if (row.prefs === 0) {
+    if (row.chats >= 5) return 'broken';
+    if (row.chats >= 1) return 'weak';
+    return 'new';
+  }
+  if (row.missed > row.followed && row.missed >= 1) return 'broken';
+  if (tested === 0) {
+    if (row.notSent > Math.max(1, Math.floor(row.prefs / 2))) return 'weak';
+    return 'new';
+  }
+  if (row.followed >= row.missed) return 'healthy';
+  return 'weak';
+}
+
+function learningHealthLabel(health: LearningHealth): string {
+  if (health === 'healthy') return 'Healthy';
+  if (health === 'weak') return 'Weak';
+  if (health === 'broken') return 'Broken';
+  return 'New';
+}
+
+function learningHealthClass(health: LearningHealth): string {
+  if (health === 'healthy') return 'text-emerald-600';
+  if (health === 'weak') return 'text-amber-600';
+  if (health === 'broken') return 'text-red-600';
+  return 'text-gray-400';
+}
+
+function memorySourceLabel(sourceType: string): string {
+  if (/auto_turn/i.test(sourceType)) return 'Auto turn';
+  if (/chat_summary_extract/i.test(sourceType)) return 'Summary extract';
+  if (/chat_summary/i.test(sourceType)) return 'Chat summary';
+  if (/explicit|save_user|tool/i.test(sourceType)) return 'Tool save';
+  if (!sourceType) return 'Unknown';
+  return sourceType.replaceAll('_', ' ');
 }
 
 const FEEDBACK_REASON_LABEL: Record<string, string> = {
@@ -306,18 +401,8 @@ export default function RmqAiControlPage() {
   const [usagePhotos, setUsagePhotos] = useState<Record<string, string | null>>({});
   const [qualityProblems, setQualityProblems] = useState<Array<{ name: string; count: number }>>([]);
   const [qualityRecent, setQualityRecent] = useState<Array<{ name: string; at: string }>>([]);
-  const [remembered, setRemembered] = useState<
-    Array<{
-      id: string;
-      userId: string;
-      fact: string;
-      category: string;
-      at: string | null;
-      name: string;
-      photo: string | null;
-      review: MemoryUseReview;
-    }>
-  >([]);
+  const [remembered, setRemembered] = useState<RememberedRow[]>([]);
+  const [learningExpandUserId, setLearningExpandUserId] = useState<string | null>(null);
   const [guides, setGuides] = useState<ChatGuideRow[]>([]);
   const [guideCategory, setGuideCategory] = useState<ChatGuideCategory>('rule');
   const [guideDraft, setGuideDraft] = useState<{ id: string | null; title: string; body: string } | null>(null);
@@ -328,6 +413,7 @@ export default function RmqAiControlPage() {
   const [filterTo, setFilterTo] = useState('');
   const [filterTopic, setFilterTopic] = useState('');
   const pageRef = useRef<HTMLDivElement>(null);
+  const rememberedSectionRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     const closeOnClickAway = (event: PointerEvent) => {
@@ -381,16 +467,19 @@ export default function RmqAiControlPage() {
 
     const memoryRows = await supabase
       .from('ai_user_memory')
-      .select('id, user_id, fact, category, durability, expires_at, updated_at, created_at')
+      .select(
+        'id, user_id, fact, category, source_type, evidence_count, durability, expires_at, updated_at, created_at',
+      )
       .eq('active', true)
       .order('updated_at', { ascending: false })
-      .limit(200);
+      .limit(400);
     const memoryData = (memoryRows.data || []).filter((row) => {
       const fact = String(row.fact || '').trim();
       if (!fact || fact.startsWith('Recent work:')) return false;
       if (typeof row.expires_at === 'string' && Date.parse(row.expires_at) <= Date.now()) return false;
       return true;
     });
+    const memoryById = new Map(memoryData.map((row) => [String(row.id), row]));
     const memoryUserIds = [...new Set(memoryData.map((row) => String(row.user_id || '')).filter(Boolean))];
     const memoryNames: Record<string, string> = {};
     const memoryPhotos: Record<string, string | null> = {};
@@ -446,16 +535,21 @@ export default function RmqAiControlPage() {
     }
     const reviews = reviewMemoryUse(memoryInputs, memoryChats);
     setRemembered(
-      memoryInputs.map((row) => ({
-        id: row.id,
-        userId: row.userId,
-        fact: row.fact,
-        category: String(memoryData.find((item) => String(item.id) === row.id)?.category || 'preference'),
-        at: row.at,
-        name: memoryNames[row.userId] || 'Employee',
-        photo: memoryPhotos[row.userId] || null,
-        review: reviews[row.id] || { status: 'waiting', note: 'No later chat to test this yet.' },
-      })),
+      memoryInputs.map((row) => {
+        const raw = memoryById.get(row.id);
+        return {
+          id: row.id,
+          userId: row.userId,
+          fact: row.fact,
+          category: String(raw?.category || 'preference'),
+          sourceType: String(raw?.source_type || ''),
+          evidenceCount: Math.max(1, Number(raw?.evidence_count) || 1),
+          at: row.at,
+          name: memoryNames[row.userId] || 'Employee',
+          photo: memoryPhotos[row.userId] || null,
+          review: reviews[row.id] || { status: 'waiting', note: 'No later chat to test this yet.' },
+        };
+      }),
     );
 
     const chats = await supabase
@@ -514,12 +608,13 @@ export default function RmqAiControlPage() {
   const filteredRemembered = useMemo(() => {
     return remembered.filter((row) => {
       if (filterEmployee && row.userId !== filterEmployee) return false;
+      if (learningExpandUserId && row.userId !== learningExpandUserId) return false;
       const day = (row.at || '').slice(0, 10);
       if (filterFrom && (!day || day < filterFrom)) return false;
       if (filterTo && (!day || day > filterTo)) return false;
       return true;
     });
-  }, [remembered, filterEmployee, filterFrom, filterTo]);
+  }, [remembered, filterEmployee, learningExpandUserId, filterFrom, filterTo]);
   const filteredUsageChats = useMemo(() => {
     return usageChats.filter((row) => {
       if (filterEmployee && String(row.user_id || '') !== filterEmployee) return false;
@@ -530,13 +625,135 @@ export default function RmqAiControlPage() {
       return true;
     });
   }, [usageChats, filterEmployee, filterFrom, filterTo, filterTopic]);
-  const employeeOptions = useMemo(
-    () =>
-      Object.entries(usageNames)
-        .map(([id, name]) => ({ id, name, photo: usagePhotos[id] || null }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [usageNames, usagePhotos],
-  );
+  const employeeOptions = useMemo(() => {
+    const byId = new Map<string, { id: string; name: string; photo: string | null }>();
+    for (const [id, name] of Object.entries(usageNames)) {
+      byId.set(id, { id, name, photo: usagePhotos[id] || null });
+    }
+    for (const row of remembered) {
+      if (!row.userId || byId.has(row.userId)) continue;
+      byId.set(row.userId, { id: row.userId, name: row.name, photo: row.photo });
+    }
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [usageNames, usagePhotos, remembered]);
+  const learningByEmployee = useMemo(() => {
+    const chatCounts = new Map<string, number>();
+    for (const row of filteredUsageChats) {
+      const id = String(row.user_id || '');
+      if (!id) continue;
+      chatCounts.set(id, (chatCounts.get(id) || 0) + 1);
+    }
+    const datedRemembered = remembered.filter((row) => {
+      if (filterEmployee && row.userId !== filterEmployee) return false;
+      const day = (row.at || '').slice(0, 10);
+      if (filterFrom && (!day || day < filterFrom)) return false;
+      if (filterTo && (!day || day > filterTo)) return false;
+      return true;
+    });
+    const byUser = new Map<
+      string,
+      {
+        userId: string;
+        name: string;
+        photo: string | null;
+        prefs: number;
+        autoSaved: number;
+        toolSaved: number;
+        reinforced: number;
+        followed: number;
+        missed: number;
+        waiting: number;
+        notSent: number;
+        lastLearned: string | null;
+      }
+    >();
+    for (const row of datedRemembered) {
+      const current = byUser.get(row.userId) || {
+        userId: row.userId,
+        name: row.name,
+        photo: row.photo,
+        prefs: 0,
+        autoSaved: 0,
+        toolSaved: 0,
+        reinforced: 0,
+        followed: 0,
+        missed: 0,
+        waiting: 0,
+        notSent: 0,
+        lastLearned: null as string | null,
+      };
+      current.prefs += 1;
+      if (isAutoMemorySource(row.sourceType)) current.autoSaved += 1;
+      else current.toolSaved += 1;
+      if (row.evidenceCount > 1) current.reinforced += 1;
+      if (row.review.status === 'used') current.followed += 1;
+      else if (row.review.status === 'missed') current.missed += 1;
+      else if (row.review.status === 'not_sent') current.notSent += 1;
+      else current.waiting += 1;
+      if (row.at && (!current.lastLearned || row.at > current.lastLearned)) current.lastLearned = row.at;
+      byUser.set(row.userId, current);
+    }
+    for (const userId of chatCounts.keys()) {
+      if (byUser.has(userId)) continue;
+      byUser.set(userId, {
+        userId,
+        name: usageNames[userId] || 'Employee',
+        photo: usagePhotos[userId] || null,
+        prefs: 0,
+        autoSaved: 0,
+        toolSaved: 0,
+        reinforced: 0,
+        followed: 0,
+        missed: 0,
+        waiting: 0,
+        notSent: 0,
+        lastLearned: null,
+      });
+    }
+    const rows: LearningEmployeeRow[] = [...byUser.values()].map((row) => {
+      const chats = chatCounts.get(row.userId) || 0;
+      return {
+        ...row,
+        chats,
+        health: learningHealthFor({ ...row, chats }),
+      };
+    });
+    const rank: Record<LearningHealth, number> = { broken: 0, weak: 1, new: 2, healthy: 3 };
+    return rows.sort(
+      (a, b) =>
+        rank[a.health] - rank[b.health] ||
+        b.missed - a.missed ||
+        b.prefs - a.prefs ||
+        a.name.localeCompare(b.name),
+    );
+  }, [
+    remembered,
+    filteredUsageChats,
+    filterEmployee,
+    filterFrom,
+    filterTo,
+    usageNames,
+    usagePhotos,
+  ]);
+  const learningFirmStats = useMemo(() => {
+    const withChats = learningByEmployee.filter((row) => row.chats > 0);
+    const withPrefs = learningByEmployee.filter((row) => row.prefs > 0);
+    const learnersAmongChatters = withChats.filter((row) => row.prefs > 0).length;
+    const followed = learningByEmployee.reduce((sum, row) => sum + row.followed, 0);
+    const missed = learningByEmployee.reduce((sum, row) => sum + row.missed, 0);
+    const tested = followed + missed;
+    return {
+      learningRate: withChats.length > 0 ? learnersAmongChatters / withChats.length : 0,
+      applyRate: tested > 0 ? followed / tested : null,
+      employeesWithPrefs: withPrefs.length,
+      employeesWithChats: withChats.length,
+      followed,
+      missed,
+      healthy: learningByEmployee.filter((row) => row.health === 'healthy').length,
+      weak: learningByEmployee.filter((row) => row.health === 'weak').length,
+      broken: learningByEmployee.filter((row) => row.health === 'broken').length,
+    };
+  }, [learningByEmployee]);
   const employeeUsage = useMemo(
     () => usageByEmployee(filteredUsageChats, usageNames, usagePhotos),
     [filteredUsageChats, usageNames, usagePhotos],
@@ -574,10 +791,13 @@ export default function RmqAiControlPage() {
     }
     setKnowledgeSaving(true);
     if (knowledgeDraft.id) {
-      const ok = await replaceKnowledgeText(knowledgeDraft.id, title, body);
+      const result = await replaceKnowledgeText(knowledgeDraft.id, title, body);
       setKnowledgeSaving(false);
-      if (!ok) {
-        toast.error('Could not save the text. Run sql/2026-11-25_ai_knowledge_chunks_edit.sql');
+      if (!result.ok) {
+        toast.error(
+          knowledgeWriteErrorToast(result.error) ||
+            'Could not save the text. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql',
+        );
         return;
       }
       toast.success('Text saved');
@@ -585,7 +805,10 @@ export default function RmqAiControlPage() {
       const result = await ingestKnowledgeText({ title, text: body, scope: 'firm' });
       setKnowledgeSaving(false);
       if (!result?.chunks) {
-        toast.error('Could not save the file. Run the RMQ AI knowledge SQL first.');
+        toast.error(
+          knowledgeWriteErrorToast(result?.error) ||
+            'Could not save the file. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql',
+        );
         return;
       }
       toast.success('Added');
@@ -607,9 +830,13 @@ export default function RmqAiControlPage() {
     setGuideSaving(false);
     if (!result.ok) {
       toast.error(
-        result.missingTable
-          ? 'Run sql/2026-11-25_ai_chat_guides.sql, then save again.'
-          : 'Could not save. Superuser access is required.',
+        result.offline
+          ? 'Network is offline. Reconnect, refresh, then save again.'
+          : result.missingTable
+            ? 'Run sql/2026-11-30_rmq_ai_control_superuser_write.sql, then save again.'
+            : result.needsSuperuser
+              ? 'Could not save. Your users.auth_id must match the signed-in session and is_superuser must be true. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql.'
+              : result.message || 'Could not save the rule.',
       );
       return;
     }
@@ -675,7 +902,10 @@ export default function RmqAiControlPage() {
                   setTab('knowledge');
                   void refresh();
                 } else {
-                  toast.error('Could not save the file. Run the RMQ AI knowledge SQL first.');
+                  toast.error(
+                    knowledgeWriteErrorToast(result?.error) ||
+                      'Could not save the file. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql',
+                  );
                 }
               });
             }}
@@ -826,9 +1056,141 @@ export default function RmqAiControlPage() {
           empty="No problem events saved yet. Thumbs down and tool failures show up here."
         />
         <section className="rounded-2xl border border-gray-200 bg-white p-4 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-semibold text-gray-900">Learning by employee</h2>
+              <p className="mt-1 max-w-3xl text-sm leading-relaxed text-gray-500">
+                Whether self-learning is saving preferences and whether later replies follow them. Click a row to inspect that person&apos;s facts.
+              </p>
+            </div>
+            {learningExpandUserId ? (
+              <button
+                type="button"
+                className="btn btn-sm rounded-full border border-gray-200 bg-white text-gray-700 hover:bg-gray-100"
+                onClick={() => setLearningExpandUserId(null)}
+              >
+                Show all facts
+              </button>
+            ) : null}
+          </div>
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-xl border border-gray-100 bg-gray-50 px-3 py-2">
+              <p className="text-xs font-medium uppercase tracking-wide text-gray-400">Learning rate</p>
+              <p className="mt-1 text-xl font-semibold text-gray-900">
+                {learningFirmStats.employeesWithChats > 0 ? pct(learningFirmStats.learningRate) : '—'}
+              </p>
+              <p className="mt-0.5 text-xs text-gray-500">
+                {learningFirmStats.employeesWithPrefs} with prefs · {learningFirmStats.employeesWithChats} used AI
+              </p>
+            </div>
+            <div className="rounded-xl border border-gray-100 bg-gray-50 px-3 py-2">
+              <p className="text-xs font-medium uppercase tracking-wide text-gray-400">Apply rate</p>
+              <p className="mt-1 text-xl font-semibold text-gray-900">
+                {learningFirmStats.applyRate == null ? '—' : pct(learningFirmStats.applyRate)}
+              </p>
+              <p className="mt-0.5 text-xs text-gray-500">
+                {learningFirmStats.followed} followed · {learningFirmStats.missed} missed
+              </p>
+            </div>
+            <div className="rounded-xl border border-gray-100 bg-gray-50 px-3 py-2">
+              <p className="text-xs font-medium uppercase tracking-wide text-gray-400">Healthy</p>
+              <p className="mt-1 text-xl font-semibold text-emerald-600">{learningFirmStats.healthy}</p>
+              <p className="mt-0.5 text-xs text-gray-500">Prefs saved and applied</p>
+            </div>
+            <div className="rounded-xl border border-gray-100 bg-gray-50 px-3 py-2">
+              <p className="text-xs font-medium uppercase tracking-wide text-gray-400">Needs attention</p>
+              <p className="mt-1 text-xl font-semibold text-red-600">
+                {learningFirmStats.broken + learningFirmStats.weak}
+              </p>
+              <p className="mt-0.5 text-xs text-gray-500">
+                {learningFirmStats.broken} broken · {learningFirmStats.weak} weak
+              </p>
+            </div>
+          </div>
+          {learningByEmployee.length === 0 ? (
+            <p className="mt-4 text-sm text-gray-500">
+              No AI chats or saved preferences for this filter. Run sql/2026-11-25_ai_user_memory_superuser_read.sql if memories are missing.
+            </p>
+          ) : (
+            <ul className="mt-4 divide-y divide-gray-200">
+              {learningByEmployee.map((row) => {
+                const open = learningExpandUserId === row.userId;
+                const applyDenom = row.followed + row.missed;
+                return (
+                  <li key={row.userId}>
+                    <button
+                      type="button"
+                      className={`flex w-full items-start gap-3 py-3 text-left hover:bg-gray-50 ${open ? 'bg-gray-50' : ''}`}
+                      onClick={() => {
+                        setLearningExpandUserId((current) => (current === row.userId ? null : row.userId));
+                        window.setTimeout(() => {
+                          rememberedSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                        }, 50);
+                      }}
+                    >
+                      <EmployeeAvatar name={row.name} photo={row.photo} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-sm font-medium text-gray-900">{row.name}</p>
+                          <span className={`text-sm font-semibold ${learningHealthClass(row.health)}`}>
+                            {learningHealthLabel(row.health)}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-gray-500">
+                          {row.prefs} prefs · {row.autoSaved} auto · {row.toolSaved} tool · {row.reinforced} reinforced ·{' '}
+                          {row.followed} followed · {row.missed} missed
+                          {applyDenom > 0 ? ` · ${pct(row.followed / applyDenom)} apply` : ''}
+                          {row.chats > 0 ? ` · ${row.chats} chats` : ''}
+                          {row.lastLearned ? ` · last ${formatFeedbackWhen(row.lastLearned)}` : ''}
+                        </p>
+                      </div>
+                      <ChevronDownIcon
+                        className={`mt-1 h-4 w-4 shrink-0 text-gray-400 transition ${open ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                    {open ? (
+                      <div className="mb-3 ml-11 rounded-xl border border-gray-100 bg-gray-50 px-3 py-2">
+                        {filteredRemembered.length === 0 ? (
+                          <p className="text-xs text-gray-500">
+                            {row.prefs === 0
+                              ? 'No preferences saved yet for this employee. Auto-learn runs after each chat turn when they state a lasting preference.'
+                              : 'No preference rows match the current date filter.'}
+                          </p>
+                        ) : (
+                          <ul className="divide-y divide-gray-200">
+                            {filteredRemembered.map((fact) => (
+                              <li key={fact.id} className="py-2">
+                                <div className="flex items-start justify-between gap-3">
+                                  <p className="text-sm leading-relaxed text-gray-900">{fact.fact}</p>
+                                  <span
+                                    className={`shrink-0 text-xs font-semibold ${memoryStatusClass(fact.review.status)}`}
+                                  >
+                                    {memoryStatusLabel(fact.review.status)}
+                                  </span>
+                                </div>
+                                <p className="mt-1 text-xs text-gray-400">
+                                  {memorySourceLabel(fact.sourceType)} · {fact.category}
+                                  {fact.evidenceCount > 1 ? ` · reinforced ×${fact.evidenceCount}` : ''}
+                                  {formatFeedbackWhen(fact.at) ? ` · ${formatFeedbackWhen(fact.at)}` : ''}
+                                </p>
+                                <p className="mt-1 text-xs leading-relaxed text-gray-500">{fact.review.note}</p>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+        <section ref={rememberedSectionRef} className="rounded-2xl border border-gray-200 bg-white p-4 shadow-sm">
           <h2 className="font-semibold text-gray-900">Remembered by employees</h2>
           <p className="mt-1 text-sm text-gray-500">
             Each line is checked against later chats: whether it was sent, whether a reply followed it, or whether a draft ignored it.
+            {learningExpandUserId ? ' Showing the employee selected above.' : ''}
           </p>
           {filteredRemembered.length === 0 ? (
             <p className="mt-4 text-sm text-gray-500">
@@ -849,7 +1211,8 @@ export default function RmqAiControlPage() {
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-gray-400">
-                      {row.name} · {row.category}
+                      {row.name} · {memorySourceLabel(row.sourceType)} · {row.category}
+                      {row.evidenceCount > 1 ? ` · ×${row.evidenceCount}` : ''}
                       {formatFeedbackWhen(row.at) ? ` · ${formatFeedbackWhen(row.at)}` : ''}
                     </p>
                     <p className="mt-1 text-xs leading-relaxed text-gray-500">{row.review.note}</p>
@@ -1037,7 +1400,7 @@ export default function RmqAiControlPage() {
                               toast.success('Now firm-wide. Everyone can use this playbook.');
                               void refresh();
                             } else {
-                              toast.error('Could not make it firm-wide. Run sql/2026-09-02_rmq_ai_v1_knowledge_manage.sql');
+                              toast.error('Could not make it firm-wide. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql');
                             }
                           });
                         }}
@@ -1055,7 +1418,7 @@ export default function RmqAiControlPage() {
                               toast.success('Approved for the firm.');
                               void refresh();
                             } else {
-                              toast.error('Could not approve. Run the knowledge manage SQL.');
+                              toast.error('Could not approve. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql');
                             }
                           });
                         }}
@@ -1075,7 +1438,7 @@ export default function RmqAiControlPage() {
                             toast.success('Knowledge file removed.');
                             void refresh();
                           } else {
-                            toast.error('Could not delete. Run sql/2026-09-02_rmq_ai_v1_knowledge_manage.sql');
+                            toast.error('Could not delete. Run sql/2026-11-30_rmq_ai_control_superuser_write.sql');
                           }
                         });
                       }}
@@ -1108,7 +1471,13 @@ export default function RmqAiControlPage() {
             <div>
               <h2 className="font-semibold text-gray-900">Rules and service</h2>
               <p className="mt-1 text-sm text-gray-500">
-                {GUIDE_TABS.find((item) => item.id === guideCategory)?.hint} Active rows are sent with every chat.
+                {GUIDE_TABS.find((item) => item.id === guideCategory)?.hint}{' '}
+                {guides.filter((row) => row.is_active).length} active
+                {' · '}
+                {guides.filter((row) => row.is_active && row.category === 'rule').length} rules,{' '}
+                {guides.filter((row) => row.is_active && row.category === 'behavior').length} behaviour,{' '}
+                {guides.filter((row) => row.is_active && row.category === 'service').length} service — injected into
+                every RMQ AI reply.
               </p>
             </div>
             <button

@@ -1,20 +1,36 @@
+/** Normalize Pelecard numeric codes (`0311` / `311` / `0` → padded digits). */
+export function normalizePelecardStatusCode(statusCode?: string | null): string {
+  const raw = String(statusCode || '').trim();
+  if (!raw) return '';
+  if (/^\d+$/.test(raw)) {
+    const trimmed = raw.replace(/^0+(?=\d)/, '') || '0';
+    if (trimmed === '0') return '000';
+    return trimmed.length <= 3 ? trimmed.padStart(3, '0') : trimmed;
+  }
+  return raw;
+}
+
 /** Pelecard codes that mean the hosted checkout iframe session timed out (not terminal permission errors). */
 export function isPelecardSessionExpiredCode(statusCode?: string | null): boolean {
-  const code = (statusCode || '').trim();
+  const code = normalizePelecardStatusCode(statusCode);
   return code === '301' || code === '302';
 }
 
 /** Pelecard 000 (and 0 / 00) means the charge was approved — not a failure. */
 export function isPelecardApprovedCode(statusCode?: string | null): boolean {
-  const code = String(statusCode || '').trim();
-  if (!code) return false;
-  if (/^\d+$/.test(code)) return code.padStart(3, '0') === '000';
+  const code = normalizePelecardStatusCode(statusCode);
   return code === '000';
+}
+
+/** Duplicate / in-flight request — not a card decline; charge may still complete. */
+export function isPelecardInFlightDuplicateCode(statusCode?: string | null): boolean {
+  const code = normalizePelecardStatusCode(statusCode);
+  return code === '311' || code === '0311';
 }
 
 /** Terminal / acquirer permission — transaction type or CNP settings on the Pelecard terminal. */
 export function isPelecardTerminalConfigCode(statusCode?: string | null): boolean {
-  const code = (statusCode || '').trim();
+  const code = normalizePelecardStatusCode(statusCode);
   return code === '113' || code === '303';
 }
 
@@ -29,11 +45,26 @@ type FailureCopyInput = {
   statusDescription?: string | null;
   urlReason?: string | null;
   variant?: 'success' | 'failed' | 'cancelled';
+  /** Staff / history only — never enable on public payment pages. */
+  allowRawDescription?: boolean;
 };
+
+function getPelecardInFlightCopy(): PelecardFailureCopy {
+  return {
+    title: 'Payment still processing',
+    explanation:
+      'A payment request is already in progress for this link. No second charge should be started yet.',
+    actions: [
+      'Wait a minute, then refresh this page in the same browser tab.',
+      'Do not open the payment link in multiple tabs or press Pay again.',
+      'Contact our office only if the status does not update after a few minutes.',
+    ],
+  };
+}
 
 /** User-facing title + explanation + next steps for a failed or incomplete payment. */
 export function getPelecardFailureCopy(input: FailureCopyInput): PelecardFailureCopy {
-  const code = (input.statusCode || '').trim();
+  const code = normalizePelecardStatusCode(input.statusCode);
   const reason = (input.urlReason || '').trim();
 
   if (reason === 'server_error') {
@@ -47,6 +78,10 @@ export function getPelecardFailureCopy(input: FailureCopyInput): PelecardFailure
         'Do not start a new payment until we confirm whether the charge went through.',
       ],
     };
+  }
+
+  if (reason === 'in_progress' || isPelecardInFlightDuplicateCode(code)) {
+    return getPelecardInFlightCopy();
   }
 
   if (
@@ -222,16 +257,19 @@ export function getPelecardFailureCopy(input: FailureCopyInput): PelecardFailure
     return getPelecardCancelledCopy();
   }
 
-  const description = (input.statusDescription || '').trim();
-  if (description) {
-    return {
-      title: 'Payment not completed',
-      explanation: description,
-      actions: [
-        'Try again with another card or contact your bank.',
-        'Contact our office if you need help.',
-      ],
-    };
+  // Public pages never show raw Pelecard text (codes, "Request already in process", etc.).
+  if (input.allowRawDescription) {
+    const description = (input.statusDescription || '').trim();
+    if (description) {
+      return {
+        title: 'Payment not completed',
+        explanation: description,
+        actions: [
+          'Try again with another card or contact your bank.',
+          'Contact our office if you need help.',
+        ],
+      };
+    }
   }
 
   return {
@@ -256,15 +294,16 @@ export function getPelecardCancelledCopy(): PelecardFailureCopy {
   };
 }
 
-/** Pull a 3-digit Pelecard status code from stored text such as `[004] declined` or `StatusCode: 113`. */
+/** Pull a Pelecard status code from stored text such as `[004] declined` or `StatusCode: 0311`. */
 export function extractPelecardCodeFromText(text?: string | null): string | null {
   const value = String(text || '').trim();
   if (!value) return null;
   const labeled =
-    value.match(/\[(\d{3})\]/) ||
-    value.match(/status\s*code[:\s]+(\d{3})/i) ||
-    value.match(/^(\d{3})\b/);
-  return labeled ? labeled[1] : null;
+    value.match(/\[(\d{3,4})\]/) ||
+    value.match(/status\s*code[:\s]+(\d{3,4})/i) ||
+    value.match(/error\s*code[:\s]+(\d{3,4})/i) ||
+    value.match(/^(\d{3,4})\b/);
+  return labeled ? normalizePelecardStatusCode(labeled[1]) : null;
 }
 
 export type PelecardHistoryStatusView = {
@@ -281,13 +320,23 @@ export function formatPelecardHistoryStatus(input: {
 }): PelecardHistoryStatusView {
   const status = String(input.status || '').trim().toLowerCase();
   const code =
-    String(input.statusCode || '').trim() || extractPelecardCodeFromText(input.errorMessage);
+    normalizePelecardStatusCode(input.statusCode) ||
+    extractPelecardCodeFromText(input.errorMessage);
 
   if (status === 'success' || status === 'paid') {
     return { label: status || 'success', code: code || '000', title: null, explanation: null };
   }
 
   if (status === 'processing' || status === 'pending') {
+    if (isPelecardInFlightDuplicateCode(code)) {
+      const copy = getPelecardFailureCopy({ statusCode: code, urlReason: 'in_progress' });
+      return {
+        label: status,
+        code: code || null,
+        title: copy.title,
+        explanation: copy.explanation,
+      };
+    }
     return {
       label: status,
       code: code || null,
@@ -300,6 +349,7 @@ export function formatPelecardHistoryStatus(input: {
     statusCode: code,
     statusDescription: input.errorMessage,
     variant: status === 'cancelled' || status === 'canceled' ? 'cancelled' : 'failed',
+    allowRawDescription: true,
   });
 
   return {

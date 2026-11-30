@@ -10,7 +10,8 @@ serve(async (req) => {
   }
 
   try {
-    const { draft, clientName, leadNumber, meetingDate, meetingLocation } = await req.json();
+    const { draft, clientName, leadNumber, meetingDate, meetingLocation, rmqAiContext } =
+      await req.json();
 
     if (!draft || typeof draft !== 'string' || !draft.trim()) {
       throw new Error('Draft summary text is required');
@@ -27,6 +28,9 @@ serve(async (req) => {
       meetingLocation ? `Location: ${meetingLocation}` : '',
     ].filter(Boolean);
 
+    const sharedAdminContext =
+      typeof rmqAiContext === 'string' ? rmqAiContext.trim().slice(0, 24000) : '';
+
     const prompt = `Improve the following meeting summary notes for a citizenship/immigration law CRM.
 
 Requirements:
@@ -37,10 +41,15 @@ Requirements:
 - Use plain text with short paragraphs
 - No markdown, no bullet symbols unless the draft already used a list style
 - End with next steps when the draft mentions follow-ups or a next action is implied
+- Follow any ADMIN GUIDES / SAVED PREFERENCES / FIRM LESSONS provided in the system message
 
 ${contextLines.length ? `${contextLines.join('\n')}\n` : ''}
 Draft:
 ${draft.trim()}`;
+
+    const systemContent = sharedAdminContext
+      ? `You polish meeting summary notes for legal CRM users. Output only the improved summary text.\n\nMANDATORY RMQ AI CONTROL CENTER CONTEXT (same Rules / Behaviour / Service, preferences, firm lessons, and prior chats as the main RMQ AI chat). Follow every active guide and preference below. If CONTINUING FROM PRIOR CHAT appears, stay in flow. Prior chats are historical — do not invent facts that are not in the draft or case notes:\n${sharedAdminContext}`
+      : 'You polish meeting summary notes for legal CRM users. Output only the improved summary text.';
 
     const openaiRes = await fetch(OPENAI_CHAT_COMPLETIONS_URL, {
       method: 'POST',
@@ -52,8 +61,7 @@ ${draft.trim()}`;
         messages: [
           {
             role: 'system',
-            content:
-              'You polish meeting summary notes for legal CRM users. Output only the improved summary text.',
+            content: systemContent,
           },
           { role: 'user', content: prompt },
         ],

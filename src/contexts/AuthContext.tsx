@@ -38,6 +38,22 @@ const debugLog = (...args: any[]) => {
   console.log(...args);
 };
 
+/** Bound getSession so a cross-tab auth lock cannot hang the loading gate forever. */
+async function getSessionBounded(timeoutMs = 5000) {
+  try {
+    const result = await Promise.race([
+      supabase.auth.getSession(),
+      new Promise<null>((resolve) => {
+        window.setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+    if (!result) return { session: null, timedOut: true as const };
+    return { session: result.data.session, timedOut: false as const };
+  } catch {
+    return { session: null, timedOut: false as const };
+  }
+}
+
 function profilePhotoFromUsersRow(data: {
   tenants_employee?: { photo_url?: string | null; photo?: string | null } | null;
 }): string | null {
@@ -799,9 +815,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           debugLog('[AuthContext] Sync-hydrated session (first paint); background user details only');
           // above log moved behind debug flag
 
-          // Confirm Supabase has hydrated session for this tab (real getSession()).
+          // Confirm Supabase has hydrated session for this tab (bounded — other tabs may hold the lock).
           const t0 = DEBUG_AUTH && typeof performance !== 'undefined' ? performance.now() : 0;
-          supabase.auth.getSession().then(({ data: { session } }) => {
+          void (async () => {
+            const { session, timedOut } = await getSessionBounded(5000);
             if (!isMounted) return;
             if (session?.user) {
               markSupabaseSessionReady(true);
@@ -810,8 +827,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   (typeof performance !== 'undefined' ? performance.now() : Date.now()) - (t0 || 0);
                 console.log(`[AUTH-DEBUG] getSession() confirmed user after sync hydrate in ${dt.toFixed(1)}ms`);
               }
+              return;
             }
-          }).catch(() => {});
+            const recovered = await resolveSessionWithRecovery({ attempts: 2, baseDelayMs: 300 });
+            if (!isMounted) return;
+            if (recovered?.user) {
+              updateAuthState(recovered, true);
+              markSupabaseSessionReady(true);
+              return;
+            }
+            // Still have a sync-hydrated user + auth keys: unblock UI rather than infinite spinner.
+            if (hasAnySupabaseAuthKey()) {
+              markSupabaseSessionReady(true);
+              if (timedOut) {
+                console.warn('[AuthContext] getSession timed out (likely cross-tab lock); unblocking with cached user');
+              }
+            }
+          })();
         } else if (cachedSession?.user) {
           debugLog('[AuthContext] Using cached session for instant initialization');
           restoredFromCacheRef.current = true;
@@ -819,9 +851,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setAuthState(prev => ({ ...prev, sessionCheckComplete: true }));
           fetchUserDetails(cachedSession.user).catch(() => {});
 
-          // Confirm Supabase has hydrated session for this tab (real getSession()).
           const t0 = DEBUG_AUTH && typeof performance !== 'undefined' ? performance.now() : 0;
-          supabase.auth.getSession().then(({ data: { session } }) => {
+          void (async () => {
+            const { session, timedOut } = await getSessionBounded(5000);
             if (!isMounted) return;
             if (session?.user) {
               markSupabaseSessionReady(true);
@@ -830,8 +862,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   (typeof performance !== 'undefined' ? performance.now() : Date.now()) - (t0 || 0);
                 console.log(`[AUTH-DEBUG] getSession() confirmed user after cached session in ${dt.toFixed(1)}ms`);
               }
+              return;
             }
-          }).catch(() => {});
+            const recovered = await resolveSessionWithRecovery({ attempts: 2, baseDelayMs: 300 });
+            if (!isMounted) return;
+            if (recovered?.user) {
+              updateAuthState(recovered, true);
+              markSupabaseSessionReady(true);
+              return;
+            }
+            if (hasAnySupabaseAuthKey()) {
+              markSupabaseSessionReady(true);
+              if (timedOut) {
+                console.warn('[AuthContext] getSession timed out (likely cross-tab lock); unblocking with cached user');
+              }
+            }
+          })();
         } else {
           // Even if no cached session, check localStorage for tokens
           // This helps with mobile browsers that might have cleared the cached session
@@ -879,14 +925,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 setAuthState(prev => ({ ...prev, sessionCheckComplete: true }));
                 markSupabaseSessionReady(true);
               } else {
-                // If we already restored user from cache or getSession(), do not overwrite with null.
+                // If we already restored user from cache or getSession(), keep them and finish ready gate.
                 if (restoredFromStorageRef.current || restoredFromCacheRef.current) {
                   setAuthState(prev => ({ ...prev, sessionCheckComplete: true }));
+                  const recovered = await resolveSessionWithRecovery({ attempts: 2, baseDelayMs: 300 });
+                  if (!isMounted) return;
+                  if (recovered?.user) {
+                    updateAuthState(recovered, true);
+                    markSupabaseSessionReady(true);
+                  } else if (hasAnySupabaseAuthKey()) {
+                    markSupabaseSessionReady(true);
+                  }
                   return;
                 }
                 // No session from INITIAL_SESSION - in production Supabase may not have hydrated from storage yet.
-                // 1) Prefer getSession() first (reads storage, no network) - most reliable in deployed envs.
-                const { data: { session: fromStorage } } = await supabase.auth.getSession();
+                // 1) Prefer getSession() first (bounded — other tabs may hold the auth lock).
+                const { session: fromStorage } = await getSessionBounded(5000);
                 if (isMounted && fromStorage?.user) {
                   debugLog('[AuthContext] Session from getSession() after INITIAL_SESSION null');
                   updateAuthState(fromStorage, true);
@@ -894,12 +948,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   markSupabaseSessionReady(true);
                   return;
                 }
-                // 2) If still no session, try refresh (network). Do NOT sign out on failure - can clear valid sessions in production.
+                // 2) Recover via refresh with retries (handles cross-tab lock / transient network).
                 try {
-                  const { data: { session: refreshed }, error } = await supabase.auth.refreshSession();
-                  if (isMounted && !error && refreshed?.user) {
-                    debugLog('[AuthContext] Session refreshed after INITIAL_SESSION null');
-                    updateAuthState(refreshed, true);
+                  const recovered = await resolveSessionWithRecovery({ attempts: 3, baseDelayMs: 350 });
+                  if (isMounted && recovered?.user) {
+                    debugLog('[AuthContext] Session recovered after INITIAL_SESSION null');
+                    updateAuthState(recovered, true);
                     setAuthState(prev => ({ ...prev, sessionCheckComplete: true }));
                     markSupabaseSessionReady(true);
                     return;
@@ -907,7 +961,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 } catch (e: any) {
                   // Never sign out here - in deployed envs this can wrongly clear a valid session (e.g. transient/refresh errors).
                   if (!isExpectedNoSessionError(e)) {
-                    console.warn('[AuthContext] refreshSession failed:', e);
+                    console.warn('[AuthContext] session recovery failed:', e);
                   }
                 }
                 // 3) Mark session check complete; delayed getSession() retries can still restore session.
@@ -929,15 +983,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     sessionRefreshNonce: prev.sessionRefreshNonce,
                   };
                 });
-                // 4) One delayed getSession() retry (storage may hydrate late on mobile).
+                // 4) Delayed retries (storage may hydrate late on mobile; bound to avoid lock hangs).
                 const retryDelays = [250, 750];
                 retryDelays.forEach((delayMs) => {
                   setTimeout(async () => {
                     if (!isMounted) return;
-                    const { data: { session: lateSession } } = await supabase.auth.getSession();
+                    const { session: lateSession } = await getSessionBounded(4000);
                     if (lateSession?.user) {
                       debugLog('[AuthContext] Session restored on delayed getSession() after', delayMs, 'ms');
                       updateAuthState(lateSession, true);
+                      setAuthState(prev => ({ ...prev, sessionCheckComplete: true }));
+                      markSupabaseSessionReady(true);
+                      return;
+                    }
+                    const recovered = await resolveSessionWithRecovery({ attempts: 1, baseDelayMs: 200 });
+                    if (recovered?.user && isMounted) {
+                      updateAuthState(recovered, true);
                       setAuthState(prev => ({ ...prev, sessionCheckComplete: true }));
                       markSupabaseSessionReady(true);
                     }
@@ -970,19 +1031,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         // Fallback: if INITIAL_SESSION never fires or is delayed, force session check complete
         // after a short delay so unauthenticated users are redirected to login.
+        // Also unblock ready when we already have a user (expired JWT + cross-tab lock).
         const fallbackMs = syncHydratedRef.current || restoredFromCacheRef.current ? 400 : 800;
         sessionCheckFallbackTimeout = setTimeout(() => {
           if (!isMounted) return;
           setAuthState(prev => {
-            if (prev.sessionCheckComplete) return prev;
             const cached = readCachedSupabaseSessionFromStorage();
             const canTrustCache = !!(prev.user && isCachedSupabaseSessionValid(cached));
+            const canUnblockWithUser = !!(prev.user && hasAnySupabaseAuthKey());
+            if (prev.sessionCheckComplete && (prev.supabaseSessionReady || !canUnblockWithUser)) {
+              return prev;
+            }
             return {
               ...prev,
               sessionCheckComplete: true,
               isLoading: false,
               isInitialized: true,
-              supabaseSessionReady: prev.supabaseSessionReady || canTrustCache,
+              supabaseSessionReady:
+                prev.supabaseSessionReady || canTrustCache || canUnblockWithUser,
               ...(prev.user
                 ? {}
                 : { user: null, userFullName: null, userInitials: null, profilePhotoUrl: null }),
@@ -1064,6 +1130,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       storageCheckTimeouts.clear();
     };
   }, [handleAuthStateChange, updateAuthState, fetchUserDetails]);
+
+  // Safety valve: never leave ProtectedRoute on an infinite spinner when a long-lived
+  // tab holds the auth lock and this tab has a user but supabaseSessionReady stays false.
+  useEffect(() => {
+    if (!authState.user || authState.supabaseSessionReady) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const recovered = await resolveSessionWithRecovery({ attempts: 2, baseDelayMs: 300 });
+      if (cancelled) return;
+      if (recovered?.user) {
+        updateAuthState(recovered, true);
+        markSupabaseSessionReady(true);
+        setAuthState((prev) => ({ ...prev, sessionCheckComplete: true }));
+        return;
+      }
+      if (hasAnySupabaseAuthKey()) {
+        markSupabaseSessionReady(true);
+        setAuthState((prev) => ({ ...prev, sessionCheckComplete: true }));
+        console.warn('[AuthContext] Unblocking loading gate after cross-tab session wait');
+        return;
+      }
+      setAuthState((prev) => ({
+        ...prev,
+        user: null,
+        userFullName: null,
+        userInitials: null,
+        profilePhotoUrl: null,
+        sessionCheckComplete: true,
+        supabaseSessionReady: false,
+        isLoading: false,
+        isInitialized: true,
+      }));
+    }, 6500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    authState.user,
+    authState.supabaseSessionReady,
+    updateAuthState,
+    markSupabaseSessionReady,
+  ]);
 
   const handleInactiveAcknowledge = useCallback(() => {
     // Make sure the session is fully cleared, then send them back to the login screen.

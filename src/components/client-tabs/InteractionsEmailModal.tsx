@@ -563,7 +563,7 @@ export function InteractionsEmailModal({
                 </div>
               </div>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2 pb-24 md:px-3 md:pb-2">
+            <div className="scrollbar-hide min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2 pb-24 md:px-3 md:pb-2">
               {emailsLoading && emails.length === 0 ? (
                 <div className="flex items-center justify-center h-full">
                   <div className="loading loading-spinner loading-lg text-purple-500"></div>
@@ -943,7 +943,7 @@ export function InteractionsEmailModal({
               </div>
             </header>
 
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-slate-100 px-1.5 pb-20 pt-1 sm:px-4 md:px-5 md:pb-24 md:pt-[4.75rem]">
+            <div className="scrollbar-hide min-h-0 flex-1 overflow-y-auto overscroll-contain bg-slate-100 px-1.5 pb-20 pt-1 sm:px-4 md:px-5 md:pb-24 md:pt-[4.75rem]">
               {selectedEmailForView ? (
                 <div className="mx-auto flex w-full max-w-4xl flex-col gap-3">
                   <div className="px-0.5">

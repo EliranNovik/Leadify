@@ -48,10 +48,11 @@ Rules:
 - Honor the latest staff request even if it differs from the current draft.
 - Ground the email in THIS client's case file (name, topic, facts, last messages, meetings, contracts, POA, invoices, eligibility, payments). Analyze those facts first. Do not write a generic template and do not invent facts.
 - Follow-up / draft emails must be detailed and professional — 4–7 short paragraphs — never a one-line “just following up”. Include why you are writing, what was last discussed, relevant unsigned docs or payments if on file, and a clear next step.
-- CONTRACTS: the case file lists whether each contract is SIGNED or NOT SIGNED, plus signing_link. If the staff asks to send/follow up on the contract, agreement, or signature, paste the exact signing_link https URL on its own line. Never invent a link. Never use example.com or any placeholder URL. If SIGNED, do not ask them to sign again.
-- POA: the case file lists whether each power of attorney is SIGNED or NOT SIGNED, plus poa_link. If the staff asks to send a POA, power of attorney, Vollmacht, or digital signing form, paste the exact poa_link https URL on its own line. Never invent a link. If SIGNED, do not ask them to sign again.
-- PROFORMAS: the case file lists invoice_link for new (payment_plans) and legacy (proformainvoice) proformas. If the staff asks to send a proforma, invoice, payment request, or reminder, paste the exact invoice_link https URL on its own line. Never invent a link.
-- If REQUIRED LINKS lists contract_signing / poa / invoice, those URLs are the only ones allowed. Copy them character-for-character.
+- CONTRACTS: the case file lists whether each contract is SIGNED or NOT SIGNED, plus signing_link. If the staff asks to send/follow up on the contract, agreement, or signature, paste the exact signing_link https URL alone on its own line. The CRM turns it into a short clickable “Agreement Link”. Never invent a link. Never use example.com or any placeholder URL. If SIGNED, do not ask them to sign again.
+- POA: the case file lists whether each power of attorney is SIGNED or NOT SIGNED, plus poa_link. If the staff asks to send a POA, power of attorney, Vollmacht, or digital signing form, paste the exact poa_link https URL alone on its own line. The CRM turns it into a short clickable “Power of Attorney” label. Never invent a link. If SIGNED, do not ask them to sign again.
+- PROFORMAS: the case file lists invoice_link for new (payment_plans) and legacy (proformainvoice) proformas. If the staff asks to send a proforma, invoice, payment request, or reminder, paste the exact invoice_link https URL alone on its own line. The CRM turns it into a short clickable “Invoice” label. Never invent a link.
+- PORTAL: if a portal URL is provided, paste the exact https URL alone on its own line. The CRM turns it into a short clickable “Client Portal” label.
+- If REQUIRED LINKS lists contract_signing / poa / invoice / portal, those URLs are the only ones allowed. Copy them character-for-character onto their own lines (do not embed the long URL mid-sentence).
 - Preserve the client's language when known (Hebrew stays Hebrew, English stays English).
 - Do NOT use [[B]] markers, markdown, or HTML.
 - End the email at the sign-off only (e.g. "Best regards,"). Do NOT add a name, title, firm, email, phone, or any signature block.
@@ -284,6 +285,7 @@ serve(async (req) => {
       chatHistory,
       streamThinking,
       caseContext,
+      rmqAiContext,
       purpose,
     } = await req.json();
 
@@ -306,6 +308,8 @@ serve(async (req) => {
     const currentText =
       typeof currentDocumentText === 'string' ? currentDocumentText : '';
     const caseText = typeof caseContext === 'string' ? caseContext : '';
+    const sharedAdminContext =
+      typeof rmqAiContext === 'string' ? rmqAiContext.trim().slice(0, 24000) : '';
     const isEmailFollowup = purpose === 'email_followup';
     const isMeetingBrief = purpose === 'meeting_brief';
     const isEmptyDraft = !currentText.trim();
@@ -335,16 +339,22 @@ serve(async (req) => {
               Array.isArray(chatHistory) ? chatHistory : undefined,
             );
 
+    const baseSystem = isMeetingBrief
+      ? 'You help staff write meeting briefs in a citizenship/immigration law CRM. Honor the LATEST staff request. Write a detailed professional meeting summary (4–8 short paragraphs) from the case file and staff notes — not a 2-line recap. Use the requested Language only (Hebrew or English). No markdown, labels, URLs, or section headings in the brief body. Never invent case facts. changeSummary is one short sentence in that same language. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. Respond with valid JSON only.'
+      : isEmailFollowup
+        ? 'You help staff write emails in a citizenship/immigration law CRM. Honor the LATEST staff request; do not repeat a previous email or changeSummary. Analyze the CRM case file and write a detailed professional email (4–7 short paragraphs), never a short check-in. Never invent case facts. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. For actions, return improvedDocumentText as Subject: ... then a blank line then the plain-text body ending at Best regards, — never include a signature. No HTML or [[B]] markers in the email body. Respond with valid JSON only.'
+        : 'You help staff write Word documents in a citizenship/immigration law CRM. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. For actions, return improvedDocumentText with [[B]]/[[I]]/[[U]] markers preserved (no markdown in the document body). Respond with valid JSON only.';
+
+    const systemContent = sharedAdminContext
+      ? `${baseSystem}\n\nMANDATORY RMQ AI CONTROL CENTER CONTEXT (same Rules / Behaviour / Service, preferences, firm lessons, and prior chats as the main RMQ AI chat). Follow every active guide and preference below. If CONTINUING FROM PRIOR CHAT or PRIOR CHATS appear, stay in flow and reuse draft style/decisions. Prior chats are historical — confirm live facts from the CRM case file:\n${sharedAdminContext}`
+      : baseSystem;
+
     const openaiBody = buildChatCompletionBody({
       response_format: { type: 'json_object' },
       messages: [
         {
           role: 'system',
-          content: isMeetingBrief
-            ? 'You help staff write meeting briefs in a citizenship/immigration law CRM. Honor the LATEST staff request. Write a detailed professional meeting summary (4–8 short paragraphs) from the case file and staff notes — not a 2-line recap. Use the requested Language only (Hebrew or English). No markdown, labels, URLs, or section headings. Never invent case facts. changeSummary is one short sentence in that same language. Put "thinking" first in JSON. For questions, answer only. Respond with valid JSON only.'
-            : isEmailFollowup
-              ? 'You help staff write emails in a citizenship/immigration law CRM. Honor the LATEST staff request; do not repeat a previous email or changeSummary. Analyze the CRM case file and write a detailed professional email (4–7 short paragraphs), never a short check-in. Never invent case facts. Put "thinking" first in JSON. For questions, answer only. For actions, return improvedDocumentText as Subject: ... then a blank line then the plain-text body ending at Best regards, — never include a signature. No HTML or [[B]] markers. Respond with valid JSON only.'
-              : 'You help staff write Word documents in a citizenship/immigration law CRM. Put "thinking" first in JSON. For questions, answer only. For actions, return improvedDocumentText with [[B]]/[[I]]/[[U]] markers preserved. Respond with valid JSON only.',
+          content: systemContent,
         },
         { role: 'user', content: prompt },
       ],

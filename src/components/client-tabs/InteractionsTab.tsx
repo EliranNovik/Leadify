@@ -6856,6 +6856,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     try {
       const bodyHtml = convertBodyToHtml(composeBody, {
         direction: composeBodyIsRTL ? 'rtl' : 'ltr',
+        markdownLinks: true,
       });
       const { html: emailContentWithSignature, inlineAttachments } =
         await buildOutgoingHtmlWithSignature(bodyHtml);
@@ -10700,7 +10701,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                       </div>
                     </div>
                     <div className="mx-1.5 mb-2 mt-14 flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm md:m-4 md:mt-12">
-                    <div className="flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-3 py-4 md:px-6 md:py-5">
+                    <div className="scrollbar-hide flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-3 py-4 md:px-6 md:py-5">
                         <div className="space-y-2">
                           <div className="flex items-center justify-between">
                             <label className="font-semibold text-sm">To</label>
@@ -12036,9 +12037,18 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           </span>
         }
         subtitle=""
-        placeholder="e.g. Make this shorter, or write a follow-up asking if they reviewed the offer…"
+        placeholder="Ask to rewrite, shorten, or add a link…"
         conversationOnly
+        flushPanel
+        linkInsertTarget="email"
         leadId={resolveLeadIdForComposeAi(client)?.leadId ?? null}
+        leadNumber={
+          client?.lead_number != null
+            ? String(client.lead_number)
+            : client?.id != null
+              ? String(client.id).replace(/^legacy_/i, '')
+              : null
+        }
         isLegacy={resolveLeadIdForComposeAi(client)?.isLegacy}
         quickActions={EMAIL_AI_QUICK_ACTIONS}
         onQuickAction={(prompt) => void handleApplyEmailAiChat(prompt)}

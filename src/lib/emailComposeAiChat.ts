@@ -7,6 +7,7 @@ import {
 import { sendWordDocumentAiChatMessage } from './wordDocumentAiApi';
 import { formatPlainEmailParagraphs, htmlToPlainEmail } from './emailBodyHtml';
 import { DETAILED_CLIENT_OUTREACH_INSTRUCTION } from './aiProfessionalWriting';
+import { loadRmqAiSharedAdminContext } from './rmqAiV1';
 
 export type EmailComposeAiChatMessage = {
   role: 'user' | 'assistant';
@@ -94,6 +95,12 @@ export async function runEmailComposeAiChat(params: {
     }
   }
   const requiredLinks = formatRequiredDocumentLinksBlock(links);
+  params.onThinking?.('Loading RMQ AI rules, preferences, and past chats…');
+  const rmqAiContext = await loadRmqAiSharedAdminContext({
+    leadId: params.leadId,
+    leadNumber: params.leadNumber,
+    query: remarks,
+  }).catch(() => '');
   params.onThinking?.('Reading the case and your request…');
   const currentDocumentText = `Subject: ${params.subject || `(email for ${params.clientName || 'the client'})`}\n\n${
     htmlToPlainEmail(params.body) || '(empty email — draft one for this client)'
@@ -103,7 +110,7 @@ export async function runEmailComposeAiChat(params: {
     remarks,
     requiredLinks,
     caseContext
-      ? `[BACKGROUND CASE FILE — use these facts. Copy REQUIRED LINKS exactly when needed. Do not dump this file into the email. Never use example.com.]\n${caseContext}`
+      ? `[BACKGROUND CASE FILE — use these facts. When a document/portal link is needed, paste the exact https URL from REQUIRED LINKS on its own line; the CRM shortens it to a clickable label. Do not dump this file into the email. Never use example.com.]\n${caseContext}`
       : '',
   ]
     .filter(Boolean)
@@ -121,6 +128,8 @@ export async function runEmailComposeAiChat(params: {
         content: m.role === 'assistant' && m.kind === 'change' ? 'Updated the email draft.' : m.content,
       })),
       caseContext: [requiredLinks, caseContext].filter(Boolean).join('\n\n'),
+      rmqAiContext,
+      leadId: params.leadId,
       purpose: 'email_followup',
     },
     params.onThinking,

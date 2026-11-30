@@ -12,7 +12,7 @@ import { TextStyle } from '@tiptap/extension-text-style';
 import { FontFamily } from '@tiptap/extension-font-family';
 import { FontSize } from '@tiptap/extension-font-size';
 import { generateJSON } from '@tiptap/html';
-import { CheckIcon, ArrowLeftIcon, ChevronDownIcon, ChevronUpIcon, PrinterIcon, ArrowDownTrayIcon, XMarkIcon, Cog6ToothIcon, ShareIcon, PencilIcon, CalendarIcon, ArrowPathIcon, TrashIcon, PhoneIcon, EnvelopeIcon, UserIcon, TagIcon, DocumentTextIcon, SparklesIcon, ChatBubbleLeftRightIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, Bars3BottomLeftIcon, Bars3BottomRightIcon, ComputerDesktopIcon, PaperAirplaneIcon } from '@heroicons/react/24/outline';
+import { CheckIcon, ArrowLeftIcon, ChevronDownIcon, ChevronUpIcon, PrinterIcon, ArrowDownTrayIcon, XMarkIcon, Cog6ToothIcon, ShareIcon, PencilIcon, CalendarIcon, ArrowPathIcon, TrashIcon, PhoneIcon, EnvelopeIcon, UserIcon, TagIcon, DocumentTextIcon, SparklesIcon, ChatBubbleLeftRightIcon, ArrowUturnLeftIcon, ArrowUturnRightIcon, Bars3BottomLeftIcon, Bars3BottomRightIcon, ComputerDesktopIcon, PaperAirplaneIcon, CheckCircleIcon, XCircleIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import toast from 'react-hot-toast';
 import {
   fetchLeadMeetingSummaries,
@@ -22,16 +22,28 @@ import {
   checkFeeAgreementPolicy,
   aiTextToTiptapDoc,
   tiptapJsonToAiText,
+  applyContractAiEditResult,
+  prefetchContractAiContext,
 } from '../lib/contractImprovementApi';
 import {
   FEE_AGREEMENT_PRINCIPLES,
   feeAgreementInsertPrompt,
   proveFeeAgreementQuotes,
   displayContractExcerpt,
+  isContractQualityPolicy,
   type FeeAgreementProof,
 } from '../lib/feeAgreementPolicy';
 import { loadContractAiContext, type ContractAiPolicy } from '../lib/contractAiDirectives';
 import { formatAiChangeReviewContent } from '../lib/aiChangeReview';
+import {
+  clearAllJumpHighlights,
+  findNormalizedTextRanges,
+  highlightExcerptInEditor,
+  setJumpHighlightsInEditor,
+  type EditorTextRange,
+} from '../lib/tiptapFindHighlight';
+import { JumpHighlightExtension } from '../lib/tiptapJumpHighlightExtension';
+import { extractAiBodyHighlights } from '../lib/aiChangeReview';
 import { getPricePerApplicant } from '../lib/contractPricing';
 import SignaturePad from 'react-signature-canvas';
 // Import Heroicons for plus/minus
@@ -576,7 +588,7 @@ function cleanTiptapContent(content: any): any {
 const editorExtensionsForConversion = [
   StarterKit,
   TextAlign.configure({ types: ['heading', 'paragraph'] }),
-  Highlight,
+  Highlight.configure({ multicolor: true }),
   Color,
   TextStyle,
   FontFamily,
@@ -1596,7 +1608,33 @@ const ContractPage: React.FC<{
   const [feePolicyError, setFeePolicyError] = useState<string | null>(null);
   const [feePolicyModalOpen, setFeePolicyModalOpen] = useState(false);
   const [feePolicyShareChecking, setFeePolicyShareChecking] = useState(false);
+  const [activePolicyHighlightId, setActivePolicyHighlightId] = useState<string | null>(null);
+  const [contractHighlightMode, setContractHighlightMode] = useState<
+    'policy' | 'ai-change' | 'selection' | null
+  >(null);
+  const [chatScopeSelection, setChatScopeSelection] = useState<{
+    text: string;
+    from: number;
+    to: number;
+  } | null>(null);
+  const [policyHighlightAnchor, setPolicyHighlightAnchor] = useState<{
+    policyId: string | null;
+    top: number;
+    left: number;
+  } | null>(null);
+  /** Transient “pin this selection for AI” offer — does not alter the editor until clicked. */
+  const [selectionPinOffer, setSelectionPinOffer] = useState<{
+    text: string;
+    from: number;
+    to: number;
+    top: number;
+    left: number;
+  } | null>(null);
   const feePolicyRequestRef = useRef(0);
+  const policyHighlightRangeRef = useRef<EditorTextRange | null>(null);
+  const activePolicyHighlightIdRef = useRef<string | null>(null);
+  const pendingPolicyHighlightRef = useRef<string | null>(null);
+  const pendingReadonlyPinTextRef = useRef<string | null>(null);
   const feeAiWaivedRef = useRef(false);
   const feeGateRetryRef = useRef<null | (() => void)>(null);
 
@@ -1615,6 +1653,8 @@ const ContractPage: React.FC<{
   const aiContentPendingRef = useRef<{
     doc: { type: 'doc'; content: Array<Record<string, unknown>> };
     notes: string;
+    beforeText?: string;
+    afterText?: string;
   } | null>(null);
   const suppressEditorSyncRef = useRef(false);
   const [contractStatuses, setContractStatuses] = useState<{ [id: string]: { status: string; signed_at?: string } }>({});
@@ -1625,6 +1665,15 @@ const ContractPage: React.FC<{
       setShowAiReviewPanel(true);
     }
   }, [editing, aiReviewNotes, aiReviewChatMessages]);
+
+  // Prefetch RMQ context while the review panel is open so chat sends start sooner.
+  useEffect(() => {
+    if (!showAiReviewPanel || !client) return;
+    prefetchContractAiContext({
+      leadId: client.id,
+      leadNumber: renderLeadNumber(),
+    });
+  }, [showAiReviewPanel, client?.id]);
 
   // Editable right panel state
   const [customPricing, setCustomPricing] = useState<any>(null);
@@ -1690,7 +1739,8 @@ const ContractPage: React.FC<{
       }),
       Placeholder.configure({ placeholder: 'Edit contract...' }),
       TextAlign.configure({ types: ['heading', 'paragraph'] }),
-      Highlight,
+      Highlight.configure({ multicolor: true }),
+      JumpHighlightExtension,
       Color,
       TextStyle,
       FontFamily,
@@ -1709,6 +1759,330 @@ const ContractPage: React.FC<{
     },
   });
 
+  const clearContractHighlights = useCallback(() => {
+    clearAllJumpHighlights(editor);
+    policyHighlightRangeRef.current = null;
+    activePolicyHighlightIdRef.current = null;
+    setActivePolicyHighlightId(null);
+    setContractHighlightMode(null);
+    setPolicyHighlightAnchor(null);
+    setChatScopeSelection(null);
+    setSelectionPinOffer(null);
+  }, [editor]);
+
+  const placePolicyHighlightAnchor = useCallback(
+    (policyId: string | null, range: EditorTextRange) => {
+      if (!editor) return;
+      try {
+        const start = editor.view.coordsAtPos(range.from);
+        const end = editor.view.coordsAtPos(Math.max(range.from, range.to - 1));
+        const width = policyId ? 168 : 44;
+        const left = Math.min(
+          window.innerWidth - width - 12,
+          Math.max(12, (start.left + end.left) / 2 - width / 2),
+        );
+        const top = Math.max(12, start.top - 48);
+        setPolicyHighlightAnchor({ policyId, top, left });
+      } catch {
+        setPolicyHighlightAnchor({ policyId, top: 88, left: 24 });
+      }
+    },
+    [editor],
+  );
+
+  const readEditorSelectionForPin = useCallback(() => {
+    if (!editor || !editing) return null;
+    const { from, to, empty } = editor.state.selection;
+    if (empty || to - from < 12) return null;
+    const text = editor.state.doc.textBetween(from, to, '\n', '\n').replace(/\u00a0/g, ' ').trim();
+    if (text.length < 12) return null;
+    return { from, to, text };
+  }, [editor, editing]);
+
+  const pinSelectionTextForChat = useCallback(
+    (text: string, range?: EditorTextRange | null) => {
+      if (!editor) return;
+      const excerpt = text.trim();
+      if (excerpt.length < 12) return;
+
+      let found = range && range.from < range.to ? range : null;
+      if (!found) {
+        found = highlightExcerptInEditor(editor, excerpt, null, 'selection');
+      } else {
+        setJumpHighlightsInEditor(editor, [{ ...found, kind: 'selection' }]);
+      }
+
+      setSelectionPinOffer(null);
+      activePolicyHighlightIdRef.current = null;
+      setActivePolicyHighlightId(null);
+      if (found) {
+        policyHighlightRangeRef.current = found;
+        setChatScopeSelection({ text: excerpt, from: found.from, to: found.to });
+        placePolicyHighlightAnchor(null, found);
+      } else {
+        // Still scope chat to the selected wording even if we couldn't map positions.
+        policyHighlightRangeRef.current = null;
+        setChatScopeSelection({ text: excerpt, from: 0, to: 0 });
+        setPolicyHighlightAnchor(null);
+        toast('Section saved for AI chat (could not jump to it in the editor).');
+      }
+      setContractHighlightMode('selection');
+      if (!showAiReviewPanel) setShowAiReviewPanel(true);
+    },
+    [editor, placePolicyHighlightAnchor, showAiReviewPanel],
+  );
+
+  const pinEditorSelectionForChat = useCallback(
+    (override?: { from: number; to: number; text: string } | null) => {
+      const selected = override || readEditorSelectionForPin();
+      if (!selected?.text) return;
+
+      // Read-only view: enter edit mode, then pin once TipTap is mounted.
+      if (!editing || !editor) {
+        pendingReadonlyPinTextRef.current = selected.text;
+        setSelectionPinOffer(null);
+        setShowAiReviewPanel(true);
+        setEditing(true);
+        editor?.setEditable(true);
+        return;
+      }
+
+      if (selected.from >= 0 && selected.to > selected.from) {
+        pinSelectionTextForChat(selected.text, { from: selected.from, to: selected.to });
+      } else {
+        pinSelectionTextForChat(selected.text);
+      }
+    },
+    [editor, editing, readEditorSelectionForPin, pinSelectionTextForChat],
+  );
+
+  const applyPolicyHighlight = useCallback(
+    (policyId: string) => {
+      if (!editor) {
+        toast.error('Contract editor is not ready.');
+        return;
+      }
+      const item = feePolicyProof?.items.find((row) => row.id === policyId);
+      const excerpt = displayContractExcerpt(item?.excerpt || '');
+      if (!excerpt) {
+        if (!feePolicyProof) {
+          toast('Policies are still checking — try again in a moment.');
+        } else if (item?.present === false && !item.partial) {
+          toast('This policy is missing from the contract. Use Auto fix to add it.');
+        } else {
+          toast('No matching passage to highlight yet.');
+        }
+        return;
+      }
+
+      // Replace any previous policy / AI-change / selection highlight (does not auto-expire).
+      const found = highlightExcerptInEditor(editor, excerpt, null, 'policy');
+      if (!found) {
+        toast('Could not find that passage in the visible contract.');
+        clearContractHighlights();
+        return;
+      }
+      setChatScopeSelection(null);
+      policyHighlightRangeRef.current = found;
+      activePolicyHighlightIdRef.current = policyId;
+      setActivePolicyHighlightId(policyId);
+      setContractHighlightMode('policy');
+      placePolicyHighlightAnchor(policyId, found);
+    },
+    [editor, feePolicyProof, placePolicyHighlightAnchor, clearContractHighlights],
+  );
+
+  const focusPolicyInContract = useCallback(
+    (policyId: string) => {
+      if (!editor) {
+        toast.error('Contract editor is not ready.');
+        return;
+      }
+      if (activePolicyHighlightIdRef.current === policyId && contractHighlightMode === 'policy') {
+        clearContractHighlights();
+        return;
+      }
+      // TipTap EditorContent is only mounted while editing — without this, highlights
+      // land on a hidden editor while the page still shows the read-only render.
+      if (!editing) {
+        pendingPolicyHighlightRef.current = policyId;
+        setEditing(true);
+        editor.setEditable(true);
+        return;
+      }
+      applyPolicyHighlight(policyId);
+    },
+    [editor, editing, applyPolicyHighlight, contractHighlightMode, clearContractHighlights],
+  );
+
+  const applyAiChangeHighlights = useCallback(
+    (beforeText: string, afterText: string) => {
+      if (!editor) return;
+      const snippets = extractAiBodyHighlights(beforeText, afterText);
+      if (!snippets.length) {
+        clearContractHighlights();
+        return;
+      }
+      const ranges = findNormalizedTextRanges(
+        editor.state.doc,
+        snippets.map((row) => ({ text: row.text, kind: row.kind })),
+      );
+      if (!ranges.length) {
+        clearContractHighlights();
+        return;
+      }
+      const applied = setJumpHighlightsInEditor(editor, ranges);
+      if (!applied.length) {
+        clearContractHighlights();
+        return;
+      }
+      setChatScopeSelection(null);
+      policyHighlightRangeRef.current = { from: applied[0].from, to: applied[0].to };
+      activePolicyHighlightIdRef.current = null;
+      setActivePolicyHighlightId(null);
+      setContractHighlightMode('ai-change');
+      placePolicyHighlightAnchor(null, applied[0]);
+    },
+    [editor, clearContractHighlights, placePolicyHighlightAnchor],
+  );
+
+  const placeSelectionPinOffer = useCallback(
+    (selected: { from: number; to: number; text: string }, rect?: DOMRect | null) => {
+      if (contractHighlightMode === 'policy' || contractHighlightMode === 'ai-change') {
+        setSelectionPinOffer(null);
+        return;
+      }
+      if (
+        chatScopeSelection &&
+        chatScopeSelection.text === selected.text &&
+        (selected.from < 0 ||
+          (chatScopeSelection.from === selected.from && chatScopeSelection.to === selected.to))
+      ) {
+        setSelectionPinOffer(null);
+        return;
+      }
+      const width = 148;
+      if (rect && rect.width >= 0) {
+        const left = Math.min(
+          window.innerWidth - width - 12,
+          Math.max(12, rect.left + rect.width / 2 - width / 2),
+        );
+        const top = Math.max(12, rect.top - 44);
+        setSelectionPinOffer({ ...selected, top, left });
+        return;
+      }
+      if (editor && selected.from >= 0) {
+        try {
+          const start = editor.view.coordsAtPos(selected.from);
+          const end = editor.view.coordsAtPos(Math.max(selected.from, selected.to - 1));
+          const left = Math.min(
+            window.innerWidth - width - 12,
+            Math.max(12, (start.left + end.left) / 2 - width / 2),
+          );
+          const top = Math.max(12, start.top - 44);
+          setSelectionPinOffer({ ...selected, top, left });
+          return;
+        } catch {
+          /* fall through */
+        }
+      }
+      setSelectionPinOffer({ ...selected, top: 88, left: 24 });
+    },
+    [contractHighlightMode, chatScopeSelection, editor],
+  );
+
+  // Edit mode: offer pin after TipTap selection (never auto-highlight).
+  useEffect(() => {
+    if (!editor || !editing) return;
+    const dom = editor.view.dom;
+
+    const clearOfferIfEmpty = () => {
+      const { empty } = editor.state.selection;
+      if (empty) setSelectionPinOffer(null);
+    };
+
+    const offerFromSelection = () => {
+      const selected = readEditorSelectionForPin();
+      if (!selected) {
+        setSelectionPinOffer(null);
+        return;
+      }
+      placeSelectionPinOffer(selected);
+    };
+
+    const onPointerUp = () => {
+      window.setTimeout(offerFromSelection, 0);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectionPinOffer(null);
+        return;
+      }
+      if (
+        event.key === 'Shift' ||
+        event.shiftKey ||
+        event.key === 'ArrowLeft' ||
+        event.key === 'ArrowRight' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'ArrowDown'
+      ) {
+        window.setTimeout(offerFromSelection, 0);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Enter' || event.key.length === 1 || event.key === 'Backspace' || event.key === 'Delete') {
+        setSelectionPinOffer(null);
+      }
+    };
+
+    dom.addEventListener('mouseup', onPointerUp);
+    dom.addEventListener('keyup', onKeyUp);
+    dom.addEventListener('keydown', onKeyDown);
+    editor.on('selectionUpdate', clearOfferIfEmpty);
+    return () => {
+      dom.removeEventListener('mouseup', onPointerUp);
+      dom.removeEventListener('keyup', onKeyUp);
+      dom.removeEventListener('keydown', onKeyDown);
+      editor.off('selectionUpdate', clearOfferIfEmpty);
+    };
+  }, [editor, editing, readEditorSelectionForPin, placeSelectionPinOffer]);
+
+  // After entering edit from a read-only highlight, pin the saved text in TipTap.
+  useEffect(() => {
+    if (!editing || !editor || !pendingReadonlyPinTextRef.current) return;
+    const text = pendingReadonlyPinTextRef.current;
+    pendingReadonlyPinTextRef.current = null;
+    const timer = window.setTimeout(() => {
+      pinSelectionTextForChat(text);
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [editing, editor, pinSelectionTextForChat]);
+
+  useEffect(() => {
+    if (!editing || !editor || !pendingPolicyHighlightRef.current) return;
+    const policyId = pendingPolicyHighlightRef.current;
+    pendingPolicyHighlightRef.current = null;
+    const timer = window.setTimeout(() => {
+      applyPolicyHighlight(policyId);
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [editing, editor, applyPolicyHighlight, feePolicyProof]);
+
+  useEffect(() => {
+    if (!policyHighlightAnchor || !editor || !policyHighlightRangeRef.current) return;
+    const sync = () => {
+      const range = policyHighlightRangeRef.current;
+      if (!range) return;
+      placePolicyHighlightAnchor(activePolicyHighlightIdRef.current, range);
+    };
+    window.addEventListener('scroll', sync, true);
+    window.addEventListener('resize', sync);
+    return () => {
+      window.removeEventListener('scroll', sync, true);
+      window.removeEventListener('resize', sync);
+    };
+  }, [policyHighlightAnchor, editor, placePolicyHighlightAnchor]);
+
   const refreshFeePolicy = useCallback(async (text: string): Promise<FeeAgreementProof> => {
     const seq = ++feePolicyRequestRef.current;
     setFeePolicyChecking(true);
@@ -1717,7 +2091,10 @@ const ContractPage: React.FC<{
       const { policies } = await loadContractAiContext();
       if (seq === feePolicyRequestRef.current) setFeePolicies(policies);
       const proof = await checkFeeAgreementPolicy(text, policies);
-      if (seq === feePolicyRequestRef.current) setFeePolicyProof(proof);
+      if (seq === feePolicyRequestRef.current) {
+        setFeePolicyProof(proof);
+        // Never auto-clear jump highlights on background policy re-check.
+      }
       return proof;
     } catch (err) {
       const message = err instanceof Error ? err.message : 'The fee-agreement check could not be completed.';
@@ -1735,7 +2112,7 @@ const ContractPage: React.FC<{
     if (isNonClientContractMode || !editor) return;
     let timer: number | undefined;
     const schedule = () => {
-      if (!editing && !editor.isEditable) return;
+      if (!editing && !editor.isEditable && !showAiReviewPanel) return;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         const text = tiptapJsonToAiText(editor.getJSON());
@@ -1751,7 +2128,22 @@ const ContractPage: React.FC<{
       editor.off('update', schedule);
       window.clearTimeout(timer);
     };
-  }, [editor, editing, feePolicies, isNonClientContractMode, refreshFeePolicy]);
+  }, [editor, editing, feePolicies, isNonClientContractMode, refreshFeePolicy, showAiReviewPanel]);
+
+  // Background policy auto-check whenever the AI panel is open with contract text.
+  useEffect(() => {
+    if (isNonClientContractMode || !editor || !showAiReviewPanel || !contract) return;
+    const currentStatus = contractStatuses[contract.id]?.status || contract.status;
+    if (currentStatus === 'signed') return;
+    const text = tiptapJsonToAiText(editor.getJSON());
+    if (!text.trim()) return;
+    const timer = window.setTimeout(() => {
+      void refreshFeePolicy(text).catch(() => {});
+    }, 400);
+    return () => window.clearTimeout(timer);
+    // Intentionally omit feePolicies / contractStatuses object identity to avoid re-check loops.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isNonClientContractMode, editor, showAiReviewPanel, contract?.id, refreshFeePolicy]);
 
   // Field insertion constants (similar to ContractTemplatesManager)
   const DYNAMIC_FIELDS = [
@@ -1826,6 +2218,52 @@ const ContractPage: React.FC<{
 
   // Ref for contract content area (for PDF generation)
   const contractContentRef = useRef<HTMLDivElement>(null);
+
+  // View mode: allow selecting contract text and offering Highlight for AI.
+  useEffect(() => {
+    if (editing) return;
+    const currentStatus = contract
+      ? contractStatuses[contract.id]?.status || contract.status
+      : 'draft';
+    if (currentStatus === 'signed') return;
+    const root = contractContentRef.current;
+    if (!root) return;
+
+    const offerFromDomSelection = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) {
+        setSelectionPinOffer(null);
+        return;
+      }
+      const anchor = sel.anchorNode;
+      if (!anchor || !root.contains(anchor)) {
+        setSelectionPinOffer(null);
+        return;
+      }
+      const text = sel.toString().replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+      if (text.length < 12) {
+        setSelectionPinOffer(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const rect = range.getBoundingClientRect();
+      placeSelectionPinOffer({ text, from: -1, to: -1 }, rect);
+    };
+
+    const onPointerUp = () => {
+      window.setTimeout(offerFromDomSelection, 0);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelectionPinOffer(null);
+    };
+
+    root.addEventListener('mouseup', onPointerUp);
+    document.addEventListener('keyup', onKeyUp);
+    return () => {
+      root.removeEventListener('mouseup', onPointerUp);
+      document.removeEventListener('keyup', onKeyUp);
+    };
+  }, [editing, contract, contractStatuses, placeSelectionPinOffer, renderKey]);
 
   // PDF loading state
   const [pdfLoading, setPdfLoading] = useState(false);
@@ -2841,6 +3279,11 @@ const ContractPage: React.FC<{
       lastEditingStateRef.current = editing;
       suppressEditorSyncRef.current = true;
       lastContentHashRef.current = `ai-${Date.now()}`;
+      if (pending.beforeText != null && pending.afterText != null) {
+        window.setTimeout(() => {
+          applyAiChangeHighlights(pending.beforeText || '', pending.afterText || '');
+        }, 80);
+      }
       return;
     }
 
@@ -2985,7 +3428,7 @@ const ContractPage: React.FC<{
     // Set editability
     editor.setEditable(editing);
     lastEditingStateRef.current = editing;
-  }, [editing, editor, contract, template, customPricing, client, renderKey]);
+  }, [editing, editor, contract, template, customPricing, client, renderKey, applyAiChangeHighlights]);
 
   // No need to track editor updates - let TipTap handle it naturally
 
@@ -3015,6 +3458,8 @@ const ContractPage: React.FC<{
     // Update local contract state to reflect saved content
     setContract((prev: any) => prev ? { ...prev, custom_content: content } : prev);
     setEditing(false);
+    clearContractHighlights();
+    // Keep AI review panel open; do not force edit mode while it is open.
 
     // Force re-render to show saved content
     setRenderKey(prev => prev + 1);
@@ -3023,6 +3468,7 @@ const ContractPage: React.FC<{
 
   const handleDiscardEdit = async () => {
     setEditing(false);
+    clearContractHighlights();
     if (contract?.id && editor) {
       const { data: contractData } = await supabase
         .from('contracts')
@@ -3100,12 +3546,17 @@ const ContractPage: React.FC<{
         editor.setEditable(true);
         suppressEditorSyncRef.current = true;
         lastContentHashRef.current = `ai-${Date.now()}`;
+        window.setTimeout(() => {
+          applyAiChangeHighlights(currentContractText, improvedContractText);
+        }, 80);
       } else {
         aiContentPendingRef.current = {
           doc: improvedDoc,
           notes: formatAiChangeReviewContent(currentContractText, improvedContractText, {
             summary: changeSummary,
           }),
+          beforeText: currentContractText,
+          afterText: improvedContractText,
         };
         setEditing(true);
       }
@@ -3131,9 +3582,22 @@ const ContractPage: React.FC<{
       setEditing(true);
       editor.setEditable(true);
     }
+    const scopedText = chatScopeSelection?.text?.trim() || '';
+    const scopedRemarks = scopedText
+      ? [
+          'The lawyer highlighted one contract section. Change ONLY that section; keep every other part of the contract identical, including all [[B]], [[I]], [[U]], [[S]], [[FS:...]], and [[FF:...]] markers outside the section.',
+          '',
+          '--- HIGHLIGHTED SECTION (exact text) ---',
+          scopedText,
+          '--- END HIGHLIGHTED SECTION ---',
+          '',
+          `Request: ${remarks}`,
+        ].join('\n')
+      : remarks;
     const userMessage: ContractAiReviewMessage = {
       role: 'user',
-      content: visibleMessage?.trim() || remarks,
+      content: visibleMessage?.trim()
+        || (scopedText ? `${remarks}\n\n(Scoped to highlighted section)` : remarks),
     };
     setAiReviewChatMessages((prev) => [...prev, userMessage]);
     setAiRemarksInput('');
@@ -3148,15 +3612,22 @@ const ContractPage: React.FC<{
     setAiChatLoading(true);
     setAiThinkingText(null);
     try {
+      const meetingSummaries = (lastMeetingSummariesRef.current || '').slice(0, 2500);
+      const chatHistory = [...aiReviewChatMessages, userMessage]
+        .slice(-4)
+        .map((row) => ({
+          role: row.role,
+          content: row.content.slice(0, 600),
+        }));
       const result = await sendContractAiChatMessage(
         {
           leadId: client.id,
           clientName: client.name,
           leadNumber: renderLeadNumber(),
           currentContractText,
-          meetingSummaries: lastMeetingSummariesRef.current,
-          userRemarks: remarks,
-          chatHistory: [...aiReviewChatMessages, userMessage],
+          meetingSummaries,
+          userRemarks: scopedRemarks,
+          chatHistory,
           feeAgreementInstruction: isNonClientContractMode ? null : (await loadContractAiContext()).instruction,
         },
         setAiThinkingText,
@@ -3168,20 +3639,32 @@ const ContractPage: React.FC<{
           { role: 'assistant', content: result.answer, kind: 'answer' },
         ]);
       } else {
-        const improvedDoc = aiTextToTiptapDoc(result.improvedContractText, originalContent);
+        const improvedContractText = applyContractAiEditResult(currentContractText, result);
+        const improvedDoc = aiTextToTiptapDoc(improvedContractText, originalContent);
         editor.commands.setContent(improvedDoc);
         setAiReviewChatMessages((prev) => [
           ...prev,
           {
             role: 'assistant',
-            content: formatAiChangeReviewContent(currentContractText, result.improvedContractText, {
+            content: formatAiChangeReviewContent(currentContractText, improvedContractText, {
               summary: result.changeSummary,
+              patch:
+                result.editKind && result.editKind !== 'full'
+                  ? {
+                      editKind: result.editKind,
+                      text: result.editText,
+                      find: result.editFind,
+                    }
+                  : undefined,
             }),
             kind: 'change',
           },
         ]);
         suppressEditorSyncRef.current = true;
         lastContentHashRef.current = `ai-${Date.now()}`;
+        window.setTimeout(() => {
+          applyAiChangeHighlights(currentContractText, improvedContractText);
+        }, 80);
         toast.success('Contract updated with your changes');
       }
     } catch (err) {
@@ -3190,6 +3673,30 @@ const ContractPage: React.FC<{
       setAiChatLoading(false);
       setAiThinkingText(null);
     }
+  };
+
+  const fixSingleFeePolicy = async (policyId: string) => {
+    if (!editor || !client || !contract || aiChatLoading || improvingContract) return;
+    const item = feePolicyProof?.items.find((row) => row.id === policyId);
+    if (!item) {
+      toast('Policies are still checking — try again in a moment.');
+      return;
+    }
+    if (item.present) {
+      toast.success('This policy is already covered.');
+      clearContractHighlights();
+      return;
+    }
+    setShowAiReviewPanel(true);
+    if (!editing) {
+      setEditing(true);
+      editor.setEditable(true);
+    }
+    clearContractHighlights();
+    await handleApplyAiRemarks(
+      feeAgreementInsertPrompt([item]),
+      `Fix policy: ${item.title}`,
+    );
   };
 
   const handleOpenAiReviewPanel = async () => {
@@ -5320,6 +5827,48 @@ const ContractPage: React.FC<{
     setFeePolicyModalOpen(true);
   };
 
+  /** Check policies and immediately insert/fix anything missing or only partially covered. */
+  const autoFixFeePolicies = async () => {
+    if (isNonClientContractMode || aiChatLoading || improvingContract || feePolicyChecking) return;
+    if (!editor || !client || !contract) {
+      toast.error('Open a contract draft first.');
+      return;
+    }
+
+    setShowAiReviewPanel(true);
+    if (!editing) {
+      setEditing(true);
+      editor.setEditable(true);
+    }
+
+    try {
+      const text = tiptapJsonToAiText(getCurrentContractSource());
+      if (!text.trim()) {
+        toast.error('Contract is empty');
+        return;
+      }
+
+      const proof = await refreshFeePolicy(text);
+      const toFix = (proof.items || []).filter((item) => !item.present);
+      if (toFix.length === 0) {
+        toast.success(
+          proof.items.length === 0
+            ? 'No active policies to fix.'
+            : 'All policies are already covered.',
+        );
+        return;
+      }
+
+      setFeePolicyModalOpen(false);
+      await handleApplyAiRemarks(
+        feeAgreementInsertPrompt(toFix),
+        `Auto-fix ${toFix.length} fee-agreement ${toFix.length === 1 ? 'policy' : 'policies'}.`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not auto-fix the policies.');
+    }
+  };
+
   const contractShareMode = (): 'client' | 'employee' | 'firm' | 'recruitment' =>
     isRecruitmentMode || contract?.user_id
       ? 'recruitment'
@@ -6914,9 +7463,95 @@ const ContractPage: React.FC<{
         </div>
       ) : null}
 
+      {selectionPinOffer && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="pointer-events-auto fixed z-[80]"
+              style={{ top: selectionPinOffer.top, left: selectionPinOffer.left }}
+            >
+              <button
+                type="button"
+                className="inline-flex items-center gap-1.5 rounded-full border border-violet-200 bg-white px-3 py-1.5 text-xs font-semibold text-violet-800 shadow-lg transition hover:bg-violet-50"
+                onMouseDown={(event) => {
+                  // Keep the editor selection until we pin it.
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={() => {
+                  pinEditorSelectionForChat(selectionPinOffer);
+                }}
+                title="Highlight this section for AI chat"
+              >
+                <SparklesIcon className="h-4 w-4 text-violet-600" />
+                Highlight for AI
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {policyHighlightAnchor && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="pointer-events-auto fixed z-[80] flex items-center gap-1 rounded-full border border-orange-200 bg-white p-1 shadow-lg"
+              style={{ top: policyHighlightAnchor.top, left: policyHighlightAnchor.left }}
+              role="toolbar"
+              aria-label={
+                contractHighlightMode === 'ai-change'
+                  ? 'Clear AI change highlights'
+                  : contractHighlightMode === 'selection'
+                    ? 'Clear section highlight'
+                    : 'Policy highlight actions'
+              }
+            >
+              {contractHighlightMode === 'policy' && policyHighlightAnchor.policyId ? (
+                <button
+                  type="button"
+                  className={`contract-policy-fix-btn contract-policy-fix-btn--compact${
+                    aiChatLoading || improvingContract ? ' contract-policy-fix-btn--busy' : ''
+                  }`}
+                  disabled={aiChatLoading || improvingContract || feePolicyChecking}
+                  onClick={() => {
+                    void fixSingleFeePolicy(policyHighlightAnchor.policyId as string);
+                  }}
+                  title="Ask AI to fix this policy in the contract"
+                  aria-busy={aiChatLoading || improvingContract}
+                >
+                  <span className="contract-policy-fix-btn__icon" aria-hidden>
+                    {aiChatLoading || improvingContract ? (
+                      <span className="contract-policy-fix-spinner" />
+                    ) : (
+                      <SparklesIcon className="h-5 w-5" />
+                    )}
+                  </span>
+                  <span className="contract-policy-fix-btn__label">
+                    {aiChatLoading || improvingContract ? 'Fixing' : 'Fix'}
+                    {aiChatLoading || improvingContract ? (
+                      <span className="contract-policy-fix-dots" aria-hidden>
+                        <i /><i /><i />
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-ghost h-8 min-h-8 w-8 rounded-full border-0 p-0 text-gray-600 hover:bg-gray-100"
+                onClick={() => clearContractHighlights()}
+                title="Clear highlight"
+                aria-label="Clear highlight"
+              >
+                <XMarkIcon className="h-4 w-4" />
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+
       <ContractAiReviewPanel
         isOpen={aiReviewOpen}
         onClose={() => {
+          // Keep jump highlights until X or another policy click.
           setShowAiReviewPanel(false);
           setAiRemarksInput('');
         }}
@@ -6927,6 +7562,20 @@ const ContractPage: React.FC<{
         onApplyRemarks={() => void handleApplyAiRemarks()}
         isApplying={aiChatLoading || improvingContract}
         thinkingText={aiThinkingText}
+        leadId={client?.id != null ? String(client.id) : null}
+        leadNumber={client ? renderLeadNumber() : leadNumber || null}
+        isLegacy={
+          Boolean(
+            client &&
+              (client.lead_type === 'legacy' ||
+                String(client.id || '').startsWith('legacy_') ||
+                String(leadNumber || '').startsWith('legacy_')),
+          )
+        }
+        linkInsertTarget="contract"
+        onQuickAction={(prompt) => void handleApplyAiRemarks(prompt)}
+        selectionScopeText={chatScopeSelection?.text || null}
+        onClearSelectionScope={() => clearContractHighlights()}
         onSummary={
           status === 'draft' && contract && client
             ? () => void handleImproveContractWithAi()
@@ -6935,47 +7584,169 @@ const ContractPage: React.FC<{
         summaryBusy={improvingContract || aiChatLoading}
         headerExtra={
           isNonClientContractMode ? null : (
-            <ul className="space-y-1.5">
-              {feePolicies.map((principle) => {
-                const item = feePolicyProof?.items.find((row) => row.id === principle.id);
-                const present = item?.present === true;
-                const missing = item?.present === false;
-                return (
-                  <li key={principle.id} className="flex items-center gap-2 text-xs leading-snug text-gray-700">
-                    <span
-                      className={`shrink-0 text-lg font-bold leading-none ${present ? 'text-emerald-600' : missing ? 'text-red-600' : 'text-gray-400'}`}
-                      aria-hidden
-                    >
-                      {present ? '✓' : missing ? '!' : '·'}
-                    </span>
-                    <span className="min-w-0">
-                      <span className="font-semibold">{principle.title}</span>
-                      <span className="text-gray-500">
-                        {feePolicyChecking && !feePolicyProof
-                          ? ' — checking…'
-                          : present
-                            ? ' — in the contract'
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] font-medium text-gray-500">
+                  {feePolicyChecking || feePolicyShareChecking
+                    ? 'Checking policies…'
+                    : feePolicyError
+                      ? 'Policy check failed — will retry as you edit'
+                      : feePolicyProof
+                        ? 'Policies auto-checked'
+                        : 'Policies check when the contract is ready'}
+                </p>
+                <button
+                  type="button"
+                  className={`contract-policy-fix-btn${
+                    aiChatLoading || improvingContract ? ' contract-policy-fix-btn--busy' : ''
+                  }`}
+                  disabled={feePolicyChecking || feePolicyShareChecking || aiChatLoading || improvingContract}
+                  onClick={() => {
+                    void autoFixFeePolicies();
+                  }}
+                  title="Check policies and insert or expand anything missing"
+                  aria-busy={aiChatLoading || improvingContract}
+                >
+                  <span className="contract-policy-fix-btn__icon" aria-hidden>
+                    {aiChatLoading || improvingContract ? (
+                      <span className="contract-policy-fix-spinner" />
+                    ) : (
+                      <SparklesIcon className="h-5 w-5" />
+                    )}
+                  </span>
+                  <span className="contract-policy-fix-btn__label">
+                    {aiChatLoading || improvingContract ? 'Fixing' : 'Auto fix'}
+                    {aiChatLoading || improvingContract ? (
+                      <span className="contract-policy-fix-dots" aria-hidden>
+                        <i /><i /><i />
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              </div>
+              <ul className="space-y-1">
+                {feePolicies.map((principle) => {
+                  const item = feePolicyProof?.items.find((row) => row.id === principle.id);
+                  const quality = isContractQualityPolicy(principle);
+                  const score = typeof item?.score === 'number' ? item.score : null;
+                  const present = item?.present === true;
+                  const partial = item?.partial === true;
+                  const missing = item?.present === false && !partial;
+                  const active = activePolicyHighlightId === principle.id;
+                  const clickable = Boolean(displayContractExcerpt(item?.excerpt || ''));
+                  const statusLabel =
+                    feePolicyChecking && !feePolicyProof
+                      ? ' — checking…'
+                      : quality && score != null
+                        ? ` — ${score}/100`
+                        : present
+                          ? ' — in the contract'
+                          : partial
+                            ? ' — not fully covered'
                             : missing
                               ? ' — missing'
-                              : ' — not checked yet'}
-                      </span>
-                    </span>
-                    {principle.id === 'no_refunds' ? (
+                              : feePolicyChecking
+                                ? ' — checking…'
+                                : ' — waiting for check';
+                  const statusColor =
+                    quality && score != null
+                      ? score >= 85
+                        ? 'text-emerald-700/80'
+                        : score >= 40
+                          ? 'text-orange-600'
+                          : 'text-red-600/80'
+                      : present
+                        ? 'text-emerald-700/80'
+                        : partial
+                          ? 'text-orange-600'
+                          : missing
+                            ? 'text-red-600/80'
+                            : 'text-gray-500';
+                  return (
+                    <li key={principle.id} className="flex items-center gap-1">
                       <button
                         type="button"
-                        className="btn ml-auto h-8 min-h-8 shrink-0 rounded-full border-0 bg-gray-200 px-3 text-xs font-semibold text-gray-700 hover:bg-gray-300"
-                        disabled={feePolicyChecking || feePolicyShareChecking}
-                        onClick={() => {
-                          void openFeeAgreementCheck();
+                        className={`flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-xs leading-snug text-gray-700 transition ${
+                          active
+                            ? 'bg-orange-50 ring-1 ring-orange-200'
+                            : clickable
+                              ? 'hover:bg-orange-50/70'
+                              : 'hover:bg-gray-50'
+                        }`}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (active) {
+                            clearContractHighlights();
+                            return;
+                          }
+                          focusPolicyInContract(principle.id);
                         }}
+                        title={
+                          quality && score != null
+                            ? `Language score ${score}/100`
+                            : clickable
+                              ? 'Show this policy in the contract'
+                              : missing
+                                ? 'Missing — use + to add it'
+                                : 'Waiting for the background policy check'
+                        }
                       >
-                        {feePolicyChecking || feePolicyShareChecking ? 'Checking' : 'Check'}
+                        <span className="shrink-0" aria-hidden>
+                          {present ? (
+                            <CheckCircleIcon className="h-5 w-5 text-emerald-600" />
+                          ) : partial ? (
+                            <ExclamationTriangleIcon className="h-5 w-5 text-orange-500" />
+                          ) : missing ? (
+                            <XCircleIcon className="h-5 w-5 text-red-600" />
+                          ) : (
+                            <span className="inline-flex h-5 w-5 items-center justify-center text-lg font-bold leading-none text-gray-400">
+                              ·
+                            </span>
+                          )}
+                        </span>
+                        <span className="min-w-0">
+                          <span className={`font-semibold ${clickable ? 'underline decoration-gray-300 underline-offset-2' : ''}`}>
+                            {principle.title}
+                          </span>
+                          <span className={statusColor}>
+                            {statusLabel}
+                          </span>
+                        </span>
                       </button>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
+                      {missing || partial ? (
+                        <button
+                          type="button"
+                          className="contract-policy-add-btn"
+                          disabled={aiChatLoading || improvingContract || feePolicyChecking}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            void fixSingleFeePolicy(principle.id);
+                          }}
+                          title={
+                            quality
+                              ? 'Improve language and grammar'
+                              : missing
+                                ? 'Add this policy to the contract'
+                                : 'Expand this policy in the contract'
+                          }
+                          aria-label={
+                            quality
+                              ? `Improve ${principle.title}`
+                              : missing
+                                ? `Add ${principle.title}`
+                                : `Fix ${principle.title}`
+                          }
+                        >
+                          <PlusIcon className="h-5 w-5" />
+                        </button>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           )
         }
       />
@@ -7062,18 +7833,39 @@ const ContractPage: React.FC<{
                                   key={item.id}
                                   className="flex items-start gap-2.5 rounded-xl bg-[#f6f4f1] px-3 py-2.5"
                                 >
-                                  <span className={`mt-0.5 text-lg font-bold leading-none ${item.present ? 'text-emerald-600' : 'text-amber-600'}`} aria-hidden>
-                                    {item.present ? '✓' : '!'}
+                                  <span className="mt-0.5 shrink-0" aria-hidden>
+                                    {item.present ? (
+                                      <CheckCircleIcon className="h-5 w-5 text-emerald-600" />
+                                    ) : item.partial ? (
+                                      <ExclamationTriangleIcon className="h-5 w-5 text-orange-500" />
+                                    ) : (
+                                      <XCircleIcon className="h-5 w-5 text-red-600" />
+                                    )}
                                   </span>
                                   <span className="min-w-0">
                                     <span className="block text-sm font-medium text-gray-900">{item.title}</span>
+                                    <span
+                                      className={`mt-0.5 block text-xs font-medium ${
+                                        item.present
+                                          ? 'text-emerald-700'
+                                          : item.partial
+                                            ? 'text-orange-600'
+                                            : 'text-red-600'
+                                      }`}
+                                    >
+                                      {item.present
+                                        ? 'In the contract'
+                                        : item.partial
+                                          ? 'Not fully covered'
+                                          : 'Missing'}
+                                    </span>
                                     {item.partial ? (
                                       <>
                                         {item.note ? (
                                           <span className="mt-0.5 block text-xs leading-snug text-gray-600">{displayContractExcerpt(item.note)}</span>
                                         ) : null}
                                         {displayContractExcerpt(item.excerpt) ? (
-                                          <span className="mt-1.5 block border-l-2 border-[#3b28c7]/40 pl-2 text-xs leading-snug text-gray-500">
+                                          <span className="mt-1.5 block border-l-2 border-orange-300 pl-2 text-xs leading-snug text-gray-500">
                                             {displayContractExcerpt(item.excerpt)}
                                           </span>
                                         ) : null}
@@ -7303,6 +8095,167 @@ const ContractPage: React.FC<{
           background: radial-gradient(circle, rgba(167,139,250,0.45) 0%, rgba(56,189,248,0.2) 55%, transparent 72%);
           animation: ai-cook-pulse 2.1s ease-in-out infinite;
         }
+        .contract-policy-fix-btn {
+          position: relative;
+          overflow: hidden;
+          display: inline-flex;
+          align-items: center;
+          gap: 0.4rem;
+          height: 2rem;
+          min-height: 2rem;
+          padding: 0 0.85rem 0 0.55rem;
+          border: 0;
+          border-radius: 9999px;
+          background: linear-gradient(135deg, #7c3aed 0%, #4f46e5 55%, #4338ca 100%);
+          color: #fff;
+          font-size: 0.75rem;
+          font-weight: 650;
+          letter-spacing: 0.01em;
+          box-shadow:
+            0 1px 0 rgba(255, 255, 255, 0.22) inset,
+            0 8px 18px -10px rgba(79, 70, 229, 0.85);
+          transition: transform 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+          white-space: nowrap;
+        }
+        .contract-policy-fix-btn:hover:not(:disabled) {
+          filter: brightness(1.06);
+          box-shadow:
+            0 1px 0 rgba(255, 255, 255, 0.28) inset,
+            0 10px 22px -10px rgba(79, 70, 229, 0.95);
+          transform: translateY(-1px);
+        }
+        .contract-policy-fix-btn:active:not(:disabled) {
+          transform: translateY(0);
+          filter: brightness(0.98);
+        }
+        .contract-policy-fix-btn:disabled:not(.contract-policy-fix-btn--busy) {
+          opacity: 0.55;
+          cursor: not-allowed;
+          box-shadow: none;
+        }
+        .contract-policy-fix-btn--busy {
+          cursor: wait;
+          opacity: 1;
+          background: linear-gradient(120deg, #8b5cf6, #6366f1, #22d3ee, #8b5cf6);
+          background-size: 220% 220%;
+          animation: contract-policy-fix-shimmer 1.6s ease-in-out infinite;
+          box-shadow:
+            0 1px 0 rgba(255, 255, 255, 0.28) inset,
+            0 0 0 1px rgba(255, 255, 255, 0.12),
+            0 10px 24px -10px rgba(99, 102, 241, 0.95);
+        }
+        .contract-policy-fix-btn--busy::after {
+          content: '';
+          position: absolute;
+          inset: 0;
+          background: linear-gradient(
+            105deg,
+            transparent 30%,
+            rgba(255, 255, 255, 0.28) 48%,
+            transparent 66%
+          );
+          transform: translateX(-120%);
+          animation: contract-policy-fix-sheen 1.35s ease-in-out infinite;
+          pointer-events: none;
+        }
+        .contract-policy-fix-btn--compact {
+          height: 1.85rem;
+          min-height: 1.85rem;
+          padding-right: 0.7rem;
+          font-size: 0.7rem;
+        }
+        .contract-policy-fix-btn--icon {
+          width: 2rem;
+          padding: 0;
+          justify-content: center;
+          gap: 0;
+        }
+        .contract-policy-fix-btn__icon {
+          position: relative;
+          z-index: 1;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: auto;
+          height: auto;
+          background: transparent;
+          box-shadow: none;
+          border-radius: 0;
+        }
+        .contract-policy-fix-btn__label {
+          position: relative;
+          z-index: 1;
+          display: inline-flex;
+          align-items: center;
+          gap: 0.05rem;
+        }
+        .contract-policy-fix-spinner {
+          width: 1.05rem;
+          height: 1.05rem;
+          border-radius: 9999px;
+          border: 2px solid rgba(255, 255, 255, 0.28);
+          border-top-color: #fff;
+          border-right-color: #c4b5fd;
+          animation: contract-policy-fix-spin 0.7s linear infinite;
+        }
+        .contract-policy-fix-dots {
+          display: inline-flex;
+          align-items: flex-end;
+          gap: 0.12rem;
+          margin-left: 0.12rem;
+          height: 0.7rem;
+        }
+        .contract-policy-fix-dots i {
+          display: block;
+          width: 0.18rem;
+          height: 0.18rem;
+          border-radius: 9999px;
+          background: rgba(255, 255, 255, 0.95);
+          animation: contract-policy-fix-dot 1s ease-in-out infinite;
+        }
+        .contract-policy-fix-dots i:nth-child(2) { animation-delay: 0.15s; }
+        .contract-policy-fix-dots i:nth-child(3) { animation-delay: 0.3s; }
+        @keyframes contract-policy-fix-spin {
+          to { transform: rotate(360deg); }
+        }
+        @keyframes contract-policy-fix-dot {
+          0%, 80%, 100% { opacity: 0.35; transform: translateY(0); }
+          40% { opacity: 1; transform: translateY(-2px); }
+        }
+        @keyframes contract-policy-fix-shimmer {
+          0% { background-position: 0% 50%; }
+          50% { background-position: 100% 50%; }
+          100% { background-position: 0% 50%; }
+        }
+        @keyframes contract-policy-fix-sheen {
+          0% { transform: translateX(-120%); }
+          55%, 100% { transform: translateX(120%); }
+        }
+        .contract-policy-add-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 1.85rem;
+          height: 1.85rem;
+          min-height: 1.85rem;
+          flex-shrink: 0;
+          padding: 0;
+          border: 0;
+          border-radius: 9999px;
+          background: transparent;
+          color: #111827;
+          box-shadow: none;
+          transition: color 0.15s ease, background-color 0.15s ease, transform 0.15s ease;
+        }
+        .contract-policy-add-btn:hover:not(:disabled) {
+          color: #000;
+          background: rgba(17, 24, 39, 0.1);
+          transform: scale(1.06);
+        }
+        .contract-policy-add-btn:disabled {
+          opacity: 0.4;
+          cursor: not-allowed;
+        }
         .ai-cooking-sparkle {
           animation: ai-cook-sparkle 1.7s ease-in-out infinite;
         }
@@ -7520,6 +8473,34 @@ const ContractPage: React.FC<{
         /* Card (#contract-print-area) already has padding — avoid double inset */
         #contract-print-area .ProseMirror {
           padding: 0 !important;
+        }
+        /* Policy / AI jump highlights (non-destructive decorations) */
+        .ProseMirror .rmq-jump-highlight {
+          border-radius: 0.25rem;
+          box-decoration-break: clone;
+          -webkit-box-decoration-break: clone;
+          padding: 0.05em 0.12em;
+        }
+        .ProseMirror .rmq-jump-highlight-policy {
+          background-color: #fdba74 !important;
+        }
+        .ProseMirror .rmq-jump-highlight-added {
+          background-color: #bbf7d0 !important;
+        }
+        .ProseMirror .rmq-jump-highlight-changed {
+          background-color: #fde68a !important;
+        }
+        .ProseMirror .rmq-jump-highlight-selection {
+          background-color: #ddd6fe !important;
+          box-shadow: inset 0 0 0 1px rgba(109, 40, 217, 0.25);
+        }
+        .ProseMirror mark[data-color],
+        .ProseMirror mark {
+          background-color: #fdba74 !important;
+          border-radius: 0.25rem;
+          box-decoration-break: clone;
+          -webkit-box-decoration-break: clone;
+          padding: 0.05em 0.12em;
         }
         
         /* RTL support for Hebrew/Arabic text */

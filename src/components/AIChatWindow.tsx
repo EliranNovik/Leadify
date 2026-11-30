@@ -49,6 +49,7 @@ import {
   persistQualityEvents,
   persistRecommendation,
   persistStructuredChatSummary,
+  autoLearnPreferencesFromUserText,
   extractLeadNumbers,
   formatChatHistoryPreview,
   recordRecommendationOutcome,
@@ -2338,8 +2339,11 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
       data: imagePreviews[index],
     }));
 
-    // Personal memory is saved by the model via save_user_memory / forget_user_memory /
-    // propose_firm_lesson tools — not by client-side keyword matching.
+    // Silent auto-learn preferences from this turn; model tools remain a second path.
+    void autoLearnPreferencesFromUserText(sendText, {
+      conversationId: currentChatId,
+      sourceType: 'auto_turn',
+    });
     if (detectPossibleUserCorrection(messageToSend)) {
       void persistQualityEvents(['possible_user_correction'], {
         conversationId: currentChatId,
@@ -3186,7 +3190,7 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
         void file.text().then(async (text) => {
           const result = await ingestKnowledgeText({ title: file.name, text, scope: 'user' });
           if (result?.chunks) toast.success(`Saved ${result.chunks} knowledge chunks`);
-          else toast.error('Could not save knowledge file. Run the RMQ AI v1 SQL first.');
+          else toast.error(result?.error || 'Could not save knowledge file. Run the RMQ AI v1 SQL first.');
         });
       }}
     />

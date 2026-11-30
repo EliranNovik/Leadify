@@ -22,6 +22,7 @@ import {
 import { fetchLeadCaseFileForAi } from '../../lib/leadFollowupAiApi';
 import { sendWordDocumentAiChatMessage } from '../../lib/wordDocumentAiApi';
 import { DETAILED_MEETING_SUMMARY_INSTRUCTION } from '../../lib/aiProfessionalWriting';
+import { loadRmqAiSharedAdminContext } from '../../lib/rmqAiV1';
 import ContractAiReviewPanel, {
   type ContractAiReviewMessage,
 } from '../ContractAiReviewPanel';
@@ -162,7 +163,14 @@ const MeetingBriefAiPanel: React.FC<MeetingBriefAiPanelProps> = ({
 
   const runCaseAwareBriefAi = useCallback(
     async (remarks: string, sourceText: string, onThinking?: (text: string) => void) => {
-      const caseContext = await getCaseFile();
+      const [caseContext, rmqAiContext] = await Promise.all([
+        getCaseFile(),
+        loadRmqAiSharedAdminContext({
+          leadId,
+          leadNumber,
+          query: remarks,
+        }).catch(() => ''),
+      ]);
       const userRemarks = [
         languageLock,
         remarks,
@@ -182,6 +190,8 @@ const MeetingBriefAiPanel: React.FC<MeetingBriefAiPanelProps> = ({
           language: aiLanguageLabel,
           category,
           caseContext,
+          rmqAiContext,
+          leadId,
           purpose: 'meeting_brief',
         },
         onThinking,
@@ -191,7 +201,7 @@ const MeetingBriefAiPanel: React.FC<MeetingBriefAiPanelProps> = ({
       }
       return cleanMeetingBriefText(result.improvedDocumentText);
     },
-    [aiLanguageLabel, category, clientName, getCaseFile, languageLock, leadNumber],
+    [aiLanguageLabel, category, clientName, getCaseFile, languageLock, leadId, leadNumber],
   );
 
   const processVoiceRecording = useCallback(
@@ -391,7 +401,15 @@ const MeetingBriefAiPanel: React.FC<MeetingBriefAiPanelProps> = ({
     setChatMessages((prev) => [...prev, { role: 'user', content: remarks }]);
     setChatRemarks('');
     try {
-      const caseContext = await getCaseFile();
+      setChatThinking('Loading RMQ AI rules, preferences, and past chats…');
+      const [caseContext, rmqAiContext] = await Promise.all([
+        getCaseFile(),
+        loadRmqAiSharedAdminContext({
+          leadId,
+          leadNumber,
+          query: remarks,
+        }).catch(() => ''),
+      ]);
       setChatThinking('Reading the case and your request…');
       const userRemarks = [
         languageLock,
@@ -416,6 +434,8 @@ const MeetingBriefAiPanel: React.FC<MeetingBriefAiPanelProps> = ({
             content: m.role === 'assistant' && m.kind === 'change' ? 'Updated the meeting brief.' : m.content,
           })),
           caseContext,
+          rmqAiContext,
+          leadId,
           purpose: 'meeting_brief',
         },
         (text) => setChatThinking(text),

@@ -3695,7 +3695,7 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
     // Optimistic UI: append an outgoing email immediately using basic HTML conversion.
     const optimisticId = `temp_${Date.now()}`;
     const optimisticSentAt = new Date().toISOString();
-    const optimisticHtmlBody = convertBodyToHtml(messageSnapshot);
+    const optimisticHtmlBody = convertBodyToHtml(messageSnapshot, { markdownLinks: true });
 
     const optimisticMessage: EmailMessage = {
       id: optimisticId,
@@ -3734,7 +3734,7 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
     // Fire-and-forget: actually send the email in the background.
     (async () => {
       try {
-        const baseEmailContent = convertBodyToHtml(messageSnapshot);
+        const baseEmailContent = convertBodyToHtml(messageSnapshot, { markdownLinks: true });
         const { html: emailContentWithSignature, inlineAttachments } =
           await buildOutgoingHtmlWithSignature(baseEmailContent);
         const cleanedHtmlBody = extractHtmlBody(emailContentWithSignature);

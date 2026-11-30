@@ -274,9 +274,9 @@ export async function ingestKnowledgeText(input: {
   title: string;
   text: string;
   scope?: 'firm' | 'user';
-}): Promise<{ fileId: string; chunks: number } | null> {
+}): Promise<{ fileId: string; chunks: number; error?: string } | null> {
   const user = (await supabase.auth.getUser()).data.user;
-  if (!user) return null;
+  if (!user) return { fileId: '', chunks: 0, error: 'Not signed in. Refresh and try again.' };
   const chunks = chunkText(input.text);
   if (chunks.length === 0) return null;
   const { data: file, error } = await supabase
@@ -292,14 +292,24 @@ export async function ingestKnowledgeText(input: {
     })
     .select('id')
     .single();
-  if (error || !file) return null;
+  if (error || !file) {
+    console.error('ai_knowledge_files insert failed', error);
+    return {
+      fileId: '',
+      chunks: 0,
+      error: error?.message || 'Could not create the knowledge file.',
+    };
+  }
   const rows = chunks.map((content, chunk_index) => ({
     file_id: file.id,
     chunk_index,
     content,
   }));
   const { error: chunkError } = await supabase.from('ai_knowledge_chunks').insert(rows);
-  if (chunkError) return { fileId: file.id, chunks: 0 };
+  if (chunkError) {
+    console.error('ai_knowledge_chunks insert failed', chunkError);
+    return { fileId: file.id, chunks: 0, error: chunkError.message };
+  }
   return { fileId: file.id, chunks: rows.length };
 }
 
@@ -342,21 +352,35 @@ export async function getKnowledgeText(fileId: string): Promise<string> {
   return stitchKnowledgeChunks(data.map((row) => String(row.content || '')));
 }
 
-export async function replaceKnowledgeText(fileId: string, title: string, text: string): Promise<boolean> {
+export async function replaceKnowledgeText(
+  fileId: string,
+  title: string,
+  text: string,
+): Promise<{ ok: boolean; error?: string }> {
   const chunks = chunkText(text);
   const cleanTitle = title.trim();
-  if (!fileId || !cleanTitle || chunks.length === 0) return false;
+  if (!fileId || !cleanTitle || chunks.length === 0) return { ok: false, error: 'Add a title and the text.' };
   const { error: fileError } = await supabase.from('ai_knowledge_files').update({ title: cleanTitle }).eq('id', fileId);
-  if (fileError) return false;
+  if (fileError) {
+    console.error('ai_knowledge_files update failed', fileError);
+    return { ok: false, error: fileError.message };
+  }
   const { error: deleteError } = await supabase.from('ai_knowledge_chunks').delete().eq('file_id', fileId);
-  if (deleteError) return false;
+  if (deleteError) {
+    console.error('ai_knowledge_chunks delete failed', deleteError);
+    return { ok: false, error: deleteError.message };
+  }
   const rows = chunks.map((content, chunk_index) => ({
     file_id: fileId,
     chunk_index,
     content,
   }));
   const { error: insertError } = await supabase.from('ai_knowledge_chunks').insert(rows);
-  return !insertError;
+  if (insertError) {
+    console.error('ai_knowledge_chunks insert failed', insertError);
+    return { ok: false, error: insertError.message };
+  }
+  return { ok: true };
 }
 
 export async function getKnowledgePreview(fileId: string): Promise<string> {

@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { loadRmqAiSharedAdminContext } from './rmqAiV1';
 
 export type TranscribeMeetingSummaryAudioInput = {
   audioBase64: string;
@@ -48,6 +49,7 @@ export async function transcribeMeetingSummaryAudioAuto(
 export type PolishMeetingSummaryNotesInput = {
   draft: string;
   clientName?: string | null;
+  leadId?: string | null;
   leadNumber?: string | null;
   meetingDate?: string | null;
   meetingLocation?: string | null;
@@ -56,8 +58,13 @@ export type PolishMeetingSummaryNotesInput = {
 export async function polishMeetingSummaryNotes(
   input: PolishMeetingSummaryNotesInput,
 ): Promise<{ summary: string }> {
+  const rmqAiContext = await loadRmqAiSharedAdminContext({
+    leadId: input.leadId,
+    leadNumber: input.leadNumber,
+    query: input.draft?.slice(0, 240),
+  }).catch(() => '');
   const { data, error } = await supabase.functions.invoke('ai-meeting-summary-notes', {
-    body: input,
+    body: { ...input, rmqAiContext },
   });
 
   if (error) {

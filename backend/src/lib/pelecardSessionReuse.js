@@ -5,6 +5,8 @@
  */
 
 const DEFAULT_REUSE_MINUTES = 3;
+/** Ignore aggressive forceNew within this window to avoid competing PaymentGW/init (0311). */
+const DEFAULT_FORCE_NEW_COOLDOWN_SECONDS = 45;
 
 function sessionCreatedAt(payment) {
   const raw = payment?.pelecard_raw_response;
@@ -22,9 +24,31 @@ function sessionAgeMs(payment) {
   return Math.max(0, Date.now() - ts);
 }
 
+function forceNewCooldownMs() {
+  const seconds = Number(
+    process.env.PELECARD_FORCE_NEW_COOLDOWN_SECONDS || String(DEFAULT_FORCE_NEW_COOLDOWN_SECONDS),
+  );
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+  return seconds * 1000;
+}
+
 function canReusePelecardSession(payment, profile, options = {}) {
-  const forceNew = Boolean(options.forceNew);
-  if (forceNew) return false;
+  let forceNew = Boolean(options.forceNew);
+  if (forceNew) {
+    const cooldown = forceNewCooldownMs();
+    const age = sessionAgeMs(payment);
+    // Recent processing session: treat forceNew as reuse to stop 0311 races from auto-renew / double-click.
+    if (
+      cooldown > 0 &&
+      age <= cooldown &&
+      payment?.status === 'processing' &&
+      String(payment?.pelecard_session_url || '').trim()
+    ) {
+      forceNew = false;
+    } else {
+      return false;
+    }
+  }
   if (!payment || payment.status !== 'processing') return false;
 
   const paymentUrl = (payment.pelecard_session_url || '').trim();

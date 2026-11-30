@@ -12,8 +12,10 @@ import PortalFooter from './portal/components/PortalFooter';
 import {
   getPelecardFailureCopy,
   getPelecardCancelledCopy,
+  isPelecardInFlightDuplicateCode,
   isPelecardSessionExpiredCode,
   logPelecardResult,
+  normalizePelecardStatusCode,
 } from '../lib/pelecardErrors';
 
 type ResultVariant = 'success' | 'failed' | 'cancelled';
@@ -122,6 +124,13 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
       if (data.sessionExpired || isPelecardSessionExpiredCode(data.pelecard_status_code)) {
         return true;
       }
+      // 0311 = request already in process — keep polling; not a terminal decline.
+      if (
+        urlReason === 'in_progress' ||
+        isPelecardInFlightDuplicateCode(data.pelecard_status_code)
+      ) {
+        return false;
+      }
       if (confirming || variant === 'success') {
         // Keep waiting while still processing — do not flip to failure early.
         return data.status === 'failed' || data.status === 'cancelled' || data.status === 'expired';
@@ -141,6 +150,9 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
       if (data.openFinancePending || data.pelecard_status_code === '665') {
         maxAttempts = Math.max(maxAttempts, 150);
       }
+      if (isPelecardInFlightDuplicateCode(data.pelecard_status_code) || urlReason === 'in_progress') {
+        maxAttempts = Math.max(maxAttempts, 90);
+      }
 
       // Landed on failed/cancelled but charge actually succeeded — move to thank-you URL.
       if (data.status === 'paid' && (variant === 'failed' || variant === 'cancelled')) {
@@ -150,6 +162,18 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
           window.clearInterval(timer);
           timer = null;
         }
+        return;
+      }
+
+      // Soft 0311 on a failed URL — switch to confirming thank-you flow.
+      if (
+        (variant === 'failed' || data.status === 'failed') &&
+        isPelecardInFlightDuplicateCode(data.pelecard_status_code)
+      ) {
+        navigate(
+          `/payment/success?paymentId=${encodeURIComponent(paymentId)}&confirming=1&reason=in_progress`,
+          { replace: true },
+        );
         return;
       }
 
@@ -288,23 +312,19 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
   }, [waitTimedOut, paymentId, statusData?.status, navigate]);
 
   const pelecardStatusCode =
-    statusData?.pelecard_status_code ||
-    urlPelecardStatus ||
-    null;
-  const pelecardStatusDescription =
-    statusData?.pelecard_status_description ||
-    urlPelecardMessage ||
-    null;
+    normalizePelecardStatusCode(
+      statusData?.pelecard_status_code || urlPelecardStatus || null,
+    ) || null;
 
   const failureCopy = useMemo(
     () =>
       getPelecardFailureCopy({
         statusCode: pelecardStatusCode,
-        statusDescription: pelecardStatusDescription,
+        // Never feed raw Pelecard gateway text into the public result page.
         urlReason,
         variant,
       }),
-    [pelecardStatusCode, pelecardStatusDescription, urlReason, variant],
+    [pelecardStatusCode, urlReason, variant],
   );
 
   const cancelledCopy = useMemo(() => getPelecardCancelledCopy(), []);
@@ -315,9 +335,12 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
     (urlSessionExpired ||
       Boolean(statusData?.sessionExpired) ||
       isPelecardSessionExpiredCode(statusData?.pelecard_status_code));
+  const inFlightDuplicate =
+    urlReason === 'in_progress' || isPelecardInFlightDuplicateCode(pelecardStatusCode);
   const stillProcessing =
     !sessionExpired &&
-    (!statusData?.status ||
+    (inFlightDuplicate ||
+      !statusData?.status ||
       statusData.status === 'processing' ||
       statusData.status === 'pending');
   const openFinancePending = Boolean(
@@ -330,11 +353,14 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
   const showWaitingTimeout = !backendPaid && !sessionExpired && waitTimedOut && stillProcessing;
   // Prefer thank-you/verifying over a hard error while confirmation is in flight.
   // 301/302 is an expired hosted form, not a charge waiting to confirm.
+  // 0311 is a duplicate in-flight request — keep the client on confirming, not failed.
   const showConfirming =
     !backendPaid &&
     !sessionExpired &&
     !showWaitingTimeout &&
-    (verifying || ((confirming || variant === 'success') && stillProcessing));
+    (verifying ||
+      inFlightDuplicate ||
+      ((confirming || variant === 'success') && stillProcessing));
   const showCancelled =
     !showConfirming && !backendPaid && !sessionExpired && (variant === 'cancelled' || resolvedCancelled);
   const showFailed =
@@ -343,6 +369,7 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
     !backendPaid &&
     !showCancelled &&
     !sessionExpired &&
+    !inFlightDuplicate &&
     (variant === 'failed' || variant === 'success');
 
   const getCurrencySymbol = (currency: string | undefined) => {

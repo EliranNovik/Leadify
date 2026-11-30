@@ -540,8 +540,9 @@ export default function MobileBottomSheet({
 
           <div
             ref={contentRef}
-            className={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${contentClassName}`}
+            className={`scrollbar-hide min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain ${contentClassName}`}
             data-sheet-scroll
+            style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
           >
             {children}
           </div>

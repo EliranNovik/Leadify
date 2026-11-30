@@ -434,22 +434,71 @@ const supabaseGlobal = globalThis as typeof globalThis & { __leadifySupabase?: S
 
 /**
  * One tab at a time may refresh the rotating token.
- * GoTrue's built-in lock throws when another tab already holds it (timeout 0).
- * That rejection shows up as an uncaught error. Here a busy lock means "skip this
- * tick" instead of throwing. Longer waits still queue until the other tab finishes.
+ * Matches GoTrue's navigatorLock semantics (timeout 0 → throw with isAcquireTimeout),
+ * but caps "wait forever" (-1) so a frozen/long-lived tab cannot block new tabs
+ * on loading forever.
  */
+class NavigatorLockAcquireTimeoutError extends Error {
+  isAcquireTimeout = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'NavigatorLockAcquireTimeoutError';
+  }
+}
+
+/** Hard ceiling even when GoTrue asks to wait indefinitely (-1). */
+const AUTH_LOCK_MAX_WAIT_MS = 8000;
+
 async function supabaseAuthLock<T>(name: string, acquireTimeout: number, fn: () => Promise<T>): Promise<T> {
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (!locks?.request) return fn();
 
-  if (acquireTimeout === 0) {
+  const timeoutMs =
+    acquireTimeout < 0
+      ? AUTH_LOCK_MAX_WAIT_MS
+      : acquireTimeout === 0
+        ? 0
+        : Math.min(acquireTimeout, AUTH_LOCK_MAX_WAIT_MS);
+
+  if (timeoutMs === 0) {
     return locks.request(name, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
-      if (!lock) return undefined as T;
+      if (!lock) {
+        throw new NavigatorLockAcquireTimeoutError(
+          `Acquiring an exclusive Navigator LockManager lock "${name}" immediately failed`,
+        );
+      }
       return fn();
     });
   }
 
-  return locks.request(name, { mode: 'exclusive' }, async () => fn());
+  const abortController = new AbortController();
+  const timer = window.setTimeout(() => abortController.abort(), timeoutMs);
+  try {
+    return await locks.request(
+      name,
+      { mode: 'exclusive', signal: abortController.signal },
+      async (lock) => {
+        if (!lock) {
+          throw new NavigatorLockAcquireTimeoutError(
+            `Acquiring an exclusive Navigator LockManager lock "${name}" timed out`,
+          );
+        }
+        return fn();
+      },
+    );
+  } catch (err) {
+    if (
+      abortController.signal.aborted ||
+      (err instanceof DOMException && err.name === 'AbortError')
+    ) {
+      throw new NavigatorLockAcquireTimeoutError(
+        `Acquiring an exclusive Navigator LockManager lock "${name}" timed out`,
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export const supabase =

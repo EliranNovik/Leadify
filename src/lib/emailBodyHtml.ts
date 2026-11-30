@@ -163,7 +163,8 @@ export function plainTextToEditorHtml(text: string): string {
   if (!source.trim()) return '';
   if (/<(p|div|ul|ol|h[1-6])\b/i.test(source)) return source;
 
-  const stashed = stashHtmlBlocks(source);
+  const withMarkdownLinks = markdownLinksToAnchors(source);
+  const stashed = stashHtmlBlocks(withMarkdownLinks);
   return stashed.text
     .split(/\n{2,}/)
     .map((para) => para.trim())

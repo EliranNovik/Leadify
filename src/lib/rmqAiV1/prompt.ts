@@ -1,10 +1,15 @@
 import { describeCurrentLeadForPrompt, getRmqAiCurrentLead } from '../rmqAiChatContext';
 import { describeRmqAiDriveDocumentForPrompt } from '../rmqAiDriveContext';
 import { extractLeadNumbers, parseChatSummary } from './chatSummary';
-import { fetchRelatedChatsForLead } from './pastChats';
+import { buildContinuingFromPriorChatBlock, fetchRelatedChatsForLead } from './pastChats';
 import { activeChatGuidePrompt } from './guides';
 import { formatPreferencesForPrompt, isTaskDump } from './memoryCheck';
-import { listActiveFirmMemories, listActiveUserMemories } from './memory';
+import {
+  listActiveFirmMemories,
+  listActiveUserMemories,
+  workingContextFromMemories,
+} from './memory';
+import { RMQ_AI_REPLY_PRESENTATION_PROMPT } from '../aiChatMessageFormat';
 
 let loadedMemories: { facts: string[]; failed: boolean } = { facts: [], failed: false };
 
@@ -17,6 +22,7 @@ export function consumeLoadedMemories(): { facts: string[]; failed: boolean } {
 
 export const RMQ_AI_MEMORY_ROUTING_PROMPT =
   'PAST CHAT MEMORY IS AVAILABLE. ' +
+  'Stay in the flow of this employee’s work across chats. If CONTINUING FROM PRIOR CHAT or PRIOR CHATS blocks are present, reuse decisions, draft style, and open threads without making the user re-explain. ' +
   'If the user refers to previous discussions, decisions, drafts, preferences, or earlier work, use search_my_past_chats. ' +
   'Load a full prior conversation with get_past_chat only when the summary is not enough. ' +
   'PERSONAL MEMORY TOOLS: You decide when something is worth remembering. Call save_user_memory for lasting preferences and habits (tone, language, format, workflow) even when the user does not say “remember”. ' +
@@ -106,14 +112,17 @@ export async function buildRmqAiSystemPrompt(
   const recallLead = (open?.lead_number ? String(open.lead_number) : '') || mentionedLeads[0] || '';
 
   const [guides, related, memoryRows, firm] = await Promise.all([
-    activeChatGuidePrompt().catch(() => ''),
+    activeChatGuidePrompt().catch((error) => {
+      console.error('RMQ AI admin guides failed to load for this turn', error);
+      return '';
+    }),
     Promise.race([
       fetchRelatedChatsForLead({
         query: recallLead || String(opts?.userText || '').slice(0, 80),
         leadId: open?.id != null ? String(open.id) : null,
         leadNumber: recallLead || null,
         excludeConversationId: opts?.conversationId,
-        limit: 3,
+        limit: 5,
       }).catch(() => []),
       new Promise<Awaited<ReturnType<typeof fetchRelatedChatsForLead>>>((resolve) => {
         setTimeout(() => resolve([]), 1200);
@@ -126,10 +135,26 @@ export async function buildRmqAiSystemPrompt(
     listActiveFirmMemories(8).catch(() => []),
   ]);
 
+  const continuing = related.length
+    ? await Promise.race([
+        buildContinuingFromPriorChatBlock(related, {
+          excludeConversationId: opts?.conversationId,
+          messageLimit: 6,
+        }).catch(() => ''),
+        new Promise<string>((resolve) => {
+          setTimeout(() => resolve(''), 900);
+        }),
+      ])
+    : '';
+
   const parts = [
     basePrompt,
     guides,
+    guides
+      ? 'If an ADMIN GUIDES block is present above, treat every active RULE, BEHAVIOUR, and SERVICE line as mandatory for this reply.'
+      : '',
     RMQ_AI_MEMORY_ROUTING_PROMPT,
+    RMQ_AI_REPLY_PRESENTATION_PROMPT,
     describeNowForPrompt(),
     describeCurrentLeadForPrompt(),
     describeRmqAiDriveDocumentForPrompt(),
@@ -141,13 +166,16 @@ export async function buildRmqAiSystemPrompt(
         lines.join(' || '),
     );
   }
+  if (continuing) parts.push(continuing);
   if (!memoryRows.ok) {
     loadedMemories = { facts: [], failed: true };
   } else {
     const memories = memoryRows.rows.filter((row) => !isTaskDump(row.fact));
     const block = formatPreferencesForPrompt(memories.map((row) => row.fact));
+    const working = workingContextFromMemories(memories);
     loadedMemories = { facts: memories.slice(0, 24).map((row) => row.fact).filter(Boolean), failed: false };
     if (block) parts.push(block);
+    if (working) parts.push(working);
   }
   if (firm.length > 0) {
     parts.push('APPROVED FIRM LESSONS: ' + firm.map((row) => row.fact).join(' | '));

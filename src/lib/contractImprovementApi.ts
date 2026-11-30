@@ -5,6 +5,7 @@ import {
   type FeeAgreementProof,
 } from './feeAgreementPolicy';
 import { loadContractAiContext, type ContractAiPolicy } from './contractAiDirectives';
+import { loadRmqAiSharedAdminContext } from './rmqAiV1/sharedAdminContext';
 
 export type LeadMeetingSummary = {
   id: number;
@@ -562,12 +563,19 @@ export type ImproveContractInput = {
   chatHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
   /** Standing firm rule, sent only for client legal-fee agreements. */
   feeAgreementInstruction?: string | null;
+  /** Rules / preferences / past chats from RMQ AI Control Center. */
+  rmqAiContext?: string | null;
 };
+
+export type ContractAiEditKind = 'append' | 'replace' | 'full';
 
 export type ImproveContractResult = {
   intent: 'action';
   improvedContractText: string;
   changeSummary: string;
+  editKind?: ContractAiEditKind;
+  editText?: string;
+  editFind?: string;
 };
 
 export type ContractAiQuestionResult = {
@@ -576,6 +584,43 @@ export type ContractAiQuestionResult = {
 };
 
 export type ContractAiChatResult = ImproveContractResult | ContractAiQuestionResult;
+
+/** Apply a fast chat patch onto the current marked contract text. */
+export function applyContractAiEditResult(
+  currentContractText: string,
+  result: ImproveContractResult,
+): string {
+  const kind = result.editKind || 'full';
+  const patchText = result.editText?.trim() || '';
+  const body = currentContractText.replace(/\r\n/g, '\n');
+
+  if (kind === 'append' && patchText) {
+    const sep = body.length && !/\n\s*$/.test(body) ? '\n\n' : body.endsWith('\n\n') ? '' : '\n';
+    return `${body}${sep}${patchText}`.trimEnd() + '\n';
+  }
+
+  if (kind === 'replace' && patchText) {
+    const find = result.editFind?.trim() || '';
+    if (find && body.includes(find)) {
+      return body.replace(find, patchText);
+    }
+    // Fallback: if model forgot editFind but returned a full contract, use that.
+  }
+
+  if (result.improvedContractText?.trim()) {
+    return result.improvedContractText.trim();
+  }
+
+  if (patchText) {
+    const sep = body.length && !/\n\s*$/.test(body) ? '\n\n' : '';
+    return `${body}${sep}${patchText}`.trimEnd() + '\n';
+  }
+
+  return body;
+}
+
+let cachedContractRmqContext: { key: string; value: string; at: number } | null = null;
+const CONTRACT_RMQ_CACHE_MS = 5 * 60 * 1000;
 
 export async function improveContractWithMeetingSummaries(
   input: ImproveContractInput,
@@ -632,29 +677,100 @@ function normalizeContractAiResult(data: Record<string, unknown>): ContractAiCha
     return { intent: 'question', answer };
   }
 
-  if (!data?.improvedContractText || typeof data.improvedContractText !== 'string') {
-    throw new Error('AI returned an invalid contract');
-  }
-
   const changeSummary =
     typeof data.changeSummary === 'string' && data.changeSummary.trim()
       ? data.changeSummary.trim()
       : 'Contract wording was improved based on meeting summaries.';
 
+  const editKindRaw = String(data?.editKind || '').trim().toLowerCase();
+  const editKind: ContractAiEditKind | undefined =
+    editKindRaw === 'append' || editKindRaw === 'replace' || editKindRaw === 'full'
+      ? editKindRaw
+      : undefined;
+  const editText =
+    typeof data?.editText === 'string' && data.editText.trim() ? data.editText.trim() : undefined;
+  const editFind =
+    typeof data?.editFind === 'string' && data.editFind.trim() ? data.editFind.trim() : undefined;
+  const improvedContractText =
+    typeof data?.improvedContractText === 'string' && data.improvedContractText.trim()
+      ? data.improvedContractText.trim()
+      : '';
+
+  if ((editKind === 'append' || editKind === 'replace') && editText) {
+    return {
+      intent: 'action',
+      editKind,
+      editText,
+      editFind,
+      improvedContractText: improvedContractText || '',
+      changeSummary,
+    };
+  }
+
+  if (!improvedContractText) {
+    throw new Error('AI returned an invalid contract');
+  }
+
   return {
     intent: 'action',
-    improvedContractText: data.improvedContractText.trim(),
+    editKind: editKind || 'full',
+    improvedContractText,
     changeSummary,
   };
+}
+
+async function loadCachedContractRmqContext(input: {
+  leadId?: string | number | null;
+  leadNumber?: string | null;
+  userRemarks?: string | null;
+  rmqAiContext?: string | null;
+}): Promise<string> {
+  if (typeof input.rmqAiContext === 'string' && input.rmqAiContext.trim()) {
+    return input.rmqAiContext;
+  }
+  const key = `${input.leadId || ''}|${input.leadNumber || ''}`;
+  const now = Date.now();
+  if (
+    cachedContractRmqContext &&
+    cachedContractRmqContext.key === key &&
+    now - cachedContractRmqContext.at < CONTRACT_RMQ_CACHE_MS
+  ) {
+    return cachedContractRmqContext.value;
+  }
+
+  const value = await loadRmqAiSharedAdminContext({
+    leadId: input.leadId != null ? String(input.leadId) : null,
+    leadNumber: input.leadNumber,
+    query: input.userRemarks,
+    // Past-chat lookup is slow and rarely needed for contract edits.
+    includePastChats: false,
+  }).catch(() => '');
+
+  cachedContractRmqContext = { key, value, at: now };
+  return value;
+}
+
+/** Warm RMQ admin context so the first chat send does not wait on it. */
+export function prefetchContractAiContext(input: {
+  leadId?: string | number | null;
+  leadNumber?: string | null;
+}): void {
+  void loadCachedContractRmqContext(input);
 }
 
 async function invokeContractAi(
   input: ImproveContractInput,
   onThinking?: (text: string) => void,
 ): Promise<ContractAiChatResult> {
+  const rmqAiContext = await loadCachedContractRmqContext(input);
+  const payload: ImproveContractInput = { ...input, rmqAiContext };
+
   if (onThinking) {
     try {
-      const data = await consumeContractAiReviewSse<Record<string, unknown>>(input, onThinking);
+      const data = await consumeContractAiReviewSse<Record<string, unknown>>(
+        payload as unknown as Record<string, unknown>,
+        onThinking,
+      );
       if (data?.error) {
         throw new Error(String(data.error));
       }
@@ -666,7 +782,7 @@ async function invokeContractAi(
   }
 
   const { data, error } = await supabase.functions.invoke('ai-contract-improvement', {
-    body: input,
+    body: payload,
   });
 
   if (error) {

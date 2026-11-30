@@ -535,9 +535,11 @@ async function createPaymentSession(payment, secureToken, profile = 'production'
   const { ok, data } = await pelecardPost(PELECARD_INIT_PATH, payload, config);
 
   if (!ok || !pelecardErrorOk(data)) {
+    const { extractPelecardErrCode } = require('../lib/pelecardStatusCodes');
     const err = new Error('Pelecard session creation failed');
     err.code = 'PELECARD_INIT_FAILED';
     err.pelecardResponse = data;
+    err.pelecardErrCode = extractPelecardErrCode(data);
     throw err;
   }
 

@@ -1,5 +1,15 @@
 import { supabase } from '../supabase';
+import { isTaskDump } from './memoryCheck';
 import type { MemoryDurability, MemoryPolicy, UserMemoryCategory } from './types';
+
+const AUTO_LEARN_PER_TURN = 3;
+const CATEGORY_PRIORITY: Record<UserMemoryCategory, number> = {
+  language: 100,
+  tone: 90,
+  format: 80,
+  workflow: 70,
+  preference: 60,
+};
 
 export type AiUserMemoryRow = {
   id: string;
@@ -53,15 +63,54 @@ export async function listActiveFirmMemories(limit = 8): Promise<Array<{ id: str
 export async function listActiveUserMemories(limit = 12): Promise<AiUserMemoryRow[]> {
   const { data, error } = await supabase
     .from('ai_user_memory')
-    .select('id, fact, category, source_type, confidence, evidence_count, durability, expires_at, active, supersedes_memory_id')
+    .select(
+      'id, fact, category, source_type, confidence, evidence_count, durability, expires_at, active, supersedes_memory_id, updated_at',
+    )
     .eq('active', true)
     .order('updated_at', { ascending: false })
-    .limit(40);
+    .limit(80);
   if (error || !data) return [];
   const now = Date.now();
-  return (data as AiUserMemoryRow[])
-    .filter((row) => !row.expires_at || Date.parse(row.expires_at) > now)
-    .slice(0, limit);
+  return rankUserMemories(
+    (data as Array<AiUserMemoryRow & { updated_at?: string | null }>).filter(
+      (row) => !row.expires_at || Date.parse(row.expires_at) > now,
+    ),
+  ).slice(0, limit);
+}
+
+/** language/tone/format first, then confidence × evidence, then recency. */
+export function rankUserMemories<T extends AiUserMemoryRow & { updated_at?: string | null }>(
+  rows: T[],
+): T[] {
+  return [...rows].sort((a, b) => {
+    const cat =
+      (CATEGORY_PRIORITY[b.category] || 0) - (CATEGORY_PRIORITY[a.category] || 0);
+    if (cat !== 0) return cat;
+    const scoreA = (Number(a.confidence) || 0.5) * Math.max(1, Number(a.evidence_count) || 1);
+    const scoreB = (Number(b.confidence) || 0.5) * Math.max(1, Number(b.evidence_count) || 1);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return Date.parse(String(b.updated_at || 0)) - Date.parse(String(a.updated_at || 0));
+  });
+}
+
+export function workingContextFromMemories(rows: AiUserMemoryRow[]): string {
+  const recent = rows.find(
+    (row) =>
+      row.durability === 'temporary' ||
+      /^Recent work:/i.test(String(row.fact || '')) ||
+      row.source_type === 'chat_summary',
+  );
+  if (!recent?.fact) return '';
+  const fact = String(recent.fact).replace(/^Recent work:\s*/i, '').trim();
+  if (!fact) return '';
+  return `WORKING CONTEXT (temporary — do not treat as a permanent preference): ${fact}`;
+}
+
+function looksLikeSecretOrOneOff(fact: string): boolean {
+  const text = fact.toLowerCase();
+  if (/password|otp|one[- ]?time|secret|passport|credit card|ssn|auth.?token/i.test(text)) return true;
+  if (/\bL\d{5,}\b/.test(fact) && !/\b(always|never|prefer|from now on)\b/i.test(text)) return true;
+  return false;
 }
 
 export async function upsertUserMemory(input: {
@@ -379,7 +428,7 @@ function styleMemoriesFromText(text: string): Array<{ fact: string; category: Us
   if (/\b(long (reply|draft|email)|profesional|professional reply|formal reply)\b/i.test(text)) {
     found.push({ fact: 'Prefers long professional client replies', category: 'tone' });
   }
-  if (/\b(short|concise|brief)\b/i.test(text) && /\b(reply|draft|email|answer)\b/i.test(text)) {
+  if (/\b(short|concise|brief)\b/i.test(text) && /\b(reply|draft|email|answer|summary)\b/i.test(text)) {
     found.push({ fact: 'Prefers short concise replies', category: 'format' });
   }
   if (/\b(more )?personal|warmer|less formal|more human|too (formal|salesy|generic|robotic)\b/i.test(text)) {
@@ -387,6 +436,9 @@ function styleMemoriesFromText(text: string): Array<{ fact: string; category: Us
       fact: 'Write client follow-up emails in a personal, human tone — not generic or salesy',
       category: 'tone',
     });
+  }
+  if (/\b(more )?formal|professional tone|less casual\b/i.test(text) && /\b(reply|draft|email|tone|write)\b/i.test(text)) {
+    found.push({ fact: 'Prefers a formal professional tone for client drafts', category: 'tone' });
   }
   if (
     /\b(don'?t|do not|never|no|skip|leave out|without|not mention)\b[\s\S]{0,60}\b(total|amount|price|balance|proposal value|sum|fee)\b/i.test(
@@ -399,11 +451,35 @@ function styleMemoriesFromText(text: string): Array<{ fact: string; category: Us
       category: 'preference',
     });
   }
-  if (/\b(hebrew|עברית)\b/i.test(text) && /\b(reply|draft|email|write|whatsapp)\b/i.test(text)) {
+  if (
+    (/\b(hebrew|עברית)\b/i.test(text) && /\b(reply|draft|email|write|whatsapp|always|prefer|in)\b/i.test(text)) ||
+    /\b(always|prefer|from now on).{0,40}\b(hebrew|עברית)\b/i.test(text)
+  ) {
     found.push({ fact: 'Prefers Hebrew for client drafts', category: 'language' });
   }
-  if (/\bwhatsapp\b/i.test(text) && /\b(draft|reply|send|write)\b/i.test(text)) {
+  if (
+    (/\benglish\b/i.test(text) && /\b(reply|draft|email|write|whatsapp|always|prefer|in)\b/i.test(text)) ||
+    /\b(always|prefer|from now on).{0,40}\benglish\b/i.test(text)
+  ) {
+    found.push({ fact: 'Prefers English for client drafts', category: 'language' });
+  }
+  if (/\b(german|deutsch)\b/i.test(text) && /\b(reply|draft|email|write|always|prefer)\b/i.test(text)) {
+    found.push({ fact: 'Prefers German for client drafts', category: 'language' });
+  }
+  if (/\bwhatsapp\b/i.test(text) && /\b(draft|reply|send|write|prefer|instead of email)\b/i.test(text)) {
     found.push({ fact: 'Prefers WhatsApp for client replies', category: 'workflow' });
+  }
+  if (/\bemail\b/i.test(text) && /\b(prefer|always|instead of whatsapp)\b/i.test(text) && /\b(draft|reply|write|send)\b/i.test(text)) {
+    found.push({ fact: 'Prefers email for client replies', category: 'workflow' });
+  }
+  if (/\b(bullet|bullets|numbered list)\b/i.test(text) && /\b(use|prefer|always|format|reply|summary)\b/i.test(text)) {
+    found.push({ fact: 'Prefers bullet-point formatting in replies', category: 'format' });
+  }
+  if (
+    /\b(don'?t|do not|never|stop).{0,40}\b(best regards|בברכה)\b/i.test(text) ||
+    /\b(best regards|בברכה).{0,40}\b(don'?t|do not|never|stop)\b/i.test(text)
+  ) {
+    found.push({ fact: 'Do not end drafts with Best regards or בברכה', category: 'preference' });
   }
   return found;
 }
@@ -416,6 +492,14 @@ export function isPreferenceCorrection(text: string): { fact: string; category: 
   const fact = raw.replace(/^(hey[, ]+|please\s+)/i, '').slice(0, 180);
 
   if (/\b(don'?t|never|stop) (write|use|say|mention|include|start with).{6,}/i.test(raw)) {
+    return { fact, category: categorizeMemory(raw) };
+  }
+  if (
+    /\b(no[, ]+|not like that|do it (this|that) way|instead[, ]+|rather[, ]+|i meant|i said)\b.{6,}/i.test(raw) &&
+    /\b(write|draft|use|say|keep|start|reply|answer|mention|hebrew|english|short|concise|formal|friendly|personal)\b/i.test(
+      raw,
+    )
+  ) {
     return { fact, category: categorizeMemory(raw) };
   }
   if (
@@ -441,11 +525,11 @@ export function isPreferenceCorrection(text: string): { fact: string; category: 
 
 export function memoriesFromUserText(text: string): Array<{ fact: string; category: UserMemoryCategory }> {
   const raw = text.trim();
-  if (!raw || isForgetMemoryRequest(raw) || isCannedAsk(raw)) return [];
+  if (!raw || isForgetMemoryRequest(raw) || isCannedAsk(raw) || isTaskDump(raw)) return [];
   const seen = new Set<string>();
   const out: Array<{ fact: string; category: UserMemoryCategory }> = [];
   const add = (item: { fact: string; category: UserMemoryCategory } | null) => {
-    if (!item?.fact) return;
+    if (!item?.fact || looksLikeSecretOrOneOff(item.fact) || isTaskDump(item.fact)) return;
     const key = item.fact.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -456,7 +540,33 @@ export function memoriesFromUserText(text: string): Array<{ fact: string; catego
   if (correction && !styleMemoriesFromText(raw).some((row) => similarFacts(row.fact, correction.fact))) {
     add(correction);
   }
-  return out;
+  return out.slice(0, AUTO_LEARN_PER_TURN);
+}
+
+/** Silent per-turn learning used by AIChatWindow and summary flush. */
+export async function autoLearnPreferencesFromUserText(
+  text: string,
+  opts?: { conversationId?: string | null; sourceType?: string },
+): Promise<number> {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return 0;
+  if (isForgetMemoryRequest(clean)) {
+    return forgetUserMemory(clean.replace(/^(please\s+)?(forget|stop remembering)\b/i, '').trim() || clean);
+  }
+  const items = memoriesFromUserText(clean);
+  let saved = 0;
+  for (const item of items) {
+    const result = await upsertUserMemory({
+      fact: item.fact,
+      category: item.category,
+      sourceType: opts?.sourceType || 'auto_turn',
+      sourceConversationId: opts?.conversationId || undefined,
+      explicit: true,
+      durability: 'long_term',
+    });
+    if (result) saved += 1;
+  }
+  return saved;
 }
 
 export async function ingestMemoriesFromChat(input: {
@@ -464,8 +574,14 @@ export async function ingestMemoriesFromChat(input: {
   conversationId?: string | null;
   workingNote?: string | null;
 }): Promise<void> {
-  // Durable preferences are saved by the model via save_user_memory during the chat.
-  // On summary flush we only keep a short temporary working note — no keyword extraction.
+  const userTexts = userTextsFromMessages(input.messages).slice(-12);
+  for (const text of userTexts) {
+    await autoLearnPreferencesFromUserText(text, {
+      conversationId: input.conversationId,
+      sourceType: 'chat_summary_extract',
+    });
+  }
+
   const note = String(input.workingNote || '').replace(/\s+/g, ' ').trim();
   if (note.length < 12) return;
   const expires = new Date();

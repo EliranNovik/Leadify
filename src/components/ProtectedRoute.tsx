@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuthContext } from '../contexts/AuthContext';
 import { ClockInGateProvider } from '../contexts/ClockInGateContext';
@@ -10,11 +10,24 @@ import ClockInGate from './ClockInGate';
  *
  * Clock-in gate is per employee (`tenants_employee.require_clock_in`, default off).
  * Employees with the flag on must clock in before using the CRM.
+ *
+ * If a user exists but supabaseSessionReady stays false too long (cross-tab auth lock),
+ * we still proceed after a short grace period so the tab is not stuck forever.
  */
 const ProtectedRoute: React.FC<{ user: any; children: React.ReactNode }> = ({ children }) => {
   const { user, sessionCheckComplete, supabaseSessionReady } = useAuthContext();
+  const [forceReady, setForceReady] = useState(false);
 
-  if (user && supabaseSessionReady) {
+  useEffect(() => {
+    if (!user || supabaseSessionReady) {
+      setForceReady(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setForceReady(true), 8000);
+    return () => window.clearTimeout(timer);
+  }, [user, supabaseSessionReady]);
+
+  if (user && (supabaseSessionReady || forceReady)) {
     return (
       <ClockInGateProvider>
         <ClockInGate>

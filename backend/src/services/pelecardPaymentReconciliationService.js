@@ -702,8 +702,56 @@ async function persistPaymentSuccess(payment, secureToken, callbackData, verifyR
   return { ok: true, planSynced: planResult.ok };
 }
 
+async function persistInFlightDuplicate(payment, callbackData, verifyResult = {}) {
+  if (!payment?.id) return { ok: false };
+
+  const previousRaw =
+    payment.pelecard_raw_response && typeof payment.pelecard_raw_response === 'object'
+      ? payment.pelecard_raw_response
+      : {};
+  const { statusCode: callbackStatusCode, transactionId } = extractPelecardMeta(callbackData);
+  const resolvedStatusCode = verifyResult.resolvedStatusCode || callbackStatusCode || '311';
+  const verifyPayload = verifyResult.verifyPayload;
+
+  return withDbRetry('payment_links in-flight duplicate update', async () => {
+    const { error } = await supabase
+      .from('payment_links')
+      .update({
+        status: 'processing',
+        pelecard_status_code: resolvedStatusCode,
+        ...(transactionId ? { pelecard_transaction_id: String(transactionId) } : {}),
+        pelecard_raw_response: {
+          ...previousRaw,
+          callback: callbackData,
+          ...(verifyPayload
+            ? { pelecard: verifyPayload?.pelecard ?? verifyPayload }
+            : {}),
+          inFlightDuplicate: true,
+          lastReconcileAt: new Date().toISOString(),
+        },
+      })
+      .eq('id', payment.id);
+
+    if (error) return { ok: false, error };
+    return { ok: true };
+  });
+}
+
 async function persistPaymentFailure(payment, secureToken, callbackData, verifyResult, failMessage) {
   const { resolvedStatusCode, verifyPayload } = verifyResult;
+  const { isPelecardInFlightDuplicateCode } = require('../lib/pelecardStatusCodes');
+  const statusForRow = resolvedStatusCode || extractPelecardMeta(callbackData).statusCode;
+
+  // 0311 = request already in process — keep processing; do not terminal-fail the link.
+  if (isPelecardInFlightDuplicateCode(statusForRow)) {
+    console.warn('[Pelecard] Skipping hard failure for in-flight duplicate code', {
+      paymentId: secureToken,
+      statusCode: statusForRow,
+      message: String(failMessage || '').slice(0, 200),
+    });
+    return persistInFlightDuplicate(payment, callbackData, verifyResult);
+  }
+
   const transactionId = extractPelecardMeta(callbackData).transactionId;
   const previousRaw =
     payment.pelecard_raw_response && typeof payment.pelecard_raw_response === 'object'
@@ -715,7 +763,7 @@ async function persistPaymentFailure(payment, secureToken, callbackData, verifyR
       .from('payment_links')
       .update({
         status: 'failed',
-        pelecard_status_code: resolvedStatusCode || extractPelecardMeta(callbackData).statusCode,
+        pelecard_status_code: statusForRow,
         pelecard_raw_response: {
           ...previousRaw,
           callback: callbackData,
@@ -1199,6 +1247,7 @@ module.exports = {
   persistPaymentSuccess,
   persistPaymentFailure,
   persistPaymentPending,
+  persistInFlightDuplicate,
   handleSessionExpired,
   tryReconcilePaymentLink,
   reconcilePaymentBySecureToken,

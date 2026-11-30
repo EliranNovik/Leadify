@@ -1,11 +1,22 @@
 import React, { useRef, useEffect, useLayoutEffect, useCallback, useState } from 'react';
 import { PaperAirplaneIcon, SparklesIcon, XMarkIcon } from '@heroicons/react/24/solid';
-import { DocumentCheckIcon, DocumentTextIcon, EnvelopeIcon, UserIcon } from '@heroicons/react/24/outline';
+import {
+  DocumentCheckIcon,
+  DocumentTextIcon,
+  EnvelopeIcon,
+  HashtagIcon,
+  LinkIcon,
+  PhotoIcon,
+  PlusIcon,
+  UserIcon,
+} from '@heroicons/react/24/outline';
 import toast from 'react-hot-toast';
 import MobileBottomSheet from './MobileBottomSheet';
 import { formatAiThinkingDisplay } from '../lib/aiReviewStreaming';
+import { formatAiChatMessage } from '../lib/aiChatMessageFormat';
 import { fetchLeadContractPublicLink } from '../lib/leadContractLink';
 import { fetchLeadPoaPublicLink } from '../lib/poaApi';
+import { buildPortalUrl } from '../lib/portalApi';
 
 export type ContractAiReviewMessage = {
   role: 'user' | 'assistant';
@@ -34,21 +45,74 @@ type ContractAiReviewPanelProps = {
   sheetClassName?: string;
   headerClassName?: string;
   contentClassName?: string;
+  footerClassName?: string;
+  /** Square edges + grey chrome (email modal AI). */
+  flushPanel?: boolean;
   /** Desktop: sit flush against the left edge of this element. */
   dockToSelector?: string;
   closeIcon?: React.ReactNode;
   headerExtra?: React.ReactNode;
   inputDir?: 'ltr' | 'rtl';
-  /** When set, shows Contract / POA chips that insert this client’s real URLs into remarks. */
+  /** When set, enables client portal / contract / POA link actions. */
   leadId?: string | null;
+  /** Lead number / ref used for the client portal URL. */
+  leadNumber?: string | null;
   /** Summary action shown in the chat header. */
   onSummary?: () => void;
   summaryBusy?: boolean;
   isLegacy?: boolean;
+  /** Optional media selected via the composer + menu (images). */
+  onMediaFilesChange?: (files: File[]) => void;
+  /** Where + menu links should be inserted (email draft, contract, meeting summary, etc.). */
+  linkInsertTarget?: 'email' | 'contract' | 'summary' | 'document';
   /** Suggestion buttons shown in the empty chat instead of the default hint. */
   quickActions?: Array<{ id?: string; label: string; hint?: string; prompt: string }>;
   onQuickAction?: (prompt: string) => void;
+  /** Contract text the lawyer highlighted for section-only edits. */
+  selectionScopeText?: string | null;
+  onClearSelectionScope?: () => void;
 };
+
+type LinkInsertKind = 'portal' | 'contract' | 'poa';
+
+const LINK_KIND_LABEL: Record<LinkInsertKind, string> = {
+  portal: 'client portal link',
+  contract: 'contract link',
+  poa: 'POA link',
+};
+
+const LINK_TARGET_LABEL: Record<NonNullable<ContractAiReviewPanelProps['linkInsertTarget']>, string> = {
+  email: 'the email',
+  contract: 'the contract',
+  summary: 'the summary',
+  document: 'the document',
+};
+
+/** Shorten long https URLs for chat-bubble display only (full URL still sent to AI). */
+function shortenUrlsForDisplay(text: string, maxLen = 48): string {
+  return text.replace(/https?:\/\/[^\s<>"']+/gi, (url) => {
+    const cleaned = url.replace(/[),.;:!?\]]+$/, '');
+    const trailing = url.slice(cleaned.length);
+    if (cleaned.length <= maxLen) return url;
+    try {
+      const parsed = new URL(cleaned);
+      const host = parsed.host.replace(/^www\./, '');
+      const path = `${parsed.pathname}${parsed.search}`;
+      if (path === '/' || path === '') return `${parsed.protocol}//${host}${trailing}`;
+      const budget = Math.max(10, maxLen - host.length - 4);
+      const shortPath = path.length > budget ? `${path.slice(0, budget)}…` : path;
+      return `${parsed.protocol}//${host}${shortPath}${trailing}`;
+    } catch {
+      return `${cleaned.slice(0, maxLen - 1)}…${trailing}`;
+    }
+  });
+}
+
+function buildLinkAskPrompt(kind: LinkInsertKind, url: string, target: NonNullable<ContractAiReviewPanelProps['linkInsertTarget']>): string {
+  const linkLabel = LINK_KIND_LABEL[kind];
+  const where = LINK_TARGET_LABEL[target];
+  return `Add the ${linkLabel} to ${where} on its own line:\n${url}`;
+}
 
 const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
   isOpen,
@@ -73,26 +137,59 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
   sheetClassName = '',
   headerClassName = '',
   contentClassName = '',
+  footerClassName = '',
+  flushPanel = false,
   dockToSelector,
   closeIcon,
   headerExtra,
   inputDir,
   leadId = null,
+  leadNumber = null,
   isLegacy = false,
   onSummary,
   summaryBusy = false,
   quickActions,
   onQuickAction,
+  selectionScopeText = null,
+  onClearSelectionScope,
+  onMediaFilesChange,
+  linkInsertTarget = 'document',
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
   const [dockRightPx, setDockRightPx] = useState<number | null>(null);
-  const [insertingLinkKind, setInsertingLinkKind] = useState<'contract' | 'poa' | null>(null);
+  const [insertingLinkKind, setInsertingLinkKind] = useState<'contract' | 'poa' | 'portal' | null>(null);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [mediaItems, setMediaItems] = useState<Array<{ id: string; file: File; previewUrl: string }>>([]);
+
+  const appendToRemarks = useCallback(
+    (chunk: string) => {
+      const trimmed = remarks.trimEnd();
+      onRemarksChange(trimmed ? `${trimmed}\n${chunk}` : chunk);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    },
+    [remarks, onRemarksChange],
+  );
+
+  const submitLinkAsk = useCallback(
+    (kind: LinkInsertKind, url: string) => {
+      const prompt = buildLinkAskPrompt(kind, url, linkInsertTarget);
+      if (onQuickAction) {
+        onQuickAction(prompt);
+        return;
+      }
+      appendToRemarks(prompt);
+    },
+    [appendToRemarks, linkInsertTarget, onQuickAction],
+  );
 
   const insertClientLink = async (kind: 'contract' | 'poa') => {
     const id = String(leadId || '').trim();
     if (!id || insertingLinkKind) return;
     setInsertingLinkKind(kind);
+    setPlusMenuOpen(false);
     try {
       const url =
         kind === 'contract'
@@ -106,10 +203,12 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
         );
         return;
       }
-      const trimmed = remarks.trimEnd();
-      onRemarksChange(trimmed ? `${trimmed}\n${url}` : url);
-      requestAnimationFrame(() => textareaRef.current?.focus());
-      toast.success(kind === 'contract' ? 'Contract link added' : 'POA link added');
+      submitLinkAsk(kind, url);
+      toast.success(
+        kind === 'contract'
+          ? `Asked AI to add the contract link to ${LINK_TARGET_LABEL[linkInsertTarget]}`
+          : `Asked AI to add the POA link to ${LINK_TARGET_LABEL[linkInsertTarget]}`,
+      );
     } catch (err) {
       console.error(err);
       toast.error('Failed to add the link.');
@@ -117,6 +216,103 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
       setInsertingLinkKind(null);
     }
   };
+
+  const insertPortalLink = () => {
+    const ref = String(leadNumber || leadId || '').trim();
+    if (!ref) {
+      toast.error('No client is linked to this contract.');
+      return;
+    }
+    setPlusMenuOpen(false);
+    setInsertingLinkKind('portal');
+    try {
+      const url = buildPortalUrl(ref.replace(/^legacy_/i, ''));
+      submitLinkAsk('portal', url);
+      toast.success(`Asked AI to add the portal link to ${LINK_TARGET_LABEL[linkInsertTarget]}`);
+    } catch (err) {
+      console.error(err);
+      toast.error('Failed to add the portal link.');
+    } finally {
+      setInsertingLinkKind(null);
+    }
+  };
+
+  const addMediaFiles = (files: FileList | File[] | null) => {
+    const incoming = Array.from(files || []).filter(
+      (file) => file.type.startsWith('image/') || file.type.startsWith('application/pdf'),
+    );
+    if (!incoming.length) {
+      toast.error('Choose an image or PDF.');
+      return;
+    }
+    setPlusMenuOpen(false);
+    setMediaItems((prev) => {
+      const next = [
+        ...prev,
+        ...incoming.map((file) => ({
+          id: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : '',
+        })),
+      ].slice(0, 6);
+      onMediaFilesChange?.(next.map((row) => row.file));
+      return next;
+    });
+  };
+
+  const removeMediaItem = (id: string) => {
+    setMediaItems((prev) => {
+      const target = prev.find((row) => row.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      const next = prev.filter((row) => row.id !== id);
+      onMediaFilesChange?.(next.map((row) => row.file));
+      return next;
+    });
+  };
+
+  const clearMediaItems = useCallback(() => {
+    setMediaItems((prev) => {
+      prev.forEach((row) => {
+        if (row.previewUrl) URL.revokeObjectURL(row.previewUrl);
+      });
+      onMediaFilesChange?.([]);
+      return [];
+    });
+  }, [onMediaFilesChange]);
+
+  const handleSend = () => {
+    if (isApplying || !remarks.trim()) return;
+    if (mediaItems.length) clearMediaItems();
+    onApplyRemarks();
+  };
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (plusMenuRef.current?.contains(target)) return;
+      setPlusMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPlusMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [plusMenuOpen]);
+
+  useEffect(() => {
+    return () => {
+      mediaItems.forEach((row) => {
+        if (row.previewUrl) URL.revokeObjectURL(row.previewUrl);
+      });
+    };
+    // Only revoke on unmount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const resizeTextarea = useCallback(() => {
     const el = textareaRef.current;
@@ -200,40 +396,51 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
   const alignFor = (dir: 'ltr' | 'rtl') => (dir === 'rtl' ? 'text-right' : 'text-left');
 
   const CHANGE_SECTION_RE =
-    /^(Removed:|Added:|Inserted after:|Added at beginning:)\n?([\s\S]*)$/;
+    /^(Removed:|Added:|Changed:|Inserted after:|Added at beginning:)\n?([\s\S]*)$/;
 
   const visibleChatText = (text: string) =>
-    text
-      .replace(/\[\[\/?(?:B|I|U|S)\]\]/g, '')
-      .replace(/\[\[(?:FS|FF):[^\]]+\]\]/g, '')
-      .replace(/\[\[\/(?:FS|FF)\]\]/g, '');
+    shortenUrlsForDisplay(
+      text
+        .replace(/\[\[\/?(?:B|I|U|S)\]\]/gi, '')
+        .replace(/\[\[(?:FS|FF):[^\]]+\]\]/gi, '')
+        .replace(/\[\[\/(?:FS|FF)\]\]/gi, ''),
+    );
 
   const renderChangeContent = (content: string) => {
-    const sections = visibleChatText(content).split(/\n\n/);
+    const sections = visibleChatText(content).split(/\n\n+/);
     return sections.map((section, index) => {
       const match = section.match(CHANGE_SECTION_RE);
       if (match) {
         const label = match[1].replace(':', '');
+        const body = match[2].trim();
         const isRemoved = label === 'Removed';
+        const isChanged = label === 'Changed';
         return (
-          <div key={`${label}-${index}`} className={index > 0 ? 'mt-3' : ''}>
+          <div key={`${label}-${index}`} className={index > 0 ? 'mt-2' : ''}>
             <p
               className={`mb-1 text-xs font-semibold uppercase tracking-wide ${
-                isRemoved ? 'text-red-600' : 'text-emerald-700'
+                isRemoved ? 'text-red-600' : isChanged ? 'text-amber-700' : 'text-emerald-700'
               }`}
             >
               {label}
             </p>
-            <p dir={dirForText(match[2])} className={`whitespace-pre-wrap rounded-xl bg-gray-50 px-3 py-2 text-sm text-gray-800 ${alignFor(dirForText(match[2]))}`}>
-              {match[2]}
-            </p>
+            <div
+              dir={dirForText(body)}
+              className={`rounded-xl bg-gray-50 px-3 py-2 text-sm leading-snug text-gray-800 ${alignFor(dirForText(body))}`}
+            >
+              {formatAiChatMessage(body)}
+            </div>
           </div>
         );
       }
       return (
-        <p key={`summary-${index}`} dir={dirForText(section)} className={`whitespace-pre-wrap text-sm text-gray-800 ${alignFor(dirForText(section))} ${index > 0 ? 'mt-3' : ''}`}>
-          {section}
-        </p>
+        <div
+          key={`summary-${index}`}
+          dir={dirForText(section)}
+          className={`text-sm leading-snug text-gray-700 ${alignFor(dirForText(section))} ${index > 0 ? 'mt-2' : ''}`}
+        >
+          {formatAiChatMessage(section)}
+        </div>
       );
     });
   };
@@ -246,21 +453,23 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
       className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
     >
       <div
-        className={`max-w-[85%] rounded-2xl px-5 py-4 ${
+        className={`min-w-0 max-w-[85%] break-words rounded-2xl px-5 py-4 ${
           msg.role === 'user' ? 'contract-ai-bubble-user' : 'contract-ai-bubble-assistant'
         }`}
-        style={{ fontSize: '1rem', lineHeight: 1.7 }}
+        style={{ fontSize: '1rem', lineHeight: 1.7, overflowWrap: 'anywhere' }}
         dir={bubbleDir}
       >
-        {!conversationOnly && msg.role === 'assistant' ? (
-          <p className="mb-2 text-sm font-semibold text-violet-700">
-            {msg.kind === 'answer' ? 'Suggestion' : 'What changed'}
-          </p>
+        {!conversationOnly && msg.role === 'assistant' && msg.kind === 'answer' ? (
+          <p className="mb-2 text-sm font-semibold text-violet-700">Suggestion</p>
         ) : null}
         {!conversationOnly && msg.role === 'assistant' && msg.kind === 'change' ? (
-          <div>{renderChangeContent(msg.content)}</div>
+          <div className="min-w-0 break-words">{renderChangeContent(msg.content)}</div>
+        ) : msg.role === 'assistant' ? (
+          <div className={`min-w-0 break-words text-sm text-gray-800 ${alignFor(bubbleDir)}`}>
+            {formatAiChatMessage(visibleChatText(msg.content))}
+          </div>
         ) : (
-          <p className={`whitespace-pre-wrap text-sm ${alignFor(bubbleDir)} ${msg.role === 'user' ? 'text-white' : 'text-gray-800'}`}>
+          <p className={`min-w-0 break-words whitespace-pre-wrap text-sm text-white ${alignFor(bubbleDir)}`}>
             {visibleChatText(msg.content)}
           </p>
         )}
@@ -292,9 +501,10 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
           box-shadow: none;
         }
         .contract-ai-input-shell {
-          border-radius: 9999px;
+          border-radius: 1rem;
           background: #fff;
           border: none;
+          overflow: visible;
         }
         .contract-ai-input-shell:focus-within {
           outline: none;
@@ -350,6 +560,18 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
         .contract-ai-welcome-card-hint {
           color: #6b7280;
         }
+        .contract-ai-sheet-scroll,
+        .contract-ai-sheet-scroll * {
+          scrollbar-width: none !important;
+          -ms-overflow-style: none !important;
+        }
+        .contract-ai-sheet-scroll::-webkit-scrollbar,
+        .contract-ai-sheet-scroll *::-webkit-scrollbar {
+          width: 0 !important;
+          height: 0 !important;
+          display: none !important;
+          background: transparent !important;
+        }
       `}</style>
 
       <MobileBottomSheet
@@ -386,57 +608,186 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
         zIndex={zIndex ?? 70}
         desktopLayout="drawer-right"
         mobileFullHeight
-        sheetClassName={`print-hide !bg-[#f3f4f6] !shadow-none md:max-w-md md:!rounded-tl-3xl md:!rounded-bl-3xl ${sheetClassName}`}
+        sheetClassName={`print-hide !bg-[#f3f4f6] !shadow-none md:max-w-md ${
+          flushPanel
+            ? '!rounded-none max-md:!rounded-none md:!rounded-none md:!border-0'
+            : 'md:!rounded-tl-3xl md:!rounded-bl-3xl'
+        } ${sheetClassName}`}
         sheetStyle={{
           boxShadow: 'none',
           ...(dockRightPx != null ? { marginRight: dockRightPx } : {}),
         }}
         overlayClassName="md:bg-transparent md:pointer-events-none"
         scrollLock="mobile"
-        contentClassName={`!p-0 !bg-[#f3f4f6] ${contentClassName}`}
-        headerClassName={`!h-16 !min-h-16 !max-h-16 !items-center !overflow-hidden !bg-white !px-4 !py-0 !border-0 !shadow-none md:!px-5 ${headerClassName}`}
+        contentClassName={`contract-ai-sheet-scroll scrollbar-hide !overflow-x-hidden !p-0 !bg-[#f3f4f6] ${contentClassName}`}
+        headerClassName={`!h-16 !min-h-16 !max-h-16 !items-center !overflow-hidden !px-4 !py-0 !border-0 !shadow-none md:!px-5 ${
+          flushPanel ? '!bg-[#f3f4f6]' : '!bg-white'
+        } ${headerClassName}`}
         subtitle={undefined}
-        footerClassName="!border-0 !border-t-0 !shadow-none !bg-[#f3f4f6]"
+        footerClassName={`!border-0 !border-t-0 !shadow-none !bg-[#f3f4f6] ${footerClassName}`}
         footer={
           <div className="contract-ai-input-area p-4 pt-3" data-sheet-no-drag>
-            {leadId ? (
+            {selectionScopeText ? (
               <div className="mb-2 flex flex-wrap items-center gap-2 px-0.5">
-                <button
-                  type="button"
-                  className="inline-flex h-8 items-center gap-1.5 rounded-full border-0 bg-white px-2.5 text-xs font-medium text-gray-600 shadow-sm transition hover:shadow disabled:opacity-40"
-                  onClick={() => void insertClientLink('contract')}
-                  disabled={isApplying || insertingLinkKind !== null}
-                  title="Insert this client’s signing link"
+                <div
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-violet-200 bg-violet-50 py-1 pl-2.5 pr-1 text-xs font-medium text-violet-800 shadow-sm"
+                  title={selectionScopeText}
                 >
-                  {insertingLinkKind === 'contract' ? (
-                    <span className="loading loading-spinner loading-xs" />
-                  ) : (
-                    <DocumentCheckIcon className="h-3.5 w-3.5" />
-                  )}
-                  Contract
-                </button>
-                <button
-                  type="button"
-                  className="inline-flex h-8 items-center gap-1.5 rounded-full border-0 bg-white px-2.5 text-xs font-medium text-gray-600 shadow-sm transition hover:shadow disabled:opacity-40"
-                  onClick={() => void insertClientLink('poa')}
-                  disabled={isApplying || insertingLinkKind !== null}
-                  title="Insert this client’s POA link"
-                >
-                  {insertingLinkKind === 'poa' ? (
-                    <span className="loading loading-spinner loading-xs" />
-                  ) : (
-                    <DocumentTextIcon className="h-3.5 w-3.5" />
-                  )}
-                  POA
-                </button>
+                  <HashtagIcon className="h-3.5 w-3.5 shrink-0 text-violet-600" aria-hidden />
+                  <span className="min-w-0 truncate">
+                    Section highlighted — edits stay in this passage
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost h-6 min-h-6 w-6 rounded-full border-0 p-0 text-violet-700 hover:bg-violet-100"
+                    onClick={() => onClearSelectionScope?.()}
+                    title="Clear highlighted section"
+                    aria-label="Clear highlighted section"
+                  >
+                    <XMarkIcon className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {mediaItems.length > 0 ? (
+              <div className="mb-2 flex flex-wrap gap-2 px-0.5">
+                {mediaItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="group relative flex h-14 w-14 items-center justify-center overflow-hidden rounded-xl bg-white shadow-sm"
+                    title={item.file.name}
+                  >
+                    {item.previewUrl ? (
+                      <img src={item.previewUrl} alt="" className="h-full w-full object-cover" />
+                    ) : (
+                      <DocumentTextIcon className="h-6 w-6 text-gray-500" />
+                    )}
+                    <button
+                      type="button"
+                      className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white opacity-0 transition group-hover:opacity-100"
+                      onClick={() => removeMediaItem(item.id)}
+                      aria-label={`Remove ${item.file.name}`}
+                      title="Remove"
+                    >
+                      <XMarkIcon className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
               </div>
             ) : null}
             <div className="flex items-end gap-2">
-              <div className="contract-ai-input-shell min-w-0 flex-1 overflow-hidden">
+              <div className="contract-ai-input-shell relative flex min-w-0 flex-1 items-end overflow-visible">
+                <div ref={plusMenuRef} className="relative shrink-0 self-center pl-2">
+                  <button
+                    type="button"
+                    className="btn btn-ghost h-9 min-h-9 w-9 rounded-full border-0 p-0 text-gray-600 hover:bg-gray-100 hover:text-gray-900"
+                    onClick={() => setPlusMenuOpen((open) => !open)}
+                    disabled={isApplying}
+                    aria-label="Add attachment or link"
+                    aria-expanded={plusMenuOpen}
+                    aria-haspopup="menu"
+                    title="Add"
+                  >
+                    <PlusIcon className="h-5 w-5" strokeWidth={2.25} />
+                  </button>
+                  {plusMenuOpen ? (
+                    <div
+                      role="menu"
+                      className="absolute bottom-[calc(100%+0.5rem)] left-0 z-30 w-64 overflow-hidden rounded-2xl border-0 bg-white py-1.5 shadow-xl ring-1 ring-black/5"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="flex w-full items-start gap-3 px-3.5 py-2.5 text-left transition hover:bg-gray-50 disabled:opacity-50"
+                        onClick={insertPortalLink}
+                        disabled={isApplying || insertingLinkKind !== null || !(leadNumber || leadId)}
+                      >
+                        {insertingLinkKind === 'portal' ? (
+                          <span className="mt-0.5 loading loading-spinner loading-xs shrink-0" />
+                        ) : (
+                          <LinkIcon className="mt-0.5 h-5 w-5 shrink-0 text-violet-600" />
+                        )}
+                        <span className="min-w-0">
+                          <span className="block text-sm font-medium text-gray-900">Client portal link</span>
+                          <span className="block text-xs text-gray-500">
+                            Ask AI to add it to {LINK_TARGET_LABEL[linkInsertTarget]}
+                          </span>
+                        </span>
+                      </button>
+                      {leadId ? (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="flex w-full items-start gap-3 px-3.5 py-2.5 text-left transition hover:bg-gray-50 disabled:opacity-50"
+                            onClick={() => void insertClientLink('contract')}
+                            disabled={isApplying || insertingLinkKind !== null}
+                          >
+                            {insertingLinkKind === 'contract' ? (
+                              <span className="mt-0.5 loading loading-spinner loading-xs shrink-0" />
+                            ) : (
+                              <DocumentCheckIcon className="mt-0.5 h-5 w-5 shrink-0 text-gray-500" />
+                            )}
+                            <span className="min-w-0">
+                              <span className="block text-sm font-medium text-gray-900">Contract link</span>
+                              <span className="block text-xs text-gray-500">
+                                Ask AI to add it to {LINK_TARGET_LABEL[linkInsertTarget]}
+                              </span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="flex w-full items-start gap-3 px-3.5 py-2.5 text-left transition hover:bg-gray-50 disabled:opacity-50"
+                            onClick={() => void insertClientLink('poa')}
+                            disabled={isApplying || insertingLinkKind !== null}
+                          >
+                            {insertingLinkKind === 'poa' ? (
+                              <span className="mt-0.5 loading loading-spinner loading-xs shrink-0" />
+                            ) : (
+                              <DocumentTextIcon className="mt-0.5 h-5 w-5 shrink-0 text-gray-500" />
+                            )}
+                            <span className="min-w-0">
+                              <span className="block text-sm font-medium text-gray-900">POA link</span>
+                              <span className="block text-xs text-gray-500">
+                                Ask AI to add it to {LINK_TARGET_LABEL[linkInsertTarget]}
+                              </span>
+                            </span>
+                          </button>
+                        </>
+                      ) : null}
+                      <div className="my-1 border-t border-gray-100" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="flex w-full items-start gap-3 px-3.5 py-2.5 text-left transition hover:bg-gray-50 disabled:opacity-50"
+                        onClick={() => mediaInputRef.current?.click()}
+                        disabled={isApplying}
+                      >
+                        <PhotoIcon className="mt-0.5 h-5 w-5 shrink-0 text-violet-600" />
+                        <span className="min-w-0">
+                          <span className="block text-sm font-medium text-gray-900">Media</span>
+                          <span className="block text-xs text-gray-500">Attach image or PDF to this chat</span>
+                        </span>
+                      </button>
+                    </div>
+                  ) : null}
+                  <input
+                    ref={mediaInputRef}
+                    type="file"
+                    accept="image/*,application/pdf"
+                    multiple
+                    className="hidden"
+                    onChange={(event) => {
+                      addMediaFiles(event.target.files);
+                      event.target.value = '';
+                    }}
+                  />
+                </div>
                 <textarea
                   ref={textareaRef}
                   rows={1}
-                  className="min-h-[3rem] w-full resize-none border-0 bg-transparent px-5 py-3 text-base leading-relaxed text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0"
+                  className="min-h-[3rem] min-w-0 flex-1 resize-none border-0 bg-transparent py-3 pl-1 pr-5 text-base leading-relaxed text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0"
                   placeholder={placeholder}
                   dir={inputDir}
                   value={remarks}
@@ -445,14 +796,14 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
                   onKeyDown={(e) => {
                     if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return;
                     e.preventDefault();
-                    if (!isApplying && remarks.trim()) onApplyRemarks();
+                    handleSend();
                   }}
                 />
               </div>
               <button
                 type="button"
                 className="btn btn-circle h-12 w-12 shrink-0 border-0 bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-md hover:from-violet-700 hover:to-indigo-700 disabled:opacity-60"
-                onClick={onApplyRemarks}
+                onClick={handleSend}
                 disabled={isApplying || !remarks.trim()}
                 aria-label="Send"
                 title="Send"
@@ -467,7 +818,7 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
           </div>
         }
       >
-        <div className="min-h-full space-y-4 bg-[#f3f4f6] p-4 md:p-5">
+        <div className="min-h-full min-w-0 space-y-4 overflow-x-hidden bg-[#f3f4f6] p-4 md:p-5">
           {subtitle ? (
             <p className="text-sm text-gray-500">{subtitle}</p>
           ) : null}
@@ -477,17 +828,16 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
           {initialSummary ? (
             <div className="flex justify-start">
               <div
-                className="contract-ai-bubble-assistant max-w-[85%] rounded-2xl px-5 py-4"
-                style={{ fontSize: '1rem', lineHeight: 1.7 }}
+                className="contract-ai-bubble-assistant min-w-0 max-w-[85%] break-words rounded-2xl px-5 py-4"
+                style={{ fontSize: '1rem', lineHeight: 1.7, overflowWrap: 'anywhere' }}
                 dir={dirForText(initialSummary || '')}
               >
                 {conversationOnly ? (
-                  <p className={`whitespace-pre-wrap text-sm text-gray-800 ${alignFor(dirForText(initialSummary || ''))}`}>{initialSummary}</p>
+                  <div className={`min-w-0 break-words text-sm text-gray-800 ${alignFor(dirForText(initialSummary || ''))}`}>
+                    {formatAiChatMessage(initialSummary || '')}
+                  </div>
                 ) : (
-                  <>
-                    <p className="mb-2 text-sm font-semibold text-violet-700">What changed</p>
-                    {renderChangeContent(initialSummary)}
-                  </>
+                  renderChangeContent(initialSummary)
                 )}
               </div>
             </div>

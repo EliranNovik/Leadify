@@ -30,6 +30,7 @@ import {
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline';
 import { normalizePaymentLinkAmounts } from '../lib/paymentPageUtils';
+import { isPelecardInFlightDuplicateCode } from '../lib/pelecardErrors';
 import { paymentOrderLabel } from '../lib/paymentPlanOrderLabel';
 import {
   applyCheckoutSnapshotToPaymentLink,
@@ -291,6 +292,8 @@ const PaymentPage: React.FC<{
   const sessionStartedAtRef = useRef(0);
   const expiredRenewalsRef = useRef(0);
   const lastAutoRenewAtRef = useRef(0);
+  /** Share one in-flight create-session call (StrictMode double-mount / rapid retries). */
+  const sessionLoadPromiseRef = useRef<Promise<void> | null>(null);
   const [openFinancePending, setOpenFinancePending] = useState(false);
   const [exchangeInfo, setExchangeInfo] = useState<ProformaExchangeRateInfo | null>(null);
   const [exchangeLoading, setExchangeLoading] = useState(false);
@@ -549,57 +552,71 @@ const PaymentPage: React.FC<{
   const loadPelecardSession = useCallback(
     async (options?: { forceNew?: boolean }) => {
       if (!token || !paymentLink || !canPay) return;
-
-      setSessionLoading(true);
-      setSessionError(null);
-      setCheckoutSessionExpired(false);
-      sessionStartedAtRef.current = Date.now();
-
-      try {
-        const result = await createPelecardPaymentSession(token, {
-          forceNew: options?.forceNew ?? forceFreshSession,
-        });
-        if (result.alreadyPaid || result.status === 'paid') {
-          if (kioskMode) {
-            onKioskComplete?.();
-            return;
-          }
-          navigate(`/payment/success?paymentId=${encodeURIComponent(token)}`);
-          return;
-        }
-        if (result.openFinancePending) {
-          if (!kioskMode) {
-            navigate(`/payment/success?paymentId=${encodeURIComponent(token)}&confirming=1`);
-            return;
-          }
-        }
-        if (!result.success || !result.paymentUrl) {
-          throw new Error(result.error || 'Failed to create payment session');
-        }
-        await ensurePelecardClientSecureScript();
-        sessionStartedAtRef.current = Date.now();
-        setCheckoutSessionExpired(false);
-        setCheckoutGeneration((n) => n + 1);
-        setPaymentUrl(result.paymentUrl);
-        setOpenFinancePending(Boolean(result.openFinancePending));
-        await loadCheckoutExchange({ forceBoiRefresh: !result.reusedSession });
-        if (forceFreshSession) {
-          setSearchParams(
-            (prev) => {
-              const next = new URLSearchParams(prev);
-              next.delete('fresh');
-              return next;
-            },
-            { replace: true },
-          );
-        }
-      } catch (error) {
-        console.error('[Pelecard] Session error:', error);
-        const raw = error instanceof Error ? error.message : 'Could not start payment';
-        setSessionError(raw);
-      } finally {
-        setSessionLoading(false);
+      if (sessionLoadPromiseRef.current) {
+        await sessionLoadPromiseRef.current;
+        return;
       }
+
+      const run = async () => {
+        setSessionLoading(true);
+        setSessionError(null);
+        setCheckoutSessionExpired(false);
+        sessionStartedAtRef.current = Date.now();
+
+        try {
+          // Backend ignores aggressive forceNew within a short cooldown to avoid 0311 races.
+          const forceNew = Boolean(options?.forceNew ?? forceFreshSession);
+          const result = await createPelecardPaymentSession(token, { forceNew });
+          if (result.alreadyPaid || result.status === 'paid') {
+            if (kioskMode) {
+              onKioskComplete?.();
+              return;
+            }
+            navigate(`/payment/success?paymentId=${encodeURIComponent(token)}`);
+            return;
+          }
+          if (result.openFinancePending) {
+            if (!kioskMode) {
+              navigate(`/payment/success?paymentId=${encodeURIComponent(token)}&confirming=1`);
+              return;
+            }
+          }
+          if (!result.success || !result.paymentUrl) {
+            throw new Error(result.error || 'Failed to create payment session');
+          }
+          await ensurePelecardClientSecureScript();
+          sessionStartedAtRef.current = Date.now();
+          setCheckoutSessionExpired(false);
+          setCheckoutGeneration((n) => n + 1);
+          setPaymentUrl(result.paymentUrl);
+          setOpenFinancePending(Boolean(result.openFinancePending));
+          await loadCheckoutExchange({ forceBoiRefresh: !result.reusedSession });
+          if (forceFreshSession) {
+            setSearchParams(
+              (prev) => {
+                const next = new URLSearchParams(prev);
+                next.delete('fresh');
+                return next;
+              },
+              { replace: true },
+            );
+          }
+        } catch (error) {
+          console.error('[Pelecard] Session error:', error);
+          const raw = error instanceof Error ? error.message : 'Could not start payment';
+          setSessionError(raw);
+        } finally {
+          setSessionLoading(false);
+        }
+      };
+
+      const promise = run().finally(() => {
+        if (sessionLoadPromiseRef.current === promise) {
+          sessionLoadPromiseRef.current = null;
+        }
+      });
+      sessionLoadPromiseRef.current = promise;
+      await promise;
     },
     [
       token,
@@ -609,6 +626,8 @@ const PaymentPage: React.FC<{
       navigate,
       loadCheckoutExchange,
       setSearchParams,
+      kioskMode,
+      onKioskComplete,
     ],
   );
 
@@ -618,10 +637,12 @@ const PaymentPage: React.FC<{
 
   const renewExpiredCheckout = useCallback(() => {
     const now = Date.now();
-    if (now - lastAutoRenewAtRef.current < 5000) return false;
+    if (now - lastAutoRenewAtRef.current < 8000) return false;
     // Cap is for this visit. Do not clear it when a new iframe stays up for a minute:
     // Pelecard sessions last ~10 minutes, so that reset minted a new session forever.
     if (expiredRenewalsRef.current >= 4) return false;
+    // Do not force a brand-new init while the current iframe is still young.
+    if (now - sessionStartedAtRef.current < 60_000) return false;
     expiredRenewalsRef.current += 1;
     lastAutoRenewAtRef.current = now;
     void loadPelecardSession({ forceNew: true });
@@ -667,6 +688,16 @@ const PaymentPage: React.FC<{
         }
         navigate(`/payment/success?paymentId=${encodeURIComponent(token)}`);
       } else if (data.status === 'failed') {
+        // 0311 = request already in process — keep confirming, never dump raw Pelecard text.
+        if (isPelecardInFlightDuplicateCode(data.pelecard_status_code)) {
+          failedStreak = 0;
+          if (!kioskMode) {
+            navigate(
+              `/payment/success?paymentId=${encodeURIComponent(token)}&confirming=1&reason=in_progress`,
+            );
+          }
+          return;
+        }
         // Avoid racing a soft Pelecard ErrorURL — require two consecutive failed polls.
         failedStreak += 1;
         if (failedStreak < 2) return;
@@ -675,9 +706,6 @@ const PaymentPage: React.FC<{
           paymentId: token,
           ...(data.pelecard_status_code
             ? { pelecardStatus: data.pelecard_status_code }
-            : {}),
-          ...(data.pelecard_status_description
-            ? { pelecardMessage: data.pelecard_status_description }
             : {}),
         });
         navigate(`/payment/failed?${qs.toString()}`);

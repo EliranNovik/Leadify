@@ -37,7 +37,7 @@ ${FORMATTING_RULES}
 Return a JSON object with exactly these keys (put "thinking" first):
 0. "thinking" — 2-4 short plain lines (no bullet symbols) describing what you are reviewing and will change
 1. "improvedContractText" — the full improved contract text (with all [[B]]/[[I]]/etc. markers preserved).
-2. "changeSummary" — a concise plain-text explanation for the lawyer reviewing the draft: what you changed and why (3–8 short bullet lines using "• " prefix; mention meeting-summary sources when relevant; no markdown fences).
+2. "changeSummary" — one short plain sentence (max ~20 words) saying what changed. No bullet lists, no policy audits, no markdown fences.
 
 ${contextLines.length ? `${contextLines.join('\n')}\n\n` : ''}Current contract text:
 ${currentContractText.trim()}
@@ -51,9 +51,19 @@ type ChatTurn = { role: string; content: string };
 function formatChatHistory(history: ChatTurn[] | undefined): string {
   if (!history?.length) return '(No prior chat messages.)';
   return history
-    .slice(-8)
-    .map((m) => `${m.role === 'user' ? 'Lawyer' : 'Assistant'}: ${m.content.trim()}`)
+    .slice(-4)
+    .map((m) => {
+      const role = m.role === 'user' ? 'Lawyer' : 'Assistant';
+      const content = m.content.trim().slice(0, 600);
+      return `${role}: ${content}`;
+    })
     .join('\n\n');
+}
+
+function truncateBlock(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars).trimEnd()}\n…`;
 }
 
 function buildChatPrompt(
@@ -63,34 +73,39 @@ function buildChatPrompt(
   userMessage: string,
   chatHistory: ChatTurn[] | undefined,
 ): string {
-  return `The lawyer sent a message about the contract draft in the AI review chat.
+  return `The lawyer sent a message about the contract draft in the AI review chat. Be fast and precise.
 
 First decide the intent:
-- "question" — asking for advice, ideas, suggestions, review, or clarification WITHOUT asking you to edit the contract now.
-  Examples: "what else can be improved?", "what should we add?", "is clause 5 clear enough?", "any risks here?", "what do you think?"
-- "action" — an explicit request to change, edit, add, remove, rewrite, or fix specific contract text now.
-  Examples: "add a confidentiality clause", "make payment terms clearer", "remove section 3", "soften the cancellation wording"
+- "question" — advice/clarification WITHOUT editing now.
+- "action" — explicit request to change/add/remove contract text now.
 
 Rules:
-- If the message is ambiguous, prefer "question" unless they clearly want the contract modified immediately.
-- For "question": answer concisely and helpfully (3–8 bullet lines with "• " prefix when listing ideas). Do NOT rewrite the contract.
-- For "action": apply ONLY the requested edits. Keep placeholders ({{client_name}}, {{signature}}, {{date}}, etc.) exactly as they appear.
-- Do not invent legal, financial, payment, deadline, or service details beyond the contract, meeting summaries, or user message.
-- Preserve the contract's primary language (Hebrew stays Hebrew, English stays English).
+- Ambiguous → prefer "question".
+- Questions: short helpful answer (3–6 bullets max). Do NOT rewrite the contract.
+- Actions: change ONLY what was asked. Prefer a PATCH (editKind + editText) instead of rewriting the whole contract.
+  Use editKind "append" for new clauses at the end, "replace" when rewriting an existing passage (set editFind to the exact old passage), "full" only if a whole-document rewrite is required.
+- Keep placeholders ({{client_name}}, {{signature}}, {{date}}, etc.) exactly as they appear.
+- Do not invent legal/financial details beyond the contract, meeting summaries, or user message.
+- Preserve the contract language (Hebrew/English).
+- changeSummary: one short plain sentence (max ~20 words). No bullets.
 
 ${FORMATTING_RULES}
 
-Return JSON with exactly these keys (put "thinking" first):
+Return JSON (put "thinking" first):
 {
-  "thinking": "2-4 short plain lines (no bullet symbols) on your plan",
+  "thinking": "one short plain line",
   "intent": "question" | "action",
-  "answer": "required when intent is question — plain-text reply for the lawyer",
-  "improvedContractText": "required when intent is action — full revised contract with all markers preserved",
-  "changeSummary": "required when intent is action — 3–6 bullet lines (• prefix) explaining what changed"
+  "answer": "required for question",
+  "editKind": "append" | "replace" | "full",
+  "editText": "required for append/replace — only the new/replacement marked text",
+  "editFind": "required for replace — exact existing passage to replace",
+  "improvedContractText": "required for full only — entire revised contract with markers",
+  "changeSummary": "required for action — one short sentence"
 }
 
-When intent is "question", set improvedContractText and changeSummary to empty strings.
-When intent is "action", set answer to empty string.
+When intent is "question": leave edit fields and improvedContractText empty.
+When intent is "action" with append/replace: leave improvedContractText empty.
+When intent is "action" with full: leave editText/editFind empty.
 
 ${contextLines.length ? `${contextLines.join('\n')}\n\n` : ''}Recent chat:
 ${formatChatHistory(chatHistory)}
@@ -102,7 +117,7 @@ Current contract text:
 ${currentContractText.trim()}
 
 Meeting summaries (context):
-${summariesBlock}`;
+${truncateBlock(summariesBlock, 2500)}`;
 }
 
 type ContractParsed = {
@@ -110,6 +125,9 @@ type ContractParsed = {
   answer?: string;
   improvedContractText?: string;
   changeSummary?: string;
+  editKind?: string;
+  editText?: string;
+  editFind?: string;
 };
 
 function buildContractResult(parsed: ContractParsed, isChat: boolean): Record<string, unknown> {
@@ -123,17 +141,38 @@ function buildContractResult(parsed: ContractParsed, isChat: boolean): Record<st
       return { intent: 'question', answer };
     }
 
-    const improvedContractText = parsed.improvedContractText?.trim();
-    if (!improvedContractText) {
-      throw new Error('AI returned an empty contract');
-    }
     const changeSummary =
       typeof parsed.changeSummary === 'string' && parsed.changeSummary.trim()
         ? parsed.changeSummary.trim()
         : 'Contract updated based on your request.';
 
+    const editKindRaw = String(parsed.editKind || '').trim().toLowerCase();
+    const editKind =
+      editKindRaw === 'append' || editKindRaw === 'replace' || editKindRaw === 'full'
+        ? editKindRaw
+        : '';
+    const editText = typeof parsed.editText === 'string' ? parsed.editText.trim() : '';
+    const editFind = typeof parsed.editFind === 'string' ? parsed.editFind.trim() : '';
+    const improvedContractText = parsed.improvedContractText?.trim() || '';
+
+    if ((editKind === 'append' || editKind === 'replace') && editText) {
+      return {
+        intent: 'action',
+        editKind,
+        editText,
+        editFind: editKind === 'replace' ? editFind : '',
+        improvedContractText: '',
+        changeSummary,
+      };
+    }
+
+    if (!improvedContractText) {
+      throw new Error('AI returned an empty contract');
+    }
+
     return {
       intent: 'action',
+      editKind: 'full',
       improvedContractText,
       changeSummary,
     };
@@ -169,6 +208,7 @@ serve(async (req) => {
       feePolicyCheck,
       feeAgreementInstruction,
       principles,
+      rmqAiContext,
     } = await req.json();
 
     if (!currentContractText || typeof currentContractText !== 'string' || !currentContractText.trim()) {
@@ -198,21 +238,32 @@ serve(async (req) => {
           {
             role: 'system',
             content:
-              'You check whether a legal fee agreement explicitly states each required principle. Respond with valid JSON only. Copy excerpts exactly from the contract. Never paraphrase, translate, or invent wording.',
+              'You check a legal fee agreement against required principles. Some principles are clauses that must be stated; others are writing-quality standards (grammar, professionalism, wording). Respond with valid JSON only. Copy excerpts exactly from the contract. Never paraphrase, translate, or invent wording.',
           },
           {
             role: 'user',
-            content: `For each principle, decide one status:
-- "present": the contract states the principle clearly and explicitly. Equivalent wording counts. A heading alone does not count.
-- "partial": the contract has a real passage that touches the principle but does not state it fully.
-- "missing": the contract does not address the principle.
+            content: `For each principle, decide one status.
 
-Copy excerpt exactly from the contract, one contiguous passage, never paraphrased. For "missing", set excerpt to "" and note to "". For "partial", excerpt must be the closest passage and note must be one sentence saying what is still missing. For "present", note is "".
+Clause-style principles (must be stated in the contract):
+- "present": stated clearly and explicitly. Equivalent wording counts. A heading alone does not count.
+- "partial": a real passage touches it but does not state it fully.
+- "missing": not addressed.
+
+Writing-quality principles (grammar, professionalism, wording, clarity):
+- Always set "score" to an integer from 1 to 100 (100 = polished professional legal English/Hebrew; 1 = unreadable / very unprofessional).
+- Also set status from the score: score >= 85 → "present"; 40–84 → "partial"; 1–39 → "missing".
+- For "present": excerpt = one short well-written passage that shows the standard; note = "".
+- For "partial": excerpt = the weakest exact passage; note = one sentence on what to fix.
+- For "missing": excerpt = ""; note = "".
+
+Clause-style principles: omit "score" or set it to null.
+
+Copy excerpt exactly from the contract, one contiguous passage, never paraphrased. For clause "missing", set excerpt to "" and note to "". For "partial", excerpt must be the closest/weakest passage and note must be one sentence. For "present", excerpt must be a supporting passage and note is "".
 
 Return JSON:
 {
   "thinking": "one short line",
-  "principles": [{ "id": "the id", "status": "present", "excerpt": "exact passage or empty", "note": "" }]
+  "principles": [{ "id": "the id", "status": "present", "score": 86, "excerpt": "exact passage or empty", "note": "" }]
 }
 
 Include every id below exactly once.
@@ -222,7 +273,7 @@ Contract text:
 ${currentContractText.trim()}`,
           },
         ],
-        maxTokens: 1600,
+        maxTokens: 1800,
         temperature: 0,
       });
 
@@ -284,9 +335,18 @@ ${currentContractText.trim()}`,
       ? `${prompt}\n\n${firmRule}\nOn this review, name any of these principles that are not yet explicit in the contract. If the lawyer asks you to add them, insert explicit clauses in the contract's language.`
       : prompt;
 
-    const systemContent = (isChat
-      ? 'You assist lawyers reviewing contract drafts in a citizenship/immigration law CRM. Put "thinking" first in JSON. Classify each message as question or action. For questions, answer only. For actions, return improvedContractText with all [[B]], [[I]], [[U]], [[S]], [[FS:...]], and [[FF:...]] markers preserved. Respond with valid JSON only.'
+    const sharedAdminContext =
+      typeof rmqAiContext === 'string'
+        ? rmqAiContext.trim().slice(0, isChat ? 6000 : 12000)
+        : '';
+
+    const baseSystem = (isChat
+      ? 'You assist lawyers reviewing contract drafts in a citizenship/immigration law CRM. Be concise and fast. Put "thinking" first in JSON. Classify each message as question or action. For questions, answer only. For actions, prefer append/replace patches over full rewrites; preserve all [[B]], [[I]], [[U]], [[S]], [[FS:...]], and [[FF:...]] markers. Respond with valid JSON only.'
       : 'You improve legal service contracts for a citizenship/immigration law CRM. Put "thinking" first in JSON. Preserve all [[B]], [[I]], [[U]], [[S]], [[FS:...]], and [[FF:...]] markers in improvedContractText. Respond with valid JSON only.') + firmRule;
+
+    const systemContent = sharedAdminContext
+      ? `${baseSystem}\n\nMANDATORY RMQ AI CONTROL CENTER CONTEXT (same Rules / Behaviour / Service, preferences, firm lessons, and prior chats as the main RMQ AI chat). Follow every active guide and preference below. If CONTINUING FROM PRIOR CHAT appears, stay in flow and reuse prior decisions. Prior chats are historical — confirm live facts from the contract and meeting summaries:\n${sharedAdminContext}`
+      : baseSystem;
 
     const openaiBody = buildChatCompletionBody({
       response_format: { type: 'json_object' },
@@ -294,8 +354,10 @@ ${currentContractText.trim()}`,
         { role: 'system', content: systemContent },
         { role: 'user', content: promptWithRule },
       ],
-      maxTokens: isChat ? 3500 : 4500,
-      temperature: isChat ? 0.3 : 0.35,
+      maxTokens: isChat ? 2200 : 4500,
+      temperature: isChat ? 0.2 : 0.35,
+      // Chat edits should stay snappy; full summary can think a bit more.
+      reasoningEffort: isChat ? 'low' : 'low',
     });
 
     const parseAndBuild = (raw: string) => {

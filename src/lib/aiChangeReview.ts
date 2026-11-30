@@ -9,7 +9,8 @@ export type AiBodyHighlight = {
   kind: 'added' | 'changed';
 };
 
-const MAX_SNIPPET_CHARS = 700;
+const MAX_SNIPPET_CHARS = 160;
+const MAX_SUMMARY_CHARS = 220;
 
 function normalize(text: string): string {
   return text.replace(/\r\n/g, '\n');
@@ -24,25 +25,55 @@ export function poaBodyToPlainText(body: string): string {
     .replace(/==([^=]+)==/g, '$1');
 }
 
-function snippet(text: string, max = MAX_SNIPPET_CHARS): string {
-  const trimmed = normalize(text).trim();
-  if (!trimmed) return '';
-  if (trimmed.length <= max) return trimmed;
-  return `${trimmed.slice(0, max)}…`;
+/** Strip contract formatting markers for lawyer-facing snippets. */
+function plainForDisplay(text: string): string {
+  return normalize(text)
+    .replace(/\[\[\/?(?:B|I|U|S)\]\]/gi, '')
+    .replace(/\[\[(?:FS|FF):[^\]]+\]\]/gi, '')
+    .replace(/\[\[\/(?:FS|FF)\]\]/gi, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-/** Extract the changed middle region between two texts. */
-function describeRegionDiff(before: string, after: string): string | null {
+function snippet(text: string, max = MAX_SNIPPET_CHARS): string {
+  const trimmed = plainForDisplay(text);
+  if (!trimmed) return '';
+  if (trimmed.length <= max) return trimmed;
+  return `${trimmed.slice(0, max).trimEnd()}…`;
+}
+
+/** Keep only a short lawyer-facing note from the model summary. */
+export function simplifyChangeSummary(summary: string | null | undefined): string {
+  const raw = String(summary || '').trim();
+  if (!raw) return '';
+
+  const bullets = raw
+    .split(/\n+/)
+    .map((line) => line.replace(/^[-•*]\s+/, '').trim())
+    .filter(Boolean);
+
+  // Prefer the first concrete "what we did" line; skip long policy audits.
+  const preferred =
+    bullets.find((line) => /^(added|updated|changed|inserted|rewrote|expanded|fixed)\b/i.test(line)) ||
+    bullets[0] ||
+    raw.replace(/\s+/g, ' ').trim();
+
+  const cleaned = preferred.replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= MAX_SUMMARY_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_SUMMARY_CHARS).trimEnd()}…`;
+}
+
+function classifyDiff(before: string, after: string): {
+  kind: 'added' | 'changed' | 'removed' | null;
+  text: string;
+} {
   const b = normalize(before);
   const a = normalize(after);
-  if (b === a) return null;
+  if (b === a) return { kind: null, text: '' };
 
-  if (!b.trim()) {
-    return `Added:\n${snippet(a, 1200)}`;
-  }
-  if (!a.trim()) {
-    return `Removed:\n${snippet(b, 1200)}`;
-  }
+  if (!b.trim() && a.trim()) return { kind: 'added', text: a };
+  if (b.trim() && !a.trim()) return { kind: 'removed', text: b };
 
   let start = 0;
   const minLen = Math.min(b.length, a.length);
@@ -57,59 +88,39 @@ function describeRegionDiff(before: string, after: string): string | null {
 
   const removed = b.slice(start, endB).trim();
   const added = a.slice(start, endA).trim();
-  const parts: string[] = [];
-  if (removed) parts.push(`Removed:\n${snippet(removed)}`);
-  if (added) parts.push(`Added:\n${snippet(added)}`);
-  return parts.length ? parts.join('\n\n') : null;
+  if (added && removed) return { kind: 'changed', text: added };
+  if (added) return { kind: 'added', text: added };
+  if (removed) return { kind: 'removed', text: removed };
+  return { kind: null, text: '' };
 }
 
-function describePatch(patch: AiPatchEdit): string | null {
-  const text = patch.text?.trim();
-  if (!text || patch.editKind === 'full') return null;
-
-  const find = patch.find?.trim();
-  const added = snippet(text);
-
-  switch (patch.editKind) {
-    case 'prepend':
-      return `Added at beginning:\n${added}`;
-    case 'replace':
-      return find
-        ? `Removed:\n${snippet(find)}\n\nAdded:\n${added}`
-        : `Added:\n${added}`;
-    case 'insert_after':
-      return find
-        ? `Inserted after:\n${snippet(find, 240)}\n\nAdded:\n${added}`
-        : `Added:\n${added}`;
-    case 'append':
-    default:
-      return `Added:\n${added}`;
-  }
-}
-
-/** Build AI review message showing actual text changes plus optional summary bullets. */
+/** Build a short AI review note: one Added/Changed snippet + one simple line. */
 export function formatAiChangeReviewContent(
   before: string,
   after: string,
   options?: { summary?: string; patch?: AiPatchEdit },
 ): string {
   const parts: string[] = [];
-  const regionDetail = describeRegionDiff(before, after);
-  const patchDetail = options?.patch ? describePatch(options.patch) : null;
+  const diff = classifyDiff(before, after);
 
-  if (regionDetail) {
-    parts.push(regionDetail);
-  } else if (patchDetail) {
-    parts.push(patchDetail);
+  if (diff.kind === 'added' && diff.text) {
+    parts.push(`Added:\n${snippet(diff.text)}`);
+  } else if (diff.kind === 'changed' && diff.text) {
+    parts.push(`Changed:\n${snippet(diff.text)}`);
+  } else if (diff.kind === 'removed' && diff.text) {
+    parts.push(`Removed:\n${snippet(diff.text)}`);
+  } else if (options?.patch?.text?.trim() && options.patch.editKind !== 'full') {
+    const label = options.patch.editKind === 'replace' ? 'Changed' : 'Added';
+    parts.push(`${label}:\n${snippet(options.patch.text)}`);
   }
 
-  const summary = options?.summary?.trim();
-  if (summary) {
+  const note = simplifyChangeSummary(options?.summary);
+  if (note) {
     if (parts.length) parts.push('');
-    parts.push(summary);
+    parts.push(note);
   }
 
-  return parts.join('\n') || summary || 'Document was updated.';
+  return parts.join('\n') || note || 'Updated the contract.';
 }
 
 function highlightSnippets(plainText: string): string[] {

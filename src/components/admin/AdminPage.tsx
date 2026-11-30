@@ -549,7 +549,7 @@ const AdminPage: React.FC<AdminPageProps> = ({
         .eq('auth_id', user.id)
         .maybeSingle();
 
-      // If not found by auth_id, try by email
+      // If not found by auth_id, try by email and repair auth_id so RLS (is_app_superuser) works
       if (!userData && user.email) {
         console.log('User not found by auth_id, trying by email:', user.email);
         const { data: userByEmail, error: emailError } = await supabase
@@ -580,6 +580,42 @@ const AdminPage: React.FC<AdminPageProps> = ({
 
         userData = userByEmail;
         error = emailError;
+
+        if (userByEmail && userByEmail.auth_id !== user.id) {
+          try {
+            await supabase.rpc('sync_or_update_auth_user', { user_email: user.email });
+            const { data: repaired } = await supabase
+              .from('users')
+              .select(
+                `
+                  id,
+                  first_name,
+                  email,
+                  auth_id,
+                  employee_id,
+                  is_superuser,
+                  tenants_employee!employee_id(
+                    id,
+                    display_name,
+                    official_name,
+                    photo_url,
+                    photo,
+                    bonuses_role,
+                    department_id,
+                    tenant_departement!department_id(
+                      id,
+                      name
+                    )
+                  )
+                `,
+              )
+              .eq('auth_id', user.id)
+              .maybeSingle();
+            if (repaired) userData = repaired;
+          } catch (syncError) {
+            console.error('Failed to repair users.auth_id for RMQ AI / admin RLS:', syncError);
+          }
+        }
       }
 
       // Extract employee data from the joined query

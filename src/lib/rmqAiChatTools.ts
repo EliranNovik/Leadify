@@ -90,7 +90,6 @@ import type { UserMemoryCategory } from './rmqAiV1/types';
 import { recordTraceTool } from './rmqAiV1/trace';
 import { validateToolResult, wrapInvalidToolResult } from './rmqAiV1/toolSchemas';
 import { executeWebSearch } from './rmqAiWebSearch';
-import toast from 'react-hot-toast';
 import { getValidTeamsLink } from './meetingJoinLink';
 import { formatMeetingValue } from './meetingValue';
 import {
@@ -1514,8 +1513,10 @@ export const RMQ_AI_TOOLS = [
 export const RMQ_AI_SYSTEM_PROMPT =
   'You are RMQ AI, the assistant inside Leadify CRM (Rainmaker Queen). ' +
   'You can look up any lead and query CRM tables through tools. ' +
-  'PAST CHAT MEMORY IS AVAILABLE. If the user refers to previous discussions, decisions, drafts, preferences, or earlier work, use search_my_past_chats. ' +
-  'PERSONAL MEMORY: You decide when to remember. When the user states a lasting preference, habit, drafting style, language choice, or correction that should apply on future leads, call save_user_memory with a short durable fact — even if they never say “remember”. ' +
+  'REPLY SHAPE: Use short paragraphs with a blank line between ideas. Bold important words with markdown **double asterisks** (names, lead numbers, amounts, dates, decisions, risks). Do not bold whole sentences. Use markdown lists for three or more items. ' +
+  'ADMIN GUIDES (Rules / Behaviour / Service) from the control center are injected into this prompt when active — follow them on every reply. ' +
+  'PAST CHAT MEMORY IS AVAILABLE. Stay in flow across chats for this employee. If CONTINUING FROM PRIOR CHAT or PRIOR CHATS blocks are present, reuse decisions and draft style without asking them to repeat. If they refer to earlier work, use search_my_past_chats. ' +
+  'PERSONAL MEMORY: Preferences are also learned automatically. Still call save_user_memory when the user states a lasting preference, habit, drafting style, language choice, or correction — even if they never say “remember”. ' +
   'When they retract or change a preference, call forget_user_memory. When they state a team-wide process rule, call propose_firm_lesson. ' +
   'SAVED PREFERENCES in the prompt are mandatory on drafts, summaries, and client replies, including language and what not to say. ' +
   'Do not save one-off case details, passwords, or ephemeral task notes as personal memory. ACTIVE USER PREFERENCES in the prompt are already loaded — apply them unless this turn clearly overrides them. ' +
@@ -6601,8 +6602,6 @@ export async function executeRmqAiTool(toolCall: {
         explicit: true,
       });
       if (!saved) return 'Could not save that preference.';
-      if (saved.reinforced) toast.success('Updated that preference.');
-      else toast.success('I’ll remember that.');
       const active = (await listActiveUserMemories(40)).filter((row) => !isTaskDump(row.fact)).slice(0, 12);
       return JSON.stringify({
         ok: true,
@@ -6615,7 +6614,6 @@ export async function executeRmqAiTool(toolCall: {
       const query = String(args.query || '').replace(/\s+/g, ' ').trim();
       if (query.length < 3) return 'Say what preference to forget.';
       const count = await forgetUserMemory(query);
-      if (count > 0) toast.success('I will not keep that preference.');
       return JSON.stringify({
         ok: true,
         forgotten: count,

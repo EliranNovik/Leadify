@@ -27,6 +27,29 @@ const {
   mergeCallbackData,
   isPendingOpenFinanceCallback,
 } = require('../lib/pelecardCallback');
+const {
+  isPelecardInFlightDuplicateCode,
+  normalizePelecardStatusCode,
+} = require('../lib/pelecardStatusCodes');
+
+/** In-process mutex so concurrent create-session calls for the same payment share one init. */
+const createSessionLocks = new Map();
+
+function withCreateSessionLock(paymentId, work) {
+  const key = String(paymentId || '').trim();
+  if (!key) return work();
+  const previous = createSessionLocks.get(key) || Promise.resolve();
+  const run = previous.catch(() => {}).then(work);
+  createSessionLocks.set(
+    key,
+    run.finally(() => {
+      if (createSessionLocks.get(key) === run) {
+        createSessionLocks.delete(key);
+      }
+    }),
+  );
+  return run;
+}
 
 function appRedirect(path, query = {}, profile = 'production') {
   const { appPublicUrl } = pelecardService.getConfig(profile);
@@ -104,69 +127,99 @@ async function createPaymentSession(req, res) {
     const forceNew = Boolean(req.body?.forceNew);
     const pelecardProfile = resolvePelecardProfileFromRequest(req);
 
-    // Never mint a second Pelecard init while a bank transfer is still with the bank.
-    const ofPending = isOpenFinancePending(payment);
-    if (
-      (ofPending && String(payment.pelecard_session_url || '').trim()) ||
-      canReusePelecardSession(payment, pelecardProfile, { forceNew: forceNew && !ofPending })
-    ) {
-      console.info('[Pelecard] Reusing checkout session', {
-        paymentId,
-        ageMs: sessionAgeMs(payment),
-      });
+    return await withCreateSessionLock(paymentId, async () => {
+      // Re-load under the lock so a parallel request that just finished init is reused.
+      payment =
+        (await reconciliation.fetchPaymentByCallbackRef(paymentId)) || payment;
+      payment = await reviveUnpaidPaymentLink(supabase, payment);
+
+      // Never mint a second Pelecard init while a bank transfer is still with the bank.
+      const ofPending = isOpenFinancePending(payment);
+      if (
+        (ofPending && String(payment.pelecard_session_url || '').trim()) ||
+        canReusePelecardSession(payment, pelecardProfile, { forceNew: forceNew && !ofPending })
+      ) {
+        console.info('[Pelecard] Reusing checkout session', {
+          paymentId,
+          ageMs: sessionAgeMs(payment),
+        });
+        return res.json({
+          ...buildReusedSessionResponse(payment, paymentId, pelecardProfile),
+          openFinancePending: ofPending,
+        });
+      }
+
+      payment = await ensurePaymentLinkPlanContact(payment);
+
+      let session;
+      try {
+        session = await pelecardService.createPaymentSession(payment, paymentId, pelecardProfile);
+      } catch (initError) {
+        // Pelecard 0311 on init: return the existing hosted URL instead of failing the client.
+        if (
+          initError?.code === 'PELECARD_INIT_FAILED' &&
+          isPelecardInFlightDuplicateCode(initError.pelecardErrCode) &&
+          String(payment.pelecard_session_url || '').trim()
+        ) {
+          console.warn('[Pelecard] Init returned in-flight duplicate — reusing existing session', {
+            paymentId,
+            pelecardErrCode: initError.pelecardErrCode,
+          });
+          return res.json({
+            ...buildReusedSessionResponse(payment, paymentId, pelecardProfile),
+            openFinancePending: isOpenFinancePending(payment),
+            reusedSession: true,
+            inFlightDuplicate: true,
+          });
+        }
+        throw initError;
+      }
+
+      const sessionRate =
+        session.charge?.rateToIls != null && Number.isFinite(Number(session.charge.rateToIls))
+          ? Number(session.charge.rateToIls)
+          : null;
+
+      const { error: updateError } = await supabase
+        .from('payment_links')
+        .update({
+          status: 'processing',
+          pelecard_profile: session.profile || pelecardProfile,
+          pelecard_session_url: session.paymentUrl,
+          pelecard_confirmation_key: session.confirmationKey,
+          // New checkout session — drop prior attempt ids so polling won't reconcile the wrong tx
+          pelecard_transaction_id: null,
+          pelecard_status_code: null,
+          pelecard_auth_number: null,
+          pelecard_voucher_id: null,
+          ...(sessionRate != null ? { rate: sessionRate } : {}),
+          pelecard_raw_response: {
+            init: session.rawResponse,
+            cssUrl: session.cssUrl || null,
+            pelecardCharge: session.charge,
+            paramX: session.paramX,
+            initParamX: session.paramX,
+            customerIdField: pelecardService.getCustomerIdFieldMode(),
+            sessionCreatedAt: new Date().toISOString(),
+            openFinancePending: false,
+            sessionExpired: false,
+          },
+        })
+        .eq('id', payment.id);
+
+      if (updateError) {
+        console.error('Failed to save Pelecard session on payment_links:', updateError);
+      }
+
       return res.json({
-        ...buildReusedSessionResponse(payment, paymentId, pelecardProfile),
-        openFinancePending: ofPending,
+        success: true,
+        paymentUrl: session.paymentUrl,
+        paymentId,
+        pelecardProfile: session.profile || pelecardProfile,
+        cssUrl: session.cssUrl,
+        cssApplied: session.cssApplied,
+        customerIdField: pelecardService.getCustomerIdFieldMode(),
       });
-    }
-
-    payment = await ensurePaymentLinkPlanContact(payment);
-    const session = await pelecardService.createPaymentSession(payment, paymentId, pelecardProfile);
-
-    const sessionRate =
-      session.charge?.rateToIls != null && Number.isFinite(Number(session.charge.rateToIls))
-        ? Number(session.charge.rateToIls)
-        : null;
-
-    const { error: updateError } = await supabase
-      .from('payment_links')
-      .update({
-        status: 'processing',
-        pelecard_profile: session.profile || pelecardProfile,
-        pelecard_session_url: session.paymentUrl,
-        pelecard_confirmation_key: session.confirmationKey,
-        // New checkout session — drop prior attempt ids so polling won't reconcile the wrong tx
-        pelecard_transaction_id: null,
-        pelecard_status_code: null,
-        pelecard_auth_number: null,
-        pelecard_voucher_id: null,
-        ...(sessionRate != null ? { rate: sessionRate } : {}),
-        pelecard_raw_response: {
-          init: session.rawResponse,
-          cssUrl: session.cssUrl || null,
-          pelecardCharge: session.charge,
-          paramX: session.paramX,
-          initParamX: session.paramX,
-          customerIdField: pelecardService.getCustomerIdFieldMode(),
-          sessionCreatedAt: new Date().toISOString(),
-          openFinancePending: false,
-          sessionExpired: false,
-        },
-      })
-      .eq('id', payment.id);
-
-    if (updateError) {
-      console.error('Failed to save Pelecard session on payment_links:', updateError);
-    }
-
-    return res.json({
-      success: true,
-      paymentUrl: session.paymentUrl,
-      paymentId,
-      pelecardProfile: session.profile || pelecardProfile,
-      cssUrl: session.cssUrl,
-      cssApplied: session.cssApplied,
-      customerIdField: pelecardService.getCustomerIdFieldMode(),
     });
   } catch (error) {
     console.error('Create Pelecard payment session error:', error);
@@ -244,10 +297,9 @@ async function getPaymentStatus(req, res) {
       paid_at: payment.paid_at || null,
       expires_at: payment.expires_at || null,
       pelecard_transaction_id: payment.pelecard_transaction_id || null,
-      pelecard_status_code: payment.pelecard_status_code || null,
-      pelecard_status_description: reconciliation.pelecardDescriptionFromRaw(
-        payment.pelecard_raw_response,
-      ),
+      pelecard_status_code: normalizePelecardStatusCode(payment.pelecard_status_code) || null,
+      // Do not expose raw Pelecard ErrorMessage / StatusDescription to the public client.
+      pelecard_status_description: null,
       openFinancePending: isOpenFinancePending(payment),
       sessionExpired: isHostedSessionExpired(payment),
       sessionCreatedAt: payment.pelecard_raw_response?.sessionCreatedAt || null,
@@ -366,8 +418,7 @@ async function handlePelecardReturn(req, res, outcome) {
       return res.redirect(
         appRedirect('/payment/failed', {
           reason: 'missing_payment_id',
-          ...(statusCode ? { pelecardStatus: statusCode } : {}),
-          ...(statusDescription ? { pelecardMessage: statusDescription.slice(0, 300) } : {}),
+          ...(statusCode ? { pelecardStatus: normalizePelecardStatusCode(statusCode) } : {}),
         }),
       );
     }
@@ -396,10 +447,10 @@ async function handlePelecardReturn(req, res, outcome) {
       return res.redirect(appRedirect('/payment/success', { paymentId: secureToken }, redirectProfile));
     }
 
+    // Never put raw Pelecard ErrorMessage / StatusDescription in the client URL.
     const failedRedirectQuery = {
       paymentId: secureToken,
-      ...(statusCode ? { pelecardStatus: statusCode } : {}),
-      ...(statusDescription ? { pelecardMessage: statusDescription.slice(0, 300) } : {}),
+      ...(statusCode ? { pelecardStatus: normalizePelecardStatusCode(statusCode) } : {}),
     };
 
     if (outcome === 'cancel') {
@@ -495,18 +546,24 @@ async function handlePelecardReturn(req, res, outcome) {
     // Browser/server hit ErrorURL but Pelecard may still have charged — don't hard-fail the row yet.
     // Send the client to the thank-you/verifying page so they are not stuck on an error screen.
     if (outcome === 'error' && !verifyResult.verified) {
-      // 665 is Open Finance "in progress" — never treat as a hard card decline.
+      const resolvedCode =
+        normalizePelecardStatusCode(verifyResult.resolvedStatusCode || statusCode) || '';
+      // 665 Open Finance / 311 in-flight duplicate — never treat as a hard card decline.
       const hardDecline =
-        Boolean(statusCode) &&
-        statusCode !== '000' &&
-        statusCode !== '665' &&
-        !reconciliation.isSessionExpiredCode(statusCode) &&
+        Boolean(resolvedCode) &&
+        resolvedCode !== '000' &&
+        resolvedCode !== '665' &&
+        !isPelecardInFlightDuplicateCode(resolvedCode) &&
+        !reconciliation.isSessionExpiredCode(resolvedCode) &&
         !isPendingOpenFinanceCallback(data);
 
       if (!hardDecline) {
+        if (isPelecardInFlightDuplicateCode(resolvedCode)) {
+          await reconciliation.persistInFlightDuplicate(payment, data, verifyResult);
+        }
         console.warn('[Pelecard] Soft error callback — redirecting client to confirming/thank-you', {
           paymentId: secureToken,
-          statusCode: statusCode || null,
+          statusCode: resolvedCode || null,
           method: req.method,
         });
         // Server-side feedback only (no browser): acknowledge and recover in background.
@@ -526,6 +583,7 @@ async function handlePelecardReturn(req, res, outcome) {
           appRedirect('/payment/success', {
             paymentId: secureToken,
             confirming: '1',
+            ...(isPelecardInFlightDuplicateCode(resolvedCode) ? { reason: 'in_progress' } : {}),
           }, redirectProfile),
         );
       }
@@ -540,11 +598,23 @@ async function handlePelecardReturn(req, res, outcome) {
 
     await reconciliation.persistPaymentFailure(payment, secureToken, data, verifyResult, failDesc);
 
+    // If 0311 slipped through, persistPaymentFailure keeps processing — send confirming UI.
+    if (isPelecardInFlightDuplicateCode(verifyResult.resolvedStatusCode || statusCode)) {
+      return res.redirect(
+        appRedirect('/payment/success', {
+          paymentId: secureToken,
+          confirming: '1',
+          reason: 'in_progress',
+        }, redirectProfile),
+      );
+    }
+
     return res.redirect(
       appRedirect('/payment/failed', {
         ...failedRedirectQuery,
-        pelecardStatus: verifyResult.resolvedStatusCode || failedRedirectQuery.pelecardStatus,
-        pelecardMessage: String(failDesc).slice(0, 300),
+        pelecardStatus:
+          normalizePelecardStatusCode(verifyResult.resolvedStatusCode) ||
+          failedRedirectQuery.pelecardStatus,
       }, redirectProfile),
     );
   } catch (error) {

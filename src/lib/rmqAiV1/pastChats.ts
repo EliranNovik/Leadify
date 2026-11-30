@@ -208,6 +208,34 @@ export async function fetchRelatedChatsForLead(input?: {
     leadId,
     leadNumber: leadNumber ? String(leadNumber) : null,
     excludeConversationId: input?.excludeConversationId,
-    limit: input?.limit || 3,
+    limit: input?.limit || 5,
   });
+}
+
+/** Compact transcript from the best related past chat for ChatGPT-like continuity. */
+export async function buildContinuingFromPriorChatBlock(
+  hits: PastChatHit[],
+  opts?: { excludeConversationId?: string | null; messageLimit?: number },
+): Promise<string> {
+  const excludeId = String(opts?.excludeConversationId || '').trim();
+  const best = hits.find((hit) => hit.conversationId && hit.conversationId !== excludeId) || hits[0];
+  if (!best?.conversationId) return '';
+  const chat = await getPastChat(best.conversationId);
+  if (!chat) return '';
+  const limit = Math.min(8, Math.max(4, opts?.messageLimit || 6));
+  const recent = chat.messages
+    .filter((message) => message.role === 'user' || message.role === 'assistant')
+    .slice(-limit)
+    .map((message) => {
+      const role = message.role === 'user' ? 'User' : 'Assistant';
+      const text = String(message.content || '').replace(/\s+/g, ' ').trim().slice(0, 280);
+      return text ? `${role}: ${text}` : '';
+    })
+    .filter(Boolean);
+  if (recent.length === 0) return '';
+  const title = String(chat.title || best.title || 'prior chat').slice(0, 80);
+  return [
+    `CONTINUING FROM PRIOR CHAT (“${title}”). Stay in flow: reuse decisions, draft style, and open threads. Confirm live CRM facts with tools — this is historical only.`,
+    ...recent,
+  ].join('\n');
 }

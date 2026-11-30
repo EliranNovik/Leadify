@@ -1,6 +1,7 @@
 import { supabase } from './supabase';
 import { consumeWordDocumentAiReviewSse } from './aiReviewStreaming';
 import { aiTextToTiptapDoc, tiptapJsonToAiText } from './contractImprovementApi';
+import { loadRmqAiSharedAdminContext } from './rmqAiV1/sharedAdminContext';
 
 export type WordDocumentAiChatResult =
   | { intent: 'action'; improvedDocumentText: string; changeSummary: string }
@@ -16,6 +17,9 @@ export type WordDocumentAiInput = {
   chatHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
   /** Full CRM case file (same pack as pipeline AI follow-up). */
   caseContext?: string | null;
+  /** Rules / Behaviour / Service + preferences + firm lessons + past chats from RMQ AI. */
+  rmqAiContext?: string | null;
+  leadId?: string | null;
   purpose?: 'document' | 'email_followup' | 'meeting_brief';
 };
 
@@ -29,6 +33,7 @@ function toWordDocumentAiBody(input: WordDocumentAiInput): Record<string, unknow
     category: input.category ?? '',
     chatHistory: input.chatHistory ?? [],
     caseContext: input.caseContext ?? '',
+    rmqAiContext: input.rmqAiContext ?? '',
     purpose: input.purpose ?? 'document',
   };
 }
@@ -62,10 +67,20 @@ async function invokeWordDocumentAi(
   input: WordDocumentAiInput,
   onThinking?: (text: string) => void,
 ): Promise<WordDocumentAiChatResult> {
+  const rmqAiContext =
+    typeof input.rmqAiContext === 'string' && input.rmqAiContext.trim()
+      ? input.rmqAiContext
+      : await loadRmqAiSharedAdminContext({
+          leadId: input.leadId,
+          leadNumber: input.leadNumber,
+          query: input.userRemarks,
+        }).catch(() => '');
+  const payload: WordDocumentAiInput = { ...input, rmqAiContext };
+
   if (onThinking) {
     try {
       const data = await consumeWordDocumentAiReviewSse<Record<string, unknown>>(
-        toWordDocumentAiBody(input),
+        toWordDocumentAiBody(payload),
         onThinking,
       );
       if (data?.error) throw new Error(String(data.error));
@@ -77,7 +92,7 @@ async function invokeWordDocumentAi(
   }
 
   const { data, error } = await supabase.functions.invoke('ai-word-document', {
-    body: toWordDocumentAiBody(input),
+    body: toWordDocumentAiBody(payload),
   });
 
   if (error) throw new Error(error.message || 'Failed to update document with AI');
