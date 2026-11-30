@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef } from 'react';
+import { Mark, mergeAttributes } from '@tiptap/core';
 import { SparklesIcon } from '@heroicons/react/24/solid';
 import { ArrowPathIcon } from '@heroicons/react/24/outline';
 
@@ -11,8 +12,101 @@ export function isUsableAiDraft(suggestion: string): boolean {
   return true;
 }
 
+/** Shared length of two strings, snapped back to a newline when possible. */
+function sharedPrefixLength(previous: string, next: string): number {
+  const a = String(previous || '');
+  const b = String(next || '');
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a[i] === b[i]) i += 1;
+  if (i === 0 || i === b.length) return i;
+  const snap = a.lastIndexOf('\n', i - 1);
+  if (snap >= Math.floor(i * 0.55)) return snap + 1;
+  return i;
+}
+
+type TypewriteAtomicRange = { start: number; end: number };
+
+/**
+ * Ranges that must appear in one tick — anchors, markdown links, bare URLs —
+ * so the typewriter never streams raw HTML tags or half a hyperlink.
+ */
+function findTypewriteAtomicRanges(source: string): TypewriteAtomicRange[] {
+  const ranges: TypewriteAtomicRange[] = [];
+  const push = (start: number, end: number) => {
+    if (end > start) ranges.push({ start, end });
+  };
+
+  const patterns: RegExp[] = [
+    /<a\s+[^>]*>[\s\S]*?<\/a>/gi,
+    /<div\b[^>]*data-contract-preview[\s\S]*?<\/div>/gi,
+    /<table\b[^>]*>[\s\S]*?<\/table>/gi,
+    /\[[^\]]+\]\((?:https?:\/\/|mailto:)[^)\s]+\)/gi,
+    /\*\*[^*]+\*\*/g,
+    /\[\[B\]\][\s\S]*?\[\[\/B\]\]/gi,
+    /\bhttps?:\/\/[^\s<>"'）)]+/gi,
+  ];
+
+  for (const re of patterns) {
+    re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(source)) !== null) {
+      push(match.index, match.index + match[0].length);
+    }
+  }
+
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: TypewriteAtomicRange[] = [];
+  for (const range of ranges) {
+    const prev = merged[merged.length - 1];
+    if (prev && range.start < prev.end) {
+      prev.end = Math.max(prev.end, range.end);
+    } else {
+      merged.push({ ...range });
+    }
+  }
+  return merged;
+}
+
+/** If the caret lands inside a link/HTML unit, jump to the end of that unit. */
+function snapTypewriteIndex(source: string, index: number, atomics: TypewriteAtomicRange[]): number {
+  let next = Math.max(0, Math.min(index, source.length));
+  for (const range of atomics) {
+    if (next > range.start && next < range.end) {
+      next = range.end;
+    }
+  }
+  return next;
+}
+
+/** TipTap mark so rainbow spans survive setContent during AI typewrite. */
+export const ComposeAiRainbow = Mark.create({
+  name: 'composeAiRainbow',
+  inclusive: false,
+  parseHTML() {
+    return [{ tag: 'span.compose-ai-rainbow-text' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['span', mergeAttributes(HTMLAttributes, { class: 'compose-ai-rainbow-text' }), 0];
+  },
+});
+
+export type ComposeAiTypewriteBodyMeta = {
+  /** Plain-text index where the AI-changed / typed suffix begins. */
+  typingFrom: number;
+};
+
+export type ComposeAiTypewriteOptions = {
+  /** Existing draft — typewriter continues from the shared prefix instead of restarting. */
+  from?: string;
+  onActiveChange?: (active: boolean) => void;
+  onDone?: () => void;
+};
+
+type ComposeAiSetBody = (value: string, meta?: ComposeAiTypewriteBodyMeta) => void;
+
 export function useComposeAiTypewriter(
-  setBody: (value: string) => void,
+  setBody: ComposeAiSetBody,
   setRtl?: (rtl: boolean) => void,
 ) {
   const cancelRef = useRef<(() => void) | null>(null);
@@ -25,33 +119,63 @@ export function useComposeAiTypewriter(
   useEffect(() => cancel, [cancel]);
 
   const typewrite = useCallback(
-    (text: string) => {
+    (text: string, options?: ComposeAiTypewriteOptions) => {
       cancel();
-      const source = text.trim();
-      if (!source) return;
+      const source = String(text || '').replace(/\r\n/g, '\n');
+      if (!source.trim()) {
+        options?.onActiveChange?.(false);
+        options?.onDone?.();
+        return;
+      }
 
-      let index = 0;
+      const atomics = findTypewriteAtomicRanges(source);
+      const startAt = snapTypewriteIndex(
+        source,
+        Math.min(
+          sharedPrefixLength(options?.from || '', source),
+          Math.max(0, source.length - 1),
+        ),
+        atomics,
+      );
+      let index = startAt;
       let cancelled = false;
       let timer = 0;
+
+      options?.onActiveChange?.(true);
+      if (startAt > 0) {
+        const seed = source.slice(0, startAt);
+        // Seed without rainbow — only the incoming suffix should animate.
+        setBody(seed);
+        setRtl?.(HEBREW_RE.test(seed));
+      }
 
       const tick = () => {
         if (cancelled) return;
         const remaining = source.length - index;
-        const chunk = remaining > 80 ? 4 : remaining > 20 ? 3 : 2;
-        index = Math.min(source.length, index + chunk);
+        // Fast chunks — keep a brief live feel without slowing the reply much
+        const chunk =
+          remaining > 400 ? 48 : remaining > 180 ? 28 : remaining > 80 ? 16 : remaining > 30 ? 10 : 6;
+        // Never split anchors / markdown links / bare URLs across ticks.
+        index = snapTypewriteIndex(source, Math.min(source.length, index + chunk), atomics);
         const next = source.slice(0, index);
-        setBody(next);
+        setBody(next, { typingFrom: startAt });
         setRtl?.(HEBREW_RE.test(next));
         if (index < source.length) {
-          timer = window.setTimeout(tick, 10 + Math.random() * 12);
+          timer = window.setTimeout(tick, 4 + Math.random() * 4);
         } else {
           cancelRef.current = null;
+          // Finalize without rainbow wrappers so they don't persist in the draft.
+          setBody(source);
+          options?.onActiveChange?.(false);
+          options?.onDone?.();
         }
       };
 
       cancelRef.current = () => {
         cancelled = true;
         window.clearTimeout(timer);
+        setBody(source.slice(0, index));
+        options?.onActiveChange?.(false);
       };
       tick();
     },
@@ -60,6 +184,63 @@ export function useComposeAiTypewriter(
 
   return { typewrite, cancel };
 }
+
+/** Rainbow typewriter styles — applied only to the AI-changed suffix. */
+export const COMPOSE_AI_RAINBOW_STYLE = `
+  @keyframes compose-ai-rainbow-shift {
+    0% { background-position: 0% 50%; }
+    100% { background-position: 200% 50%; }
+  }
+  @keyframes compose-ai-rainbow-caret {
+    0%, 40% { opacity: 1; }
+    60%, 100% { opacity: 0.15; }
+  }
+  .compose-ai-typewriting {
+    position: relative;
+  }
+  .compose-ai-rainbow-text {
+    background-image: linear-gradient(
+      90deg,
+      #7c3aed 0%,
+      #06b6d4 25%,
+      #ec4899 50%,
+      #f59e0b 75%,
+      #7c3aed 100%
+    );
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent !important;
+    -webkit-text-fill-color: transparent;
+    animation: compose-ai-rainbow-shift 1.35s linear infinite;
+  }
+  .compose-ai-rainbow-text a,
+  .compose-ai-rainbow-text strong,
+  .compose-ai-rainbow-text u,
+  .compose-ai-rainbow-text span {
+    color: inherit !important;
+    -webkit-text-fill-color: transparent;
+  }
+  /* Textarea fallback (no partial spans): whole draft is the typed content */
+  .compose-ai-typewriting textarea.compose-ai-typewriting-plain,
+  .compose-ai-typewriting .compose-ai-typewriting-plain:not(.ProseMirror) {
+    background-image: linear-gradient(
+      90deg,
+      #7c3aed 0%,
+      #06b6d4 25%,
+      #ec4899 50%,
+      #f59e0b 75%,
+      #7c3aed 100%
+    );
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent !important;
+    -webkit-text-fill-color: transparent;
+    caret-color: #7c3aed;
+    animation: compose-ai-rainbow-shift 1.35s linear infinite;
+  }
+`;
 
 type ComposeAiEmptyPromptProps = {
   visible: boolean;

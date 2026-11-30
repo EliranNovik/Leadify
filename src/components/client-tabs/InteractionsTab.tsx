@@ -61,7 +61,7 @@ import { buildApiUrl } from '../../lib/api';
 // Legacy interactions use employee join (creator_employee / employee_employee) in legacyInteractionsApi for display names
 import { fetchLegacyInteractions } from '../../lib/legacyInteractionsApi';
 import { buildOutgoingHtmlWithSignature } from '../../lib/emailSignature';
-import { convertBodyToHtml, escapeHtml, formatPlainEmailParagraphs, htmlToPlainEmail, isComposeBodyEmpty, plainTextToEditorHtml } from '../../lib/emailBodyHtml';
+import { convertBodyToHtml, escapeHtml, formatPlainEmailParagraphs, htmlToEmailDraftText, htmlToPlainEmail, isComposeBodyEmpty, plainTextToEditorHtml, plainTextToEditorHtmlWithTypingRange } from '../../lib/emailBodyHtml';
 import SchedulerWhatsAppModal from '../SchedulerWhatsAppModal';
 import ContactSelectorModal from '../ContactSelectorModal';
 import EmailThreadModal from '../EmailThreadModal';
@@ -70,15 +70,51 @@ import { ComposeBodyWithSignature } from '../signature/ComposeSignaturePreview';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { StarterKit } from '@tiptap/starter-kit';
 import { Placeholder } from '@tiptap/extension-placeholder';
+import { Paragraph } from '@tiptap/extension-paragraph';
 import { TextAlign } from '@tiptap/extension-text-align';
 import { Highlight } from '@tiptap/extension-highlight';
 import { TextStyle } from '@tiptap/extension-text-style';
 import { FontSize } from '@tiptap/extension-font-size';
 import { Underline } from '@tiptap/extension-underline';
 import { Link as TiptapLink } from '@tiptap/extension-link';
+
+/** Paragraphs default to dir=auto so Hebrew punctuation sits on the correct side. */
+const AutoDirParagraph = Paragraph.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      dir: {
+        default: 'auto',
+        parseHTML: (element) => element.getAttribute('dir') || 'auto',
+        renderHTML: (attributes) => ({ dir: attributes.dir || 'auto' }),
+      },
+    };
+  },
+});
 import { ContractLinkPreview } from '../signature/ContractLinkPreviewExtension';
 import { ComposeAttachmentPreviews } from '../signature/ComposeAttachmentPreviews';
-import { ComposeAiEmptyPrompt, ComposeAiRedoButton, isUsableAiDraft, useComposeAiTypewriter } from '../signature/ComposeAiEmptyPrompt';
+import {
+  COMPOSE_AI_RAINBOW_STYLE,
+  ComposeAiEmptyPrompt,
+  ComposeAiRainbow,
+  ComposeAiRedoButton,
+  isUsableAiDraft,
+  useComposeAiTypewriter,
+  type ComposeAiTypewriteBodyMeta,
+} from '../signature/ComposeAiEmptyPrompt';
+import { EmailWritingQualityBar } from '../signature/EmailWritingQualityBar';
+import {
+  checkEmailWritingQuality,
+  emailWritingQualityFixPrompt,
+  scopeEmailAiRemarksToSelection,
+} from '../../lib/emailWritingQuality';
+import { shortenCrmLinksInEmailDraft } from '../../lib/leadFollowupAiApi';
+import type { FeeAgreementProof } from '../../lib/feeAgreementPolicy';
+import { JumpHighlightExtension } from '../../lib/tiptapJumpHighlightExtension';
+import {
+  clearAllJumpHighlights,
+  setJumpHighlightsInEditor,
+} from '../../lib/tiptapFindHighlight';
 import { stripSignatureAndQuotedTextPreserveHtml } from '../../lib/graphEmailSync';
 import {
   sendEmailViaBackend,
@@ -2040,6 +2076,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const [showComposeLinkForm, setShowComposeLinkForm] = useState(false);
   const [mobileComposeToolsOpen, setMobileComposeToolsOpen] = useState(false);
   const mobileComposeToolsRef = useRef<HTMLDivElement>(null);
+  const [composeMoreMenuOpen, setComposeMoreMenuOpen] = useState(false);
+  const [composeMoreMenuPos, setComposeMoreMenuPos] = useState<{ left: number; bottom: number } | null>(null);
+  const composeMoreMenuRef = useRef<HTMLDivElement>(null);
+  const composeMoreMenuButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!mobileComposeToolsOpen) return;
     const onPointerDown = (event: MouseEvent) => {
@@ -2050,6 +2090,38 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     document.addEventListener('mousedown', onPointerDown);
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [mobileComposeToolsOpen]);
+  useEffect(() => {
+    if (!composeMoreMenuOpen) return;
+    const syncPos = () => {
+      const btn = composeMoreMenuButtonRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      setComposeMoreMenuPos({
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - 240)),
+        bottom: Math.max(8, window.innerHeight - rect.top + 8),
+      });
+    };
+    syncPos();
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (composeMoreMenuRef.current?.contains(target)) return;
+      if (composeMoreMenuButtonRef.current?.contains(target)) return;
+      setComposeMoreMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setComposeMoreMenuOpen(false);
+    };
+    window.addEventListener('resize', syncPos);
+    window.addEventListener('scroll', syncPos, true);
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', syncPos);
+      window.removeEventListener('scroll', syncPos, true);
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [composeMoreMenuOpen]);
   const [composeLinkLabel, setComposeLinkLabel] = useState('');
   const [composeLinkUrl, setComposeLinkUrl] = useState('');
   const [insertingComposeContractLink, setInsertingComposeContractLink] = useState(false);
@@ -2076,11 +2148,14 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const composeEditor = useEditor({
     immediatelyRender: false,
     extensions: [
-      StarterKit.configure({ heading: false }),
+      StarterKit.configure({ heading: false, paragraph: false }),
+      AutoDirParagraph,
       Underline,
       TextStyle,
       FontSize,
       Highlight.configure({ multicolor: true }),
+      ComposeAiRainbow,
+      JumpHighlightExtension,
       TextAlign.configure({ types: ['paragraph'] }),
       TiptapLink.configure({
         openOnClick: false,
@@ -2099,6 +2174,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       attributes: {
         class:
           'interactions-compose-editor min-h-[240px] outline-none text-[15px] leading-relaxed text-gray-900',
+        dir: 'auto',
       },
     },
     onUpdate: ({ editor: next }) => {
@@ -2106,18 +2182,71 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       const html = next.getHTML();
       setComposeBodyState(html);
       if (!composeDirUserOverrideRef.current) {
-        setComposeBodyIsRTL(/[\u0590-\u05FF]/.test(htmlToPlainEmail(html)));
+        const plain = htmlToPlainEmail(html);
+        // Use last non-empty line so Enter / blank paragraphs don't flip direction.
+        const lines = plain.split(/\n/);
+        let sample = '';
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          if (lines[i].trim()) {
+            sample = lines[i];
+            break;
+          }
+        }
+        const hebrew = (sample.match(/[\u0590-\u05FF]/g) || []).length;
+        const latin = (sample.match(/[A-Za-z]/g) || []).length;
+        if (hebrew > 0 || latin > 0) {
+          setComposeBodyIsRTL(hebrew > 0 && hebrew >= latin);
+        }
       }
       bumpComposeEditorUi();
     },
     onSelectionUpdate: () => bumpComposeEditorUi(),
+    onTransaction: () => bumpComposeEditorUi(),
   });
   composeEditorRef.current = composeEditor;
 
-  const setComposeBody = useCallback((next: string | ((prev: string) => string)) => {
+  useEffect(() => {
+    const ed = composeEditor;
+    if (!ed) return;
+    const dom = ed.view.dom as HTMLElement;
+    // Keep plaintext bidi so each paragraph places punctuation correctly.
+    dom.setAttribute('dir', 'auto');
+    dom.style.direction = '';
+    dom.style.textAlign = '';
+    dom.style.unicodeBidi = 'plaintext';
+  }, [composeEditor]);
+
+  const setComposeParagraphDir = useCallback(
+    (dir: 'ltr' | 'rtl') => {
+      composeDirUserOverrideRef.current = true;
+      setComposeBodyIsRTL(dir === 'rtl');
+      composeEditor
+        ?.chain()
+        .focus()
+        .updateAttributes('paragraph', { dir })
+        .unsetTextAlign()
+        .run();
+    },
+    [composeEditor],
+  );
+
+  const setComposeBody = useCallback((
+    next: string | ((prev: string) => string),
+    meta?: ComposeAiTypewriteBodyMeta,
+  ) => {
     setComposeBodyState(prev => {
       const raw = typeof next === 'function' ? next(prev) : next;
-      const html = plainTextToEditorHtml(raw);
+      // On finalize (no typing meta), re-apply CRM link shortening so bare URLs /
+      // markdown become clickable anchors or contract preview cards again.
+      const prepared =
+        typeof meta?.typingFrom === 'number' ||
+        /<(?:p|div|table|ul|ol|h[1-6])\b/i.test(raw)
+          ? raw
+          : shortenCrmLinksInEmailDraft(raw);
+      const html =
+        typeof meta?.typingFrom === 'number'
+          ? plainTextToEditorHtmlWithTypingRange(prepared, meta.typingFrom)
+          : plainTextToEditorHtml(prepared);
       const ed = composeEditorRef.current;
       if (ed) {
         syncingComposeEditorRef.current = true;
@@ -2198,11 +2327,27 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const [aiSuggestions, setAiSuggestions] = useState<string[]>([]);
   const [showAISuggestions, setShowAISuggestions] = useState(false);
   const [aiDraftActive, setAiDraftActive] = useState(false);
+  const [composeAiTypewriting, setComposeAiTypewriting] = useState(false);
   const [aiChatOpen, setAiChatOpen] = useState(false);
   const [aiChatMessages, setAiChatMessages] = useState<ContractAiReviewMessage[]>([]);
   const [aiChatRemarks, setAiChatRemarks] = useState('');
   const [aiChatApplying, setAiChatApplying] = useState(false);
   const [aiChatThinking, setAiChatThinking] = useState<string | null>(null);
+  const [emailAiScopeSelection, setEmailAiScopeSelection] = useState<{
+    text: string;
+    from: number;
+    to: number;
+  } | null>(null);
+  const [emailAiSelectionPinOffer, setEmailAiSelectionPinOffer] = useState<{
+    text: string;
+    from: number;
+    to: number;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [emailQualityProof, setEmailQualityProof] = useState<FeeAgreementProof | null>(null);
+  const [emailQualityChecking, setEmailQualityChecking] = useState(false);
+  const emailQualityRequestRef = useRef(0);
   const formattedLastSync = useMemo(() => {
     if (!mailboxStatus.lastSyncedAt) return null;
     try {
@@ -2758,6 +2903,25 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const { typewrite: typewriteComposeAi, cancel: cancelComposeAiTypewrite } = useComposeAiTypewriter(
     setComposeBody,
     setComposeBodyIsRTL,
+  );
+
+  const playComposeAiTypewrite = useCallback(
+    (nextBody: string) => {
+      // Keep [label](url) / bare URLs so typewrite + plainTextToEditorHtml restore clickable links.
+      const previous = htmlToEmailDraftText(composeBody);
+      const nextDraft = formatPlainEmailParagraphs(
+        /<a\s+[^>]*href=/i.test(nextBody) || /data-contract-preview/i.test(nextBody)
+          ? htmlToEmailDraftText(nextBody)
+          : nextBody,
+      );
+      composeDirUserOverrideRef.current = false;
+      typewriteComposeAi(nextDraft, {
+        from: previous,
+        onActiveChange: setComposeAiTypewriting,
+        onDone: () => setAiDraftActive(true),
+      });
+    },
+    [composeBody, typewriteComposeAi],
   );
 
   // Helper function to check if language is Hebrew
@@ -6713,8 +6877,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         if (createNew && isUsableAiDraft(suggestion)) {
           setShowAISuggestions(false);
           setAiSuggestions([]);
-          typewriteComposeAi(suggestion);
-          setAiDraftActive(true);
+          typewriteComposeAi(suggestion, {
+            from: '',
+            onActiveChange: setComposeAiTypewriting,
+            onDone: () => setAiDraftActive(true),
+          });
         } else {
           setAiSuggestions([suggestion]);
         }
@@ -6748,15 +6915,183 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     setAiChatMessages([]);
     setAiChatRemarks('');
     setAiChatThinking(null);
+    setEmailAiScopeSelection(null);
+    setEmailAiSelectionPinOffer(null);
+    setEmailQualityProof(null);
+    setEmailQualityChecking(false);
+    clearAllJumpHighlights(composeEditorRef.current);
   }, [showCompose]);
 
+  const clearEmailAiSelectionScope = useCallback(() => {
+    setEmailAiScopeSelection(null);
+    setEmailAiSelectionPinOffer(null);
+    clearAllJumpHighlights(composeEditorRef.current);
+  }, []);
+
+  const placeEmailAiSelectionPinOffer = useCallback(
+    (selected: { from: number; to: number; text: string }, rect?: DOMRect | null) => {
+      if (
+        emailAiScopeSelection &&
+        emailAiScopeSelection.text === selected.text &&
+        (selected.from < 0 ||
+          (emailAiScopeSelection.from === selected.from && emailAiScopeSelection.to === selected.to))
+      ) {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      const width = 148;
+      if (rect && rect.width >= 0) {
+        const left = Math.min(
+          window.innerWidth - width - 12,
+          Math.max(12, rect.left + rect.width / 2 - width / 2),
+        );
+        const top = Math.max(12, rect.top - 44);
+        setEmailAiSelectionPinOffer({ ...selected, top, left });
+        return;
+      }
+      const ed = composeEditorRef.current;
+      if (ed && selected.from >= 0) {
+        try {
+          const start = ed.view.coordsAtPos(selected.from);
+          const end = ed.view.coordsAtPos(Math.max(selected.from, selected.to - 1));
+          const left = Math.min(
+            window.innerWidth - width - 12,
+            Math.max(12, (start.left + end.left) / 2 - width / 2),
+          );
+          const top = Math.max(12, start.top - 44);
+          setEmailAiSelectionPinOffer({ ...selected, top, left });
+          return;
+        } catch {
+          /* fall through */
+        }
+      }
+      setEmailAiSelectionPinOffer({ ...selected, top: 88, left: 24 });
+    },
+    [emailAiScopeSelection],
+  );
+
+  const readComposeSelectionForPin = useCallback(() => {
+    const ed = composeEditorRef.current;
+    if (!ed) return null;
+    const { from, to, empty } = ed.state.selection;
+    if (empty || to - from < 12) return null;
+    const text = ed.state.doc.textBetween(from, to, '\n', '\n').replace(/\u00a0/g, ' ').trim();
+    if (text.length < 12) return null;
+    return { from, to, text };
+  }, []);
+
+  const pinComposeSelectionForAi = useCallback(
+    (override?: { from: number; to: number; text: string } | null) => {
+      const selected = override || readComposeSelectionForPin();
+      if (!selected?.text) return;
+      const ed = composeEditorRef.current;
+      if (ed && selected.from >= 0 && selected.to > selected.from) {
+        setJumpHighlightsInEditor(ed, [{ from: selected.from, to: selected.to, kind: 'selection' }]);
+      }
+      setEmailAiSelectionPinOffer(null);
+      setEmailAiScopeSelection({
+        text: selected.text,
+        from: selected.from,
+        to: selected.to,
+      });
+      setAiChatOpen(true);
+    },
+    [readComposeSelectionForPin],
+  );
+
+  // Offer "Highlight for AI" after selecting text in the compose editor.
+  useEffect(() => {
+    if (!showCompose || !composeEditor) return;
+    const dom = composeEditor.view.dom;
+
+    const clearOfferIfEmpty = () => {
+      if (composeEditor.state.selection.empty) setEmailAiSelectionPinOffer(null);
+    };
+
+    const offerFromSelection = () => {
+      const selected = readComposeSelectionForPin();
+      if (!selected) {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      placeEmailAiSelectionPinOffer(selected);
+    };
+
+    const onPointerUp = () => {
+      window.setTimeout(offerFromSelection, 0);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      if (
+        event.key === 'Shift' ||
+        event.shiftKey ||
+        event.key.startsWith('Arrow')
+      ) {
+        window.setTimeout(offerFromSelection, 0);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Enter' || event.key.length === 1 || event.key === 'Backspace' || event.key === 'Delete') {
+        setEmailAiSelectionPinOffer(null);
+      }
+    };
+
+    dom.addEventListener('mouseup', onPointerUp);
+    dom.addEventListener('keyup', onKeyUp);
+    dom.addEventListener('keydown', onKeyDown);
+    composeEditor.on('selectionUpdate', clearOfferIfEmpty);
+    return () => {
+      dom.removeEventListener('mouseup', onPointerUp);
+      dom.removeEventListener('keyup', onKeyUp);
+      dom.removeEventListener('keydown', onKeyDown);
+      composeEditor.off('selectionUpdate', clearOfferIfEmpty);
+    };
+  }, [showCompose, composeEditor, readComposeSelectionForPin, placeEmailAiSelectionPinOffer]);
+
+  // Auto grammar / professionalism check while composing.
+  useEffect(() => {
+    if (!showCompose) return;
+    const plain = htmlToPlainEmail(composeBody).trim();
+    if (!plain || composeAiTypewriting || aiChatApplying) return;
+    const seq = ++emailQualityRequestRef.current;
+    setEmailQualityChecking(true);
+    const timer = window.setTimeout(() => {
+      void checkEmailWritingQuality(plain)
+        .then((proof) => {
+          if (seq !== emailQualityRequestRef.current) return;
+          setEmailQualityProof(proof);
+        })
+        .catch(() => {
+          if (seq !== emailQualityRequestRef.current) return;
+          setEmailQualityProof(null);
+        })
+        .finally(() => {
+          if (seq === emailQualityRequestRef.current) setEmailQualityChecking(false);
+        });
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [showCompose, composeBody, composeAiTypewriting, aiChatApplying]);
+
   const handleApplyEmailAiChat = async (remarksOverride?: string) => {
-    const remarks = (remarksOverride ?? aiChatRemarks).trim();
-    if (!remarks || aiChatApplying) return;
+    const rawRemarks = (remarksOverride ?? aiChatRemarks).trim();
+    if (!rawRemarks || aiChatApplying) return;
+    const scopedText = emailAiScopeSelection?.text?.trim() || '';
+    const remarks = scopedText
+      ? scopeEmailAiRemarksToSelection(rawRemarks, scopedText)
+      : rawRemarks;
     const lead = resolveLeadIdForComposeAi(client);
     setAiChatApplying(true);
     setAiChatThinking('Reading the case and your request…');
-    setAiChatMessages((prev) => [...prev, { role: 'user', content: remarks }]);
+    setAiChatMessages((prev) => [
+      ...prev,
+      {
+        role: 'user',
+        content: scopedText ? `${rawRemarks}\n\n(Scoped to highlighted section)` : rawRemarks,
+      },
+    ]);
     setAiChatRemarks('');
     try {
       const result = await runEmailComposeAiChat({
@@ -6775,11 +7110,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       if (result.intent === 'action') {
         if (result.subject) setComposeSubject(result.subject);
         if (typeof result.body === 'string') {
-          composeDirUserOverrideRef.current = false;
-          setComposeBody(result.body);
-          setComposeBodyIsRTL(containsHebrew(result.body));
-          setAiDraftActive(true);
+          playComposeAiTypewrite(result.body);
         }
+        clearEmailAiSelectionScope();
       }
       setAiChatMessages((prev) => [
         ...prev,
@@ -6796,6 +7129,17 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       setAiChatApplying(false);
       setAiChatThinking(null);
     }
+  };
+
+  const handleFixEmailWritingQuality = (policyId?: string) => {
+    const items = policyId
+      ? (emailQualityProof?.items || []).filter((item) => item.id === policyId)
+      : (emailQualityProof?.items || []).filter((item) => !item.present);
+    const prompt = emailWritingQualityFixPrompt(
+      items.length ? items : emailQualityProof?.items || [],
+    );
+    setAiChatOpen(true);
+    void handleApplyEmailAiChat(prompt);
   };
 
   const handleSendEmail = async () => {
@@ -8916,9 +9260,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     if (!composeTemplateDropdownOpen) return;
 
     const handleClickOutside = (event: MouseEvent) => {
-      if (composeTemplateDropdownRef.current && !composeTemplateDropdownRef.current.contains(event.target as Node)) {
-        setComposeTemplateDropdownOpen(false);
-      }
+      const target = event.target as Node;
+      if (composeTemplateDropdownRef.current?.contains(target)) return;
+      if (composeMoreMenuButtonRef.current?.contains(target)) return;
+      setComposeTemplateDropdownOpen(false);
     };
 
     document.addEventListener('mousedown', handleClickOutside);
@@ -10514,14 +10859,28 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                             <div className="flex flex-wrap items-center gap-1.5 px-1 py-1">
                               <button
                                 type="button"
+                                className={COMPOSE_FORMAT_BTN_CLASS}
+                                title="Undo"
+                                disabled={sending || !composeEditor?.can().undo()}
+                                onClick={() => composeEditor?.chain().focus().undo().run()}
+                              >
+                                <ArrowUturnLeftIcon className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                className={COMPOSE_FORMAT_BTN_CLASS}
+                                title="Redo"
+                                disabled={sending || !composeEditor?.can().redo()}
+                                onClick={() => composeEditor?.chain().focus().redo().run()}
+                              >
+                                <ArrowUturnRightIcon className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
                                 className={!composeBodyIsRTL ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
                                 title="Left to right"
                                 disabled={sending || !composeEditor}
-                                onClick={() => {
-                                  composeDirUserOverrideRef.current = true;
-                                  setComposeBodyIsRTL(false);
-                                  composeEditor?.chain().focus().setTextAlign('left').run();
-                                }}
+                                onClick={() => setComposeParagraphDir('ltr')}
                               >
                                 <Bars3BottomLeftIcon className="h-4 w-4" />
                               </button>
@@ -10530,11 +10889,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                                 className={composeBodyIsRTL ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
                                 title="Right to left"
                                 disabled={sending || !composeEditor}
-                                onClick={() => {
-                                  composeDirUserOverrideRef.current = true;
-                                  setComposeBodyIsRTL(true);
-                                  composeEditor?.chain().focus().setTextAlign('right').run();
-                                }}
+                                onClick={() => setComposeParagraphDir('rtl')}
                               >
                                 <Bars3BottomRightIcon className="h-4 w-4" />
                               </button>
@@ -10680,24 +11035,34 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                             <SendHorizontal className="h-6 w-6" strokeWidth={1.75} />
                           )}
                         </button>
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-2 bg-transparent text-black hover:opacity-70 disabled:opacity-50"
-                        onClick={() => setAiChatOpen(true)}
-                        disabled={aiChatApplying}
-                        title="AI email assistant"
-                      >
-                        <SparklesIcon className="h-5 w-5" />
-                        <span className="text-sm font-semibold">AI</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm btn-circle"
-                        onClick={() => setShowCompose(false)}
-                        aria-label="Close compose"
-                      >
-                        <XMarkIcon className="w-5 h-5" />
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {!composeBodyEmpty ? (
+                          <EmailWritingQualityBar
+                            proof={emailQualityProof}
+                            checking={emailQualityChecking}
+                            disabled={aiChatApplying || composeAiTypewriting || sending}
+                            onFix={handleFixEmailWritingQuality}
+                          />
+                        ) : null}
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-2 bg-transparent text-black hover:opacity-70 disabled:opacity-50"
+                          onClick={() => setAiChatOpen(true)}
+                          disabled={aiChatApplying}
+                          title="AI email assistant"
+                        >
+                          <SparklesIcon className="h-5 w-5" />
+                          <span className="text-sm font-semibold">AI</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm btn-circle"
+                          onClick={() => setShowCompose(false)}
+                          aria-label="Close compose"
+                        >
+                          <XMarkIcon className="w-5 h-5" />
+                        </button>
+                      </div>
                       </div>
                     </div>
                     <div className="mx-1.5 mb-2 mt-14 flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm md:m-4 md:mt-12">
@@ -10799,6 +11164,13 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                           </div>
                         )}
 
+                  <style>{`
+                    ${COMPOSE_AI_RAINBOW_STYLE}
+                    .compose-email-editor .ProseMirror .rmq-jump-highlight-selection {
+                      background-color: #ddd6fe !important;
+                      box-shadow: inset 0 0 0 1px rgba(109, 40, 217, 0.25);
+                    }
+                  `}</style>
                   <ComposeBodyWithSignature
                     afterSignature={
                       <ComposeAttachmentPreviews
@@ -10809,20 +11181,19 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                       />
                     }
                   >
-                  <div className="relative" onKeyDown={() => cancelComposeAiTypewrite()}>
+                  <div
+                    className={`relative ${composeAiTypewriting ? 'compose-ai-typewriting' : ''}`}
+                    onKeyDown={() => cancelComposeAiTypewrite()}
+                  >
                   <EditorContent
                     editor={composeEditor}
-                    dir={composeBodyIsRTL ? 'rtl' : 'ltr'}
-                    className="min-h-[240px] px-4 py-3 [&_.ProseMirror]:min-h-[240px] [&_.ProseMirror]:outline-none [&_.ProseMirror]:text-[15px] [&_.ProseMirror]:leading-relaxed [&_.ProseMirror_p]:mb-3 [&_.ProseMirror_p:last-child]:mb-0 [&_.ProseMirror_a:not(.contract-link-preview-btn)]:text-[#4218CC] [&_.ProseMirror_a:not(.contract-link-preview-btn)]:underline [&_.ProseMirror_p.is-editor-empty:first-child]:before:pointer-events-none [&_.ProseMirror_p.is-editor-empty:first-child]:before:float-left [&_.ProseMirror_p.is-editor-empty:first-child]:before:h-0 [&_.ProseMirror_p.is-editor-empty:first-child]:before:text-gray-400 [&_.ProseMirror_p.is-editor-empty:first-child]:before:content-[attr(data-placeholder)]"
-                    style={{
-                      textAlign: composeBodyIsRTL ? 'right' : 'left',
-                      direction: composeBodyIsRTL ? 'rtl' : 'ltr',
-                    }}
+                    dir="auto"
+                    className="compose-email-editor min-h-[240px] px-4 py-3 [&_.ProseMirror]:min-h-[240px] [&_.ProseMirror]:outline-none [&_.ProseMirror]:text-[15px] [&_.ProseMirror]:leading-relaxed [&_.ProseMirror]:[unicode-bidi:plaintext] [&_.ProseMirror_p]:mb-3 [&_.ProseMirror_p]:[unicode-bidi:plaintext] [&_.ProseMirror_p:last-child]:mb-0 [&_.ProseMirror_a:not(.contract-link-preview-btn)]:text-[#4218CC] [&_.ProseMirror_a:not(.contract-link-preview-btn)]:underline [&_.ProseMirror_p.is-editor-empty:first-child]:before:pointer-events-none [&_.ProseMirror_p.is-editor-empty:first-child]:before:float-left [&_.ProseMirror_p.is-editor-empty:first-child]:before:h-0 [&_.ProseMirror_p.is-editor-empty:first-child]:before:text-gray-400 [&_.ProseMirror_p.is-editor-empty:first-child]:before:content-[attr(data-placeholder)] [&_.ProseMirror_p[dir=rtl].is-editor-empty:first-child]:before:float-right"
                   />
                   <ComposeAiEmptyPrompt
-                    visible={composeBodyEmpty && !isLoadingAI}
-                    loading={isLoadingAI && composeBodyEmpty}
-                    disabled={isLoadingAI || !client}
+                    visible={composeBodyEmpty && !isLoadingAI && !composeAiTypewriting}
+                    loading={(isLoadingAI || composeAiTypewriting) && composeBodyEmpty}
+                    disabled={isLoadingAI || composeAiTypewriting || !client}
                     onClick={handleAISuggestions}
                   />
                   </div>
@@ -10839,36 +11210,45 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                       id="compose-signature-dock"
                       className="shrink-0 overflow-hidden border-t border-slate-100 bg-white md:hidden"
                     />
-                    <div className="hidden flex-wrap items-center justify-between gap-4 border-t border-white/40 bg-white/55 px-4 py-4 shadow-[0_-4px_24px_rgba(15,23,42,0.06)] backdrop-blur-xl backdrop-saturate-150 md:flex md:px-6 lg:px-10 supports-[backdrop-filter]:bg-white/40">
-                      {/* Left side - Buttons and Template Filters */}
-                      <div className="flex items-center gap-4 flex-wrap">
-                        {/* Circle action buttons */}
-                        <div className="flex items-center gap-3">
+                    <div className="relative z-20 hidden overflow-visible border-t border-white/40 bg-white/55 px-3 py-2 shadow-[0_-4px_24px_rgba(15,23,42,0.06)] backdrop-blur-xl backdrop-saturate-150 md:block md:px-4 lg:px-6 supports-[backdrop-filter]:bg-white/40">
+                      <div
+                        className="flex flex-nowrap items-center justify-between gap-3 overflow-visible"
+                        onMouseDown={event => {
+                          if (
+                            (event.target as HTMLElement).closest(
+                              'select, input, button, [role="menu"], [data-compose-more-menu]',
+                            )
+                          ) {
+                            return;
+                          }
+                          event.preventDefault();
+                        }}
+                      >
+                          <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
                           <button
                             type="button"
                             onClick={handleSendEmail}
                             disabled={sending || composeBodyEmpty}
-                            className={COMPOSE_SEND_BUTTON_CLASS}
+                            className={`${COMPOSE_SEND_BUTTON_CLASS} !h-9 !min-h-9 shrink-0 !px-4 !text-sm`}
                           >
                             {sending ? (
                               <span className="loading loading-spinner loading-sm" />
                             ) : (
                               <>
-                                <PaperAirplaneIcon className="h-6 w-6" />
+                                <PaperAirplaneIcon className="h-4 w-4" />
                                 Send
                               </>
                             )}
                           </button>
-                          {/* Attach Files Button */}
                           <button
                             type="button"
                             className={COMPOSE_ACTION_BUTTON_CLASS}
-                            style={COMPOSE_ACTION_BUTTON_STYLE}
+                            style={{ ...COMPOSE_ACTION_BUTTON_STYLE, width: 36, height: 36 }}
                             onClick={() => fileInputRef.current?.click()}
                             disabled={sending}
                             title="Attach files"
                           >
-                            <PaperClipIcon className="w-6 h-6" />
+                            <PaperClipIcon className="h-5 w-5" />
                           </button>
                           <input
                             ref={fileInputRef}
@@ -10877,280 +11257,309 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                             onChange={(e) => e.target.files && handleAttachmentUpload(e.target.files)}
                             className="hidden"
                           />
-                          
-                          {/* AI Suggestions Button */}
                           <button
+                            ref={composeMoreMenuButtonRef}
                             type="button"
-                            onClick={handleAISuggestions}
-                            disabled={isLoadingAI || !client}
+                            data-compose-more-menu
                             className={COMPOSE_ACTION_BUTTON_CLASS}
-                            style={COMPOSE_ACTION_BUTTON_STYLE}
-                            title={composeBodyEmpty ? "Get AI suggestions" : "Improve message with AI"}
-                          >
-                            {isLoadingAI ? (
-                              <span className="loading loading-spinner loading-sm" />
-                            ) : (
-                              <SparklesIcon className="w-6 h-6" />
-                            )}
-                          </button>
-                          
-                          {/* Add Link Button */}
-                          <button
-                            type="button"
-                            className={`${COMPOSE_ACTION_BUTTON_CLASS} ${
-                              showComposeLinkForm ? 'ring-2 ring-offset-2 ring-[#4218CC]' : ''
-                            }`}
-                            style={COMPOSE_ACTION_BUTTON_STYLE}
-                            onClick={() => setShowComposeLinkForm(prev => !prev)}
+                            style={{ ...COMPOSE_ACTION_BUTTON_STYLE, width: 36, height: 36 }}
+                            title="More actions"
+                            aria-expanded={composeMoreMenuOpen}
+                            aria-haspopup="menu"
                             disabled={sending}
-                            title={showComposeLinkForm ? 'Hide link form' : 'Add link'}
-                          >
-                            <LinkIcon className="w-6 h-6" />
-                          </button>
-
-                          {/* Add meeting summary */}
-                          <button
-                            type="button"
-                            className={`${COMPOSE_LABELED_BUTTON_CLASS} ${
-                              bodyHasMeetingSummaryBlock(composeBody) ? 'ring-2 ring-offset-2 ring-[#4218CC]' : ''
-                            }`}
-                            style={COMPOSE_LABELED_BUTTON_STYLE}
-                            onClick={handleInsertComposeMeetingSummary}
-                            disabled={sending || !composeMeetingSummary.trim()}
-                            title="Summary"
-                          >
-                            <DocumentTextIcon className="w-5 h-5" />
-                            Summary
-                          </button>
-
-                          {/* Add agreement / contract link */}
-                          <button
-                            type="button"
-                            className={`${COMPOSE_LABELED_BUTTON_CLASS} ${
-                              bodyHasContractLink(composeBody) ? 'ring-2 ring-offset-2 ring-[#4218CC]' : ''
-                            }`}
-                            style={COMPOSE_LABELED_BUTTON_STYLE}
-                            onClick={() => void handleInsertComposeAgreementLink()}
-                            disabled={sending || insertingComposeContractLink || !client}
-                            title="Contract"
-                          >
-                            {insertingComposeContractLink ? (
-                              <span className="loading loading-spinner loading-sm" />
-                            ) : (
-                              <DocumentCheckIcon className="w-5 h-5" />
-                            )}
-                            Contract
-                          </button>
-                          
-                          {/* Add Contacts from Lead Button */}
-                          <button
-                            type="button"
-                            className={`${COMPOSE_ACTION_BUTTON_CLASS} ${
-                              showComposeContactsModal ? 'ring-2 ring-offset-2 ring-[#4218CC]' : ''
-                            }`}
-                            style={COMPOSE_ACTION_BUTTON_STYLE}
-                            onClick={handleOpenComposeContactsModal}
-                            disabled={sending || !client}
-                            title="Add contacts from lead"
-                          >
-                            <UserPlusIcon className="w-6 h-6" />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="ml-auto flex flex-wrap items-center justify-end gap-3">
-                      <div
-                        className="flex items-center gap-1.5"
-                        onMouseDown={event => {
-                          if ((event.target as HTMLElement).closest('select')) return;
-                          event.preventDefault();
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className={!composeBodyIsRTL ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
-                          title="Left to right"
-                          disabled={sending || !composeEditor}
-                          onClick={() => {
-                            composeDirUserOverrideRef.current = true;
-                            setComposeBodyIsRTL(false);
-                            composeEditor?.chain().focus().setTextAlign('left').run();
-                          }}
-                        >
-                          <Bars3BottomLeftIcon className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
-                          className={composeBodyIsRTL ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
-                          title="Right to left"
-                          disabled={sending || !composeEditor}
-                          onClick={() => {
-                            composeDirUserOverrideRef.current = true;
-                            setComposeBodyIsRTL(true);
-                            composeEditor?.chain().focus().setTextAlign('right').run();
-                          }}
-                        >
-                          <Bars3BottomRightIcon className="h-4 w-4" />
-                        </button>
-                        <select
-                          className="h-9 shrink-0 rounded-full border-0 bg-white px-2.5 text-xs font-medium text-gray-600"
-                          title="Text size"
-                          disabled={sending || !composeEditor}
-                          value={
-                            COMPOSE_FONT_SIZES.includes(
-                              String(composeEditor?.getAttributes('textStyle').fontSize || '') as (typeof COMPOSE_FONT_SIZES)[number],
-                            )
-                              ? String(composeEditor?.getAttributes('textStyle').fontSize)
-                              : ''
-                          }
-                          onChange={event => {
-                            if (!composeEditor) return;
-                            const next = event.target.value;
-                            if (!next) {
-                              composeEditor.chain().focus().unsetFontSize().run();
-                              return;
-                            }
-                            composeEditor.chain().focus().setFontSize(next).run();
-                          }}
-                        >
-                          <option value="">Size</option>
-                          {COMPOSE_FONT_SIZES.map(size => (
-                            <option key={size} value={size}>
-                              {size.replace('px', '')}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          className={composeEditor?.isActive('bold') ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
-                          title="Bold"
-                          disabled={sending || !composeEditor}
-                          onClick={() => composeEditor?.chain().focus().toggleBold().run()}
-                        >
-                          <BoldIcon className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
-                          className={composeEditor?.isActive('underline') ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
-                          title="Underline"
-                          disabled={sending || !composeEditor}
-                          onClick={() => composeEditor?.chain().focus().toggleUnderline().run()}
-                        >
-                          <UnderlineIcon className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
-                          className={composeEditor?.isActive('highlight') ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
-                          title="Highlight"
-                          disabled={sending || !composeEditor}
-                          onClick={() => {
-                            if (!composeEditor) return;
-                            composeEditor.chain().focus().toggleHighlight({ color: HIGHLIGHT_YELLOW }).run();
-                          }}
-                        >
-                          <span className="rounded-sm bg-[#fef08a] px-1 text-[11px] font-bold leading-none text-gray-800">A</span>
-                        </button>
-                      </div>
-                      <div className="w-px h-8 bg-base-300" />
-                      <div className="flex items-center gap-2">
-                        <div className="relative w-64" ref={composeTemplateDropdownRef}>
-                          <input
-                            type="text"
-                            className="input input-bordered input-sm w-full bg-white pr-8"
-                            placeholder="Templates..."
-                            value={composeTemplateSearch}
-                            onChange={event => {
-                              setComposeTemplateSearch(event.target.value);
-                              if (!composeTemplateDropdownOpen) {
-                                setComposeTemplateDropdownOpen(true);
-                              }
-                            }}
-                            onFocus={() => setComposeTemplateDropdownOpen(true)}
-                            disabled={sending}
-                          />
-                          <ChevronDownIcon className="absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                          {composeTemplateDropdownOpen && (
-                            <div className="absolute bottom-full right-0 z-20 mb-2 w-[28rem] overflow-hidden rounded-xl border border-gray-200 bg-white shadow-lg">
-                              <div className="flex items-center gap-2 border-b border-gray-100 px-3 py-2.5">
-                                <select
-                                  className="select select-bordered select-sm min-w-0 flex-1 text-sm"
-                                  value={composeTemplateLanguageFilter || ''}
-                                  onChange={e => setComposeTemplateLanguageFilter(e.target.value || null)}
-                                >
-                                  <option value="">Language</option>
-                                  {availableLanguages.map(lang => (
-                                    <option key={lang.id} value={lang.id}>
-                                      {lang.name}
-                                    </option>
-                                  ))}
-                                </select>
-                                <select
-                                  className="select select-bordered select-sm min-w-0 flex-1 text-sm"
-                                  value={composeTemplatePlacementFilter ?? ''}
-                                  onChange={e =>
-                                    setComposeTemplatePlacementFilter(e.target.value ? Number(e.target.value) : null)
-                                  }
-                                >
-                                  <option value="">Placement</option>
-                                  {availablePlacements.map(placement => (
-                                    <option key={placement.id} value={placement.id}>
-                                      {placement.name}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                              <div className="max-h-56 overflow-y-auto">
-                                {filteredComposeTemplates.length === 0 ? (
-                                  <div className="px-3 py-3 text-sm text-gray-500">No templates found</div>
-                                ) : (
-                                  filteredComposeTemplates.map(template => (
-                                    <div
-                                      key={template.id}
-                                      className="cursor-pointer px-3 py-2 text-sm hover:bg-gray-100"
-                                      onMouseDown={e => e.preventDefault()}
-                                      onClick={() => {
-                                        void handleComposeTemplateSelect(template);
-                                        setComposeTemplateDropdownOpen(false);
-                                      }}
-                                    >
-                                      <div>{template.name}</div>
-                                      {(template.placementName || template.languageName) && (
-                                        <div className="text-xs text-gray-500">
-                                          {template.placementName && <span>{template.placementName}</span>}
-                                          {template.placementName && template.languageName && <span> • </span>}
-                                          {template.languageName && <span>{template.languageName}</span>}
-                                        </div>
-                                      )}
-                                    </div>
-                                  ))
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                        {(selectedComposeTemplateId !== null || composeTemplateLanguageFilter || composeTemplatePlacementFilter !== null) && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm btn-circle"
-                            onClick={() => {
-                              setSelectedComposeTemplateId(null);
-                              setComposeTemplateSearch('');
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              const btn = event.currentTarget.getBoundingClientRect();
+                              setComposeMoreMenuPos({
+                                left: Math.max(8, Math.min(btn.left, window.innerWidth - 240)),
+                                bottom: Math.max(8, window.innerHeight - btn.top + 8),
+                              });
                               setComposeTemplateDropdownOpen(false);
-                              setComposeTemplateLanguageFilter(null);
-                              setComposeTemplatePlacementFilter(null);
-                              setComposeBody('');
-                              composeDirUserOverrideRef.current = false;
-                              setComposeBodyIsRTL(false);
-                              const nameToUse = selectedContactForEmail?.contact.name || client.name;
-                              const defaultSubjectValue = `[${client.lead_number}] - ${nameToUse} - ${client.topic || ''}`;
-                              setComposeSubject(defaultSubjectValue);
+                              setComposeMoreMenuOpen((open) => !open);
                             }}
-                            disabled={sending}
-                            title="Clear filters"
                           >
-                            <XMarkIcon className="w-4 h-4" />
+                            {isLoadingAI || insertingComposeContractLink ? (
+                              <span className="loading loading-spinner loading-xs" />
+                            ) : (
+                              <PlusIcon className="h-5 w-5" strokeWidth={2.5} />
+                            )}
                           </button>
-                        )}
-                      </div>
+                          {composeMoreMenuOpen && composeMoreMenuPos && typeof document !== 'undefined'
+                            ? createPortal(
+                                <div
+                                  ref={composeMoreMenuRef}
+                                  role="menu"
+                                  data-compose-more-menu
+                                  className="fixed z-[10060] w-56 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-xl"
+                                  style={{
+                                    left: composeMoreMenuPos.left,
+                                    bottom: composeMoreMenuPos.bottom,
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                    disabled={isLoadingAI || !client}
+                                    onClick={() => {
+                                      setComposeMoreMenuOpen(false);
+                                      void handleAISuggestions();
+                                    }}
+                                  >
+                                    <SparklesIcon className="h-4 w-4 text-[#4218CC]" />
+                                    {composeBodyEmpty ? 'AI suggestion' : 'Improve with AI'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                    disabled={sending}
+                                    onClick={() => {
+                                      setComposeMoreMenuOpen(false);
+                                      setShowComposeLinkForm((prev) => !prev);
+                                    }}
+                                  >
+                                    <LinkIcon className="h-4 w-4 text-slate-500" />
+                                    {showComposeLinkForm ? 'Hide link form' : 'Add link'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                    disabled={sending || !composeMeetingSummary.trim()}
+                                    onClick={() => {
+                                      setComposeMoreMenuOpen(false);
+                                      handleInsertComposeMeetingSummary();
+                                    }}
+                                  >
+                                    <DocumentTextIcon className="h-4 w-4 text-slate-500" />
+                                    Summary
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                    disabled={sending || insertingComposeContractLink || !client}
+                                    onClick={() => {
+                                      setComposeMoreMenuOpen(false);
+                                      void handleInsertComposeAgreementLink();
+                                    }}
+                                  >
+                                    <DocumentCheckIcon className="h-4 w-4 text-slate-500" />
+                                    Contract
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                    disabled={sending || !client}
+                                    onClick={() => {
+                                      setComposeMoreMenuOpen(false);
+                                      handleOpenComposeContactsModal();
+                                    }}
+                                  >
+                                    <UserPlusIcon className="h-4 w-4 text-slate-500" />
+                                    Add contact
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                    disabled={sending}
+                                    onClick={() => {
+                                      const btn = composeMoreMenuButtonRef.current?.getBoundingClientRect();
+                                      if (btn) {
+                                        setComposeMoreMenuPos({
+                                          left: Math.max(8, Math.min(btn.left, window.innerWidth - 240)),
+                                          bottom: Math.max(8, window.innerHeight - btn.top + 8),
+                                        });
+                                      }
+                                      setComposeMoreMenuOpen(false);
+                                      setComposeTemplateDropdownOpen(true);
+                                    }}
+                                  >
+                                    <DocumentTextIcon className="h-4 w-4 text-slate-500" />
+                                    Templates
+                                  </button>
+                                </div>,
+                                document.body,
+                              )
+                            : null}
+                          {composeTemplateDropdownOpen && composeMoreMenuPos && typeof document !== 'undefined'
+                            ? createPortal(
+                                <div
+                                  ref={composeTemplateDropdownRef}
+                                  className="fixed z-[10060] w-[min(28rem,calc(100vw-1rem))] overflow-hidden rounded-xl border border-gray-200 bg-white shadow-xl"
+                                  style={{
+                                    left: Math.max(8, Math.min(composeMoreMenuPos.left, window.innerWidth - 460)),
+                                    bottom: composeMoreMenuPos.bottom,
+                                  }}
+                                >
+                                  <div className="flex items-center gap-2 border-b border-gray-100 px-3 py-2.5">
+                                    <input
+                                      type="text"
+                                      className="input input-bordered input-sm min-w-0 flex-1 bg-white"
+                                      placeholder="Search templates..."
+                                      value={composeTemplateSearch}
+                                      onChange={(event) => setComposeTemplateSearch(event.target.value)}
+                                      autoFocus
+                                    />
+                                    <select
+                                      className="select select-bordered select-sm min-w-0 flex-1 text-sm"
+                                      value={composeTemplateLanguageFilter || ''}
+                                      onChange={(e) => setComposeTemplateLanguageFilter(e.target.value || null)}
+                                    >
+                                      <option value="">Language</option>
+                                      {availableLanguages.map((lang) => (
+                                        <option key={lang.id} value={lang.id}>
+                                          {lang.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <select
+                                      className="select select-bordered select-sm min-w-0 flex-1 text-sm"
+                                      value={composeTemplatePlacementFilter ?? ''}
+                                      onChange={(e) =>
+                                        setComposeTemplatePlacementFilter(e.target.value ? Number(e.target.value) : null)
+                                      }
+                                    >
+                                      <option value="">Placement</option>
+                                      {availablePlacements.map((placement) => (
+                                        <option key={placement.id} value={placement.id}>
+                                          {placement.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div className="max-h-56 overflow-y-auto">
+                                    {filteredComposeTemplates.length === 0 ? (
+                                      <div className="px-3 py-3 text-sm text-gray-500">No templates found</div>
+                                    ) : (
+                                      filteredComposeTemplates.map((template) => (
+                                        <div
+                                          key={template.id}
+                                          className="cursor-pointer px-3 py-2 text-sm hover:bg-gray-100"
+                                          onMouseDown={(e) => e.preventDefault()}
+                                          onClick={() => {
+                                            void handleComposeTemplateSelect(template);
+                                            setComposeTemplateDropdownOpen(false);
+                                          }}
+                                        >
+                                          <div>{template.name}</div>
+                                          {(template.placementName || template.languageName) && (
+                                            <div className="text-xs text-gray-500">
+                                              {template.placementName && <span>{template.placementName}</span>}
+                                              {template.placementName && template.languageName && <span> • </span>}
+                                              {template.languageName && <span>{template.languageName}</span>}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ))
+                                    )}
+                                  </div>
+                                </div>,
+                                document.body,
+                              )
+                            : null}
+                          </div>
+                          <div className="flex min-w-0 flex-nowrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            className={COMPOSE_FORMAT_BTN_CLASS}
+                            title="Undo"
+                            disabled={sending || !composeEditor?.can().undo()}
+                            onClick={() => composeEditor?.chain().focus().undo().run()}
+                          >
+                            <ArrowUturnLeftIcon className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            className={COMPOSE_FORMAT_BTN_CLASS}
+                            title="Redo"
+                            disabled={sending || !composeEditor?.can().redo()}
+                            onClick={() => composeEditor?.chain().focus().redo().run()}
+                          >
+                            <ArrowUturnRightIcon className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            className={!composeBodyIsRTL ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
+                            title="Left to right"
+                            disabled={sending || !composeEditor}
+                            onClick={() => setComposeParagraphDir('ltr')}
+                          >
+                            <Bars3BottomLeftIcon className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            className={composeBodyIsRTL ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
+                            title="Right to left"
+                            disabled={sending || !composeEditor}
+                            onClick={() => setComposeParagraphDir('rtl')}
+                          >
+                            <Bars3BottomRightIcon className="h-4 w-4" />
+                          </button>
+                          <span className="mx-0.5 h-6 w-px shrink-0 bg-slate-200" aria-hidden />
+                          <select
+                            className="h-9 shrink-0 rounded-full border-0 bg-white px-2 text-xs font-medium text-gray-600"
+                            title="Text size"
+                            disabled={sending || !composeEditor}
+                            value={
+                              COMPOSE_FONT_SIZES.includes(
+                                String(composeEditor?.getAttributes('textStyle').fontSize || '') as (typeof COMPOSE_FONT_SIZES)[number],
+                              )
+                                ? String(composeEditor?.getAttributes('textStyle').fontSize)
+                                : ''
+                            }
+                            onChange={event => {
+                              if (!composeEditor) return;
+                              const next = event.target.value;
+                              if (!next) {
+                                composeEditor.chain().focus().unsetFontSize().run();
+                                return;
+                              }
+                              composeEditor.chain().focus().setFontSize(next).run();
+                            }}
+                          >
+                            <option value="">Size</option>
+                            {COMPOSE_FONT_SIZES.map(size => (
+                              <option key={size} value={size}>
+                                {size.replace('px', '')}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className={composeEditor?.isActive('bold') ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
+                            title="Bold"
+                            disabled={sending || !composeEditor}
+                            onClick={() => composeEditor?.chain().focus().toggleBold().run()}
+                          >
+                            <BoldIcon className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            className={composeEditor?.isActive('underline') ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
+                            title="Underline"
+                            disabled={sending || !composeEditor}
+                            onClick={() => composeEditor?.chain().focus().toggleUnderline().run()}
+                          >
+                            <UnderlineIcon className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            className={composeEditor?.isActive('highlight') ? COMPOSE_FORMAT_BTN_ACTIVE_CLASS : COMPOSE_FORMAT_BTN_CLASS}
+                            title="Highlight"
+                            disabled={sending || !composeEditor}
+                            onClick={() => {
+                              if (!composeEditor) return;
+                              composeEditor.chain().focus().toggleHighlight({ color: HIGHLIGHT_YELLOW }).run();
+                            }}
+                          >
+                            <span className="rounded-sm bg-[#fef08a] px-1 text-[11px] font-bold leading-none text-gray-800">A</span>
+                          </button>
+                          </div>
                       </div>
                     </div>
                     </div>
@@ -12019,6 +12428,31 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         onClose={() => setShowEmailSentModal(false)}
         recipient={client?.email}
       />
+      {emailAiSelectionPinOffer && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="pointer-events-auto fixed z-[10070]"
+              style={{ top: emailAiSelectionPinOffer.top, left: emailAiSelectionPinOffer.left }}
+            >
+              <button
+                type="button"
+                className="inline-flex items-center gap-1.5 rounded-full border border-violet-200 bg-white px-3 py-1.5 text-xs font-semibold text-violet-800 shadow-lg transition hover:bg-violet-50"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={() => {
+                  pinComposeSelectionForAi(emailAiSelectionPinOffer);
+                }}
+                title="Highlight this section for AI chat"
+              >
+                <SparklesIcon className="h-4 w-4 text-violet-600" />
+                Highlight for AI
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
       <ContractAiReviewPanel
         isOpen={aiChatOpen}
         onClose={() => setAiChatOpen(false)}
@@ -12052,6 +12486,8 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         isLegacy={resolveLeadIdForComposeAi(client)?.isLegacy}
         quickActions={EMAIL_AI_QUICK_ACTIONS}
         onQuickAction={(prompt) => void handleApplyEmailAiChat(prompt)}
+        selectionScopeText={emailAiScopeSelection?.text || null}
+        onClearSelectionScope={clearEmailAiSelectionScope}
       />
     </div>
   );

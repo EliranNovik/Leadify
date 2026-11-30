@@ -373,6 +373,7 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
   }, [isOpen, dockToSelector]);
 
   const panelDir = inputDir ?? 'ltr';
+  const [stickyInputDir, setStickyInputDir] = useState<'ltr' | 'rtl'>(panelDir);
 
   const quickActionIcon = (id?: string) => {
     switch (id) {
@@ -388,11 +389,40 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
   };
 
   const dirForText = (text: string): 'ltr' | 'rtl' => {
-    if (/[\u0590-\u05FF]/.test(text)) return 'rtl';
-    if (/[A-Za-z]/.test(text)) return 'ltr';
-    return panelDir;
+    const hebrew = (String(text || '').match(/[\u0590-\u05FF]/g) || []).length;
+    if (!hebrew) {
+      if (/[A-Za-z]/.test(text || '')) return 'ltr';
+      return panelDir;
+    }
+    const latin = (String(text || '').match(/[A-Za-z]/g) || []).length;
+    return hebrew >= latin ? 'rtl' : 'ltr';
   };
 
+  /** Direction for the composer: last non-empty line only, so Enter/line breaks don't flip RTL. */
+  const dirForInputLine = (text: string): 'ltr' | 'rtl' | null => {
+    const lines = String(text || '').split(/\n/);
+    let sample = '';
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].trim()) {
+        sample = lines[i];
+        break;
+      }
+    }
+    if (!sample) return null;
+    const hebrew = (sample.match(/[\u0590-\u05FF]/g) || []).length;
+    const latin = (sample.match(/[A-Za-z]/g) || []).length;
+    if (!hebrew && !latin) return null;
+    if (!hebrew) return 'ltr';
+    return hebrew >= latin ? 'rtl' : 'ltr';
+  };
+
+  useEffect(() => {
+    const next = dirForInputLine(remarks);
+    if (next) setStickyInputDir(next);
+    else if (!String(remarks || '').trim()) setStickyInputDir(panelDir);
+  }, [remarks, panelDir]);
+
+  const remarksDir = stickyInputDir;
   const alignFor = (dir: 'ltr' | 'rtl') => (dir === 'rtl' ? 'text-right' : 'text-left');
 
   const CHANGE_SECTION_RE =
@@ -787,9 +817,13 @@ const ContractAiReviewPanel: React.FC<ContractAiReviewPanelProps> = ({
                 <textarea
                   ref={textareaRef}
                   rows={1}
-                  className="min-h-[3rem] min-w-0 flex-1 resize-none border-0 bg-transparent py-3 pl-1 pr-5 text-base leading-relaxed text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0"
+                  className={`min-h-[3rem] min-w-0 flex-1 resize-none border-0 bg-transparent py-3 text-base leading-relaxed text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0 ${
+                    remarksDir === 'rtl' ? 'pl-5 pr-1 text-right' : 'pl-1 pr-5 text-left'
+                  }`}
                   placeholder={placeholder}
-                  dir={inputDir}
+                  dir={remarksDir}
+                  lang={remarksDir === 'rtl' ? 'he' : undefined}
+                  style={{ unicodeBidi: 'plaintext' }}
                   value={remarks}
                   onChange={(e) => onRemarksChange(e.target.value)}
                   disabled={isApplying}

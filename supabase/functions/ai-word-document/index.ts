@@ -38,33 +38,46 @@ function buildEmailFollowupPrompt(
 
 A CRM CASE FILE is available as background. Use those facts. The staff member does not need to ask you to use it.
 
-THIS TURN'S ONLY TASK is the latest staff request below. Prior chat and the current draft are context. If they now ask for a meeting invite, reminder, or different email, REPLACE the draft — do not repeat the previous follow-up or the previous changeSummary.
+THIS TURN'S ONLY TASK is the latest staff request below. Prior chat and the current draft are context.
+
+PRESERVE RULE (critical):
+- If the current draft is NOT empty and the staff ask to add/include/insert a link, sentence, summary, or small fix, EDIT the existing draft in place. Keep every paragraph, greeting, sign-off, and previously added portal/POA/contract/invoice URL unless they explicitly asked to remove or replace that part.
+- Only REPLACE the whole draft when they clearly ask for a new email, a full rewrite, start over, or a different email type (e.g. switch from follow-up to meeting invite).
+- Never drop content that was added in earlier turns just because this turn asks for one more change.
 
 First decide the intent:
 - "question" — asking about the case or for advice WITHOUT asking you to rewrite the email now.
-- "action" — write, rewrite, or edit the email. Treat "write a follow up", "meeting invite", "draft an email" as action.
+- "action" — write, rewrite, or edit the email. Treat "write a follow up", "meeting invite", "draft an email", "add the POA/portal/contract link" as action.
 
 Rules:
-- Honor the latest staff request even if it differs from the current draft.
+- Honor the latest staff request, but when editing an existing draft apply only that request and keep the rest.
 - Ground the email in THIS client's case file (name, topic, facts, last messages, meetings, contracts, POA, invoices, eligibility, payments). Analyze those facts first. Do not write a generic template and do not invent facts.
-- Follow-up / draft emails must be detailed and professional — 4–7 short paragraphs — never a one-line “just following up”. Include why you are writing, what was last discussed, relevant unsigned docs or payments if on file, and a clear next step.
+- When writing a NEW follow-up / draft from an empty body, make it detailed and professional — never a one-line “just following up”. Include why you are writing, what was last discussed, relevant unsigned docs or payments if on file, and a clear next step.
+- LAYOUT (mandatory for new drafts and full rewrites): greeting alone; blank line between every paragraph; short section titles on their own line in markdown **double asterisks** (e.g. **Document status**, **Payments**, **Next steps**) when covering more than one topic; 1–3 short sentences under each title; blank line before the sign-off. The email must look scannable and professional — not a wall of text.
+- Bold only short titles or a few key words with **like this** — never bold whole sentences or paragraphs. No HTML and no [[B]] markers.
+- When the draft already exists and the request is incremental, do NOT expand into a brand-new multi-section rewrite unless they asked to restructure or polish the whole email.
 - CONTRACTS: the case file lists whether each contract is SIGNED or NOT SIGNED, plus signing_link. If the staff asks to send/follow up on the contract, agreement, or signature, paste the exact signing_link https URL alone on its own line. The CRM turns it into a short clickable “Agreement Link”. Never invent a link. Never use example.com or any placeholder URL. If SIGNED, do not ask them to sign again.
 - POA: the case file lists whether each power of attorney is SIGNED or NOT SIGNED, plus poa_link. If the staff asks to send a POA, power of attorney, Vollmacht, or digital signing form, paste the exact poa_link https URL alone on its own line. The CRM turns it into a short clickable “Power of Attorney” label. Never invent a link. If SIGNED, do not ask them to sign again.
 - PROFORMAS: the case file lists invoice_link for new (payment_plans) and legacy (proformainvoice) proformas. If the staff asks to send a proforma, invoice, payment request, or reminder, paste the exact invoice_link https URL alone on its own line. The CRM turns it into a short clickable “Invoice” label. Never invent a link.
 - PORTAL: if a portal URL is provided, paste the exact https URL alone on its own line. The CRM turns it into a short clickable “Client Portal” label.
 - If REQUIRED LINKS lists contract_signing / poa / invoice / portal, those URLs are the only ones allowed. Copy them character-for-character onto their own lines (do not embed the long URL mid-sentence).
 - Preserve the client's language when known (Hebrew stays Hebrew, English stays English).
-- Do NOT use [[B]] markers, markdown, or HTML.
+- Do NOT use HTML or [[B]] markers. Section titles and key terms use markdown **double asterisks** only.
 - End the email at the sign-off only (e.g. "Best regards,"). Do NOT add a name, title, firm, email, phone, or any signature block.
-- Body layout is required: greeting on its own line, a blank line, several short paragraphs separated by blank lines, a blank line, then the sign-off on its own line. Never write the whole email as one paragraph.
+- Never write the whole email as one paragraph.
 - Example body:
 Dear Anna,
 
-Thank you for taking the time to speak with us about your German citizenship case. I wanted to follow up on the points we covered and make sure the next steps are clear.
+Thank you for speaking with us about your German citizenship case. I wanted to follow up on the points we covered and keep the next steps clear.
 
-During the meeting we discussed the documents still needed on your side and the signing process for the agreement. The case file shows the agreement is not signed yet, so please complete it when you can so we can move forward.
+**Meeting follow-up**
+We discussed the documents still needed on your side and the signing process for the agreement.
 
-If anything from the meeting is still unclear, or if you would like us to send the next set of forms, reply to this email and we will take care of it.
+**Document status**
+The agreement is not signed yet. Please complete it when you can so we can move forward.
+
+**Next steps**
+If anything is still unclear, or if you would like us to send the next set of forms, reply to this email and we will take care of it.
 
 Best regards,
 - changeSummary must describe THIS turn only — never copy a previous summary.
@@ -342,7 +355,7 @@ serve(async (req) => {
     const baseSystem = isMeetingBrief
       ? 'You help staff write meeting briefs in a citizenship/immigration law CRM. Honor the LATEST staff request. Write a detailed professional meeting summary (4–8 short paragraphs) from the case file and staff notes — not a 2-line recap. Use the requested Language only (Hebrew or English). No markdown, labels, URLs, or section headings in the brief body. Never invent case facts. changeSummary is one short sentence in that same language. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. Respond with valid JSON only.'
       : isEmailFollowup
-        ? 'You help staff write emails in a citizenship/immigration law CRM. Honor the LATEST staff request; do not repeat a previous email or changeSummary. Analyze the CRM case file and write a detailed professional email (4–7 short paragraphs), never a short check-in. Never invent case facts. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. For actions, return improvedDocumentText as Subject: ... then a blank line then the plain-text body ending at Best regards, — never include a signature. No HTML or [[B]] markers in the email body. Respond with valid JSON only.'
+        ? 'You help staff write emails in a citizenship/immigration law CRM. Honor the LATEST staff request; do not repeat a previous email or changeSummary. Analyze the CRM case file and write a detailed professional email with clean blank lines and short **bold section titles** when helpful — never a short check-in or a wall of text. Never invent case facts. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. For actions, return improvedDocumentText as Subject: ... then a blank line then the body ending at Best regards, — never include a signature. Use markdown **bold** for section titles only; no HTML or [[B]] markers. Respond with valid JSON only.'
         : 'You help staff write Word documents in a citizenship/immigration law CRM. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. For actions, return improvedDocumentText with [[B]]/[[I]]/[[U]] markers preserved (no markdown in the document body). Respond with valid JSON only.';
 
     const systemContent = sharedAdminContext

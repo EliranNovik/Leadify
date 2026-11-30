@@ -281,14 +281,48 @@ export function buildClickableContractLinkAnchor(
 
 export function applyContractLinkPreviewHtml(html: string): string {
   if (!html) return html;
+  const seenUrls = new Set<string>();
+  const remember = (url: string) => {
+    const key = String(url || '').trim().replace(/[.,;)+]+$/, '').toLowerCase();
+    if (!key) return false;
+    if (seenUrls.has(key)) return false;
+    seenUrls.add(key);
+    return true;
+  };
+
   const first = extractContractPreviewTables(html, 'EXISTINGPREVIEW');
+  // Existing cards already count toward the per-URL limit.
+  for (const block of first.blocks) {
+    const href =
+      block.match(/\bdata-href=["']([^"']+)["']/i)?.[1] ||
+      block.match(/\bhref=["'](https?:\/\/[^"']+)["']/i)?.[1] ||
+      '';
+    remember(href);
+  }
+
   let next = first.text.replace(SIMPLE_CONTRACT_ANCHOR_RE, (match, url: string) => {
+    const clean = String(url || '').trim();
+    if (!remember(clean)) return '';
     const signed = /Contract Link/i.test(match) && !/Agreement Link/i.test(match);
-    return buildContractLinkPreviewHtml(String(url || '').trim(), signed);
+    return buildContractLinkPreviewHtml(clean, signed);
   });
   const second = extractContractPreviewTables(next, 'NEWPREVIEW');
-  next = second.text.replace(BARE_CONTRACT_URL_RE, (url) =>
-    buildContractLinkPreviewHtml(url.replace(/[.,;)+]+$/, ''), false),
+  for (const block of second.blocks) {
+    const href =
+      block.match(/\bdata-href=["']([^"']+)["']/i)?.[1] ||
+      block.match(/\bhref=["'](https?:\/\/[^"']+)["']/i)?.[1] ||
+      '';
+    remember(href);
+  }
+  next = second.text.replace(BARE_CONTRACT_URL_RE, (url) => {
+    const clean = url.replace(/[.,;)+]+$/, '');
+    if (!remember(clean)) return '';
+    return buildContractLinkPreviewHtml(clean, false);
+  });
+  // Drop leftover title/CTA lines once a card exists for that URL.
+  next = next.replace(
+    /(?:^|\n)[ \t]*(?:Contract Link(?:\s*·\s*Case\s+\S+)?|Agreement Link|Open contract|View contract)[ \t]*(?=\n|$)/gi,
+    '\n',
   );
   return restoreContractPreviewTables(
     restoreContractPreviewTables(next, second.blocks, 'NEWPREVIEW'),

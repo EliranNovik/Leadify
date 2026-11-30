@@ -8,7 +8,7 @@ import ContractAiReviewPanel, { type ContractAiReviewMessage } from './ContractA
 import { resolveLeadIdForComposeAi, runEmailComposeAiChat } from '../lib/emailComposeAiChat';
 import { EMAIL_AI_QUICK_ACTIONS } from '../lib/aiProfessionalWriting';
 import { buildOutgoingHtmlWithSignature } from '../lib/emailSignature';
-import { convertBodyToHtml, formatPlainEmailParagraphs } from '../lib/emailBodyHtml';
+import { convertBodyToHtml, formatPlainEmailParagraphs, htmlToEmailDraftText } from '../lib/emailBodyHtml';
 import sanitizeHtml from '../lib/sanitizeHtml';
 import { createPortal } from 'react-dom';
 import {
@@ -34,7 +34,20 @@ import EmailGmailSplitPane from './EmailGmailSplitPane';
 import EmailSentSuccessModal from './EmailSentSuccessModal';
 import { ComposeBodyWithSignature, COMPOSE_ACTION_BUTTON_CLASS, COMPOSE_ACTION_BUTTON_STYLE, COMPOSE_SEND_BUTTON_CLASS, COMPOSE_CC_TOGGLE_CLASS } from './signature/ComposeSignaturePreview';
 import { ComposeAttachmentPreviews } from './signature/ComposeAttachmentPreviews';
-import { ComposeAiEmptyPrompt, ComposeAiRedoButton, isUsableAiDraft, useComposeAiTypewriter } from './signature/ComposeAiEmptyPrompt';
+import {
+  COMPOSE_AI_RAINBOW_STYLE,
+  ComposeAiEmptyPrompt,
+  ComposeAiRedoButton,
+  isUsableAiDraft,
+  useComposeAiTypewriter,
+} from './signature/ComposeAiEmptyPrompt';
+import { EmailWritingQualityBar } from './signature/EmailWritingQualityBar';
+import {
+  checkEmailWritingQuality,
+  emailWritingQualityFixPrompt,
+  scopeEmailAiRemarksToSelection,
+} from '../lib/emailWritingQuality';
+import type { FeeAgreementProof } from '../lib/feeAgreementPolicy';
 import { TeamAvatar } from './client-tabs/InteractionsEmailModal';
 import { lookupEmployeePhotoFromMap, resolveEmployeePhotoUrl } from '../lib/employeePhotoUrl';
 import { AI_AGENT_DISPLAY_NAME, applyAiAgentEmailNameAliases, applyAiAgentPhotoAliases, isAiAgentEmail } from '../lib/aiAgentMailbox';
@@ -669,11 +682,28 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
   const [aiSuggestions, setAiSuggestions] = useState<string[]>([]);
   const [showAISuggestions, setShowAISuggestions] = useState(false);
   const [aiDraftActive, setAiDraftActive] = useState(false);
+  const [composeAiTypewriting, setComposeAiTypewriting] = useState(false);
   const [aiChatOpen, setAiChatOpen] = useState(false);
   const [aiChatMessages, setAiChatMessages] = useState<ContractAiReviewMessage[]>([]);
   const [aiChatRemarks, setAiChatRemarks] = useState('');
   const [aiChatApplying, setAiChatApplying] = useState(false);
   const [aiChatThinking, setAiChatThinking] = useState<string | null>(null);
+  const [emailAiScopeSelection, setEmailAiScopeSelection] = useState<{
+    text: string;
+    from: number;
+    to: number;
+  } | null>(null);
+  const [emailAiSelectionPinOffer, setEmailAiSelectionPinOffer] = useState<{
+    text: string;
+    from: number;
+    to: number;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [emailQualityProof, setEmailQualityProof] = useState<FeeAgreementProof | null>(null);
+  const [emailQualityChecking, setEmailQualityChecking] = useState(false);
+  const emailQualityRequestRef = useRef(0);
+  const composeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Lead contacts modal state (for adding contacts to recipients)
   const [showContactsModal, setShowContactsModal] = useState(false);
@@ -1356,6 +1386,23 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
   const { typewrite: typewriteComposeAi, cancel: cancelComposeAiTypewrite } = useComposeAiTypewriter(
     setNewMessage,
     setNewMessageIsRTL,
+  );
+
+  const playComposeAiTypewrite = useCallback(
+    (nextBody: string) => {
+      const previous = htmlToEmailDraftText(newMessage) || String(newMessage || '');
+      const nextDraft = formatPlainEmailParagraphs(
+        /<a\s+[^>]*href=/i.test(nextBody) || /data-contract-preview/i.test(nextBody)
+          ? htmlToEmailDraftText(nextBody)
+          : nextBody,
+      );
+      typewriteComposeAi(nextDraft, {
+        from: previous,
+        onActiveChange: setComposeAiTypewriting,
+        onDone: () => setAiDraftActive(true),
+      });
+    },
+    [newMessage, typewriteComposeAi],
   );
 
   // Helper function to check if language is Hebrew
@@ -3397,8 +3444,11 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
         if (createNew && isUsableAiDraft(suggestion)) {
           setShowAISuggestions(false);
           setAiSuggestions([]);
-          typewriteComposeAi(suggestion);
-          setAiDraftActive(true);
+          typewriteComposeAi(suggestion, {
+            from: '',
+            onActiveChange: setComposeAiTypewriting,
+            onDone: () => setAiDraftActive(true),
+          });
         } else {
           setAiSuggestions([suggestion]);
         }
@@ -3432,15 +3482,145 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
     setAiChatMessages([]);
     setAiChatRemarks('');
     setAiChatThinking(null);
+    setEmailAiScopeSelection(null);
+    setEmailAiSelectionPinOffer(null);
+    setEmailQualityProof(null);
+    setEmailQualityChecking(false);
   }, [showCompose]);
 
+  const clearEmailAiSelectionScope = useCallback(() => {
+    setEmailAiScopeSelection(null);
+    setEmailAiSelectionPinOffer(null);
+  }, []);
+
+  const readTextareaSelectionForPin = useCallback(() => {
+    const el = composeTextareaRef.current;
+    if (!el) return null;
+    const from = el.selectionStart ?? 0;
+    const to = el.selectionEnd ?? 0;
+    if (to - from < 12) return null;
+    const text = String(el.value || '')
+      .slice(from, to)
+      .replace(/\u00a0/g, ' ')
+      .trim();
+    if (text.length < 12) return null;
+    return { from, to, text };
+  }, []);
+
+  const placeEmailAiSelectionPinOffer = useCallback(
+    (selected: { from: number; to: number; text: string }) => {
+      if (
+        emailAiScopeSelection &&
+        emailAiScopeSelection.text === selected.text &&
+        emailAiScopeSelection.from === selected.from &&
+        emailAiScopeSelection.to === selected.to
+      ) {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      const el = composeTextareaRef.current;
+      const width = 148;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const left = Math.min(
+          window.innerWidth - width - 12,
+          Math.max(12, rect.left + Math.min(rect.width / 2, 160) - width / 2),
+        );
+        const top = Math.max(12, rect.top + 12);
+        setEmailAiSelectionPinOffer({ ...selected, top, left });
+        return;
+      }
+      setEmailAiSelectionPinOffer({ ...selected, top: 88, left: 24 });
+    },
+    [emailAiScopeSelection],
+  );
+
+  const pinComposeSelectionForAi = useCallback(
+    (override?: { from: number; to: number; text: string } | null) => {
+      const selected = override || readTextareaSelectionForPin();
+      if (!selected?.text) return;
+      setEmailAiSelectionPinOffer(null);
+      setEmailAiScopeSelection(selected);
+      setAiChatOpen(true);
+    },
+    [readTextareaSelectionForPin],
+  );
+
+  useEffect(() => {
+    if (!showCompose) return;
+    const el = composeTextareaRef.current;
+    if (!el) return;
+
+    const offerFromSelection = () => {
+      const selected = readTextareaSelectionForPin();
+      if (!selected) {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      placeEmailAiSelectionPinOffer(selected);
+    };
+
+    const onPointerUp = () => {
+      window.setTimeout(offerFromSelection, 0);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      if (event.key === 'Shift' || event.shiftKey || event.key.startsWith('Arrow')) {
+        window.setTimeout(offerFromSelection, 0);
+      }
+    };
+
+    el.addEventListener('mouseup', onPointerUp);
+    el.addEventListener('keyup', onKeyUp);
+    return () => {
+      el.removeEventListener('mouseup', onPointerUp);
+      el.removeEventListener('keyup', onKeyUp);
+    };
+  }, [showCompose, newMessage, readTextareaSelectionForPin, placeEmailAiSelectionPinOffer]);
+
+  useEffect(() => {
+    if (!showCompose) return;
+    const plain = String(newMessage || '').trim();
+    if (!plain || composeAiTypewriting || aiChatApplying) return;
+    const seq = ++emailQualityRequestRef.current;
+    setEmailQualityChecking(true);
+    const timer = window.setTimeout(() => {
+      void checkEmailWritingQuality(plain)
+        .then((proof) => {
+          if (seq !== emailQualityRequestRef.current) return;
+          setEmailQualityProof(proof);
+        })
+        .catch(() => {
+          if (seq !== emailQualityRequestRef.current) return;
+          setEmailQualityProof(null);
+        })
+        .finally(() => {
+          if (seq === emailQualityRequestRef.current) setEmailQualityChecking(false);
+        });
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [showCompose, newMessage, composeAiTypewriting, aiChatApplying]);
+
   const handleApplyEmailAiChat = async (remarksOverride?: string) => {
-    const remarks = (remarksOverride ?? aiChatRemarks).trim();
-    if (!remarks || aiChatApplying) return;
+    const rawRemarks = (remarksOverride ?? aiChatRemarks).trim();
+    if (!rawRemarks || aiChatApplying) return;
+    const scopedText = emailAiScopeSelection?.text?.trim() || '';
+    const remarks = scopedText
+      ? scopeEmailAiRemarksToSelection(rawRemarks, scopedText)
+      : rawRemarks;
     const lead = resolveLeadIdForComposeAi(selectedContact);
     setAiChatApplying(true);
     setAiChatThinking('Reading the case and your request…');
-    setAiChatMessages((prev) => [...prev, { role: 'user', content: remarks }]);
+    setAiChatMessages((prev) => [
+      ...prev,
+      {
+        role: 'user',
+        content: scopedText ? `${rawRemarks}\n\n(Scoped to highlighted section)` : rawRemarks,
+      },
+    ]);
     setAiChatRemarks('');
     try {
       const result = await runEmailComposeAiChat({
@@ -3458,10 +3638,9 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
       if (result.intent === 'action') {
         if (result.subject) setSubject(result.subject);
         if (typeof result.body === 'string') {
-          setNewMessage(result.body);
-          setNewMessageIsRTL(containsHebrew(result.body));
-          setAiDraftActive(true);
+          playComposeAiTypewrite(result.body);
         }
+        clearEmailAiSelectionScope();
       }
       setAiChatMessages((prev) => [
         ...prev,
@@ -3478,6 +3657,17 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
       setAiChatApplying(false);
       setAiChatThinking(null);
     }
+  };
+
+  const handleFixEmailWritingQuality = (policyId?: string) => {
+    const items = policyId
+      ? (emailQualityProof?.items || []).filter((item) => item.id === policyId)
+      : (emailQualityProof?.items || []).filter((item) => !item.present);
+    const prompt = emailWritingQualityFixPrompt(
+      items.length ? items : emailQualityProof?.items || [],
+    );
+    setAiChatOpen(true);
+    void handleApplyEmailAiChat(prompt);
   };
 
   // Handle opening contacts modal
@@ -4748,6 +4938,14 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
 
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-slate-100 overscroll-contain" style={{ WebkitOverflowScrolling: 'touch' }}>
             <div className="absolute right-3 top-3 z-10 flex items-center gap-2 md:right-4">
+              {String(newMessage || '').trim() ? (
+                <EmailWritingQualityBar
+                  proof={emailQualityProof}
+                  checking={emailQualityChecking}
+                  disabled={aiChatApplying || composeAiTypewriting || isSending}
+                  onFix={handleFixEmailWritingQuality}
+                />
+              ) : null}
               <button
                 type="button"
                 className="inline-flex items-center gap-2 bg-transparent text-black hover:opacity-70 disabled:opacity-50"
@@ -4892,30 +5090,51 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
                 </div>
               )}
 
+              <style>{COMPOSE_AI_RAINBOW_STYLE}</style>
               <ComposeBodyWithSignature
                 afterSignature={
                   <ComposeAttachmentPreviews files={attachments} onRemove={removeAttachment} />
                 }
               >
-              <div className="relative">
+              <div
+                className={`relative ${composeAiTypewriting ? 'compose-ai-typewriting' : ''}`}
+                dir={newMessageIsRTL ? 'rtl' : 'auto'}
+              >
               <textarea
-                placeholder={newMessage.trim() || isLoadingAI ? '' : 'Type your message...'}
+                ref={composeTextareaRef}
+                placeholder={newMessage.trim() || isLoadingAI || composeAiTypewriting ? '' : 'Type your message...'}
                 value={newMessage}
                 onChange={(e) => {
                   cancelComposeAiTypewrite();
-                  setNewMessage(e.target.value);
-                  // Dynamically detect Hebrew as user types
-                  setNewMessageIsRTL(containsHebrew(e.target.value));
+                  const value = e.target.value;
+                  setNewMessage(value);
+                  const lines = value.split(/\n/);
+                  let sample = '';
+                  for (let i = lines.length - 1; i >= 0; i -= 1) {
+                    if (lines[i].trim()) {
+                      sample = lines[i];
+                      break;
+                    }
+                  }
+                  const hebrew = (sample.match(/[\u0590-\u05FF]/g) || []).length;
+                  const latin = (sample.match(/[A-Za-z]/g) || []).length;
+                  if (hebrew > 0 || latin > 0) {
+                    setNewMessageIsRTL(hebrew > 0 && hebrew >= latin);
+                  }
                 }}
-                dir={newMessageIsRTL ? 'rtl' : 'ltr'}
+                dir={newMessageIsRTL ? 'rtl' : 'auto'}
+                lang={newMessageIsRTL ? 'he' : undefined}
                 style={{
-                  textAlign: newMessageIsRTL ? 'right' : 'left',
-                  direction: newMessageIsRTL ? 'rtl' : 'ltr'
+                  unicodeBidi: 'plaintext',
+                  direction: newMessageIsRTL ? 'rtl' : undefined,
+                  textAlign: newMessageIsRTL ? 'right' : undefined,
                 }}
-                className="w-full min-h-[280px] overflow-hidden px-4 py-3 resize-none"
+                className={`compose-ai-typewriting-plain w-full min-h-[280px] overflow-hidden px-4 py-3 resize-none ${
+                  newMessageIsRTL ? 'text-right' : ''
+                }`}
               />
               <ComposeAiEmptyPrompt
-                visible={!newMessage.trim() && !isLoadingAI}
+                visible={!newMessage.trim() && !isLoadingAI && !composeAiTypewriting}
                 loading={isLoadingAI && !newMessage.trim()}
                 disabled={isLoadingAI || !selectedContact}
                 onClick={handleAISuggestions}
@@ -5507,6 +5726,31 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
         onClose={() => setShowEmailSentModal(false)}
         recipient={selectedContact?.email}
       />
+      {emailAiSelectionPinOffer && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="pointer-events-auto fixed z-[10070]"
+              style={{ top: emailAiSelectionPinOffer.top, left: emailAiSelectionPinOffer.left }}
+            >
+              <button
+                type="button"
+                className="inline-flex items-center gap-1.5 rounded-full border border-violet-200 bg-white px-3 py-1.5 text-xs font-semibold text-violet-800 shadow-lg transition hover:bg-violet-50"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={() => {
+                  pinComposeSelectionForAi(emailAiSelectionPinOffer);
+                }}
+                title="Highlight this section for AI chat"
+              >
+                <SparklesIcon className="h-4 w-4 text-violet-600" />
+                Highlight for AI
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
       <ContractAiReviewPanel
         isOpen={aiChatOpen}
         onClose={() => setAiChatOpen(false)}
@@ -5525,12 +5769,16 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
           </span>
         }
         subtitle=""
-        placeholder="e.g. Make this shorter, or write a follow-up asking if they reviewed the offer…"
+        placeholder="Ask to rewrite, shorten, or add a link…"
         conversationOnly
+        flushPanel
+        linkInsertTarget="email"
         leadId={resolveLeadIdForComposeAi(selectedContact)?.leadId ?? null}
         isLegacy={resolveLeadIdForComposeAi(selectedContact)?.isLegacy}
         quickActions={EMAIL_AI_QUICK_ACTIONS}
         onQuickAction={(prompt) => void handleApplyEmailAiChat(prompt)}
+        selectionScopeText={emailAiScopeSelection?.text || null}
+        onClearSelectionScope={clearEmailAiSelectionScope}
       />
     </div>
   );

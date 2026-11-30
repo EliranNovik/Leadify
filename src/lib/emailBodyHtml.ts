@@ -82,6 +82,73 @@ export function htmlToPlainEmail(html: string): string {
     .trim();
 }
 
+/**
+ * HTML compose body → draft text that keeps hyperlinks as markdown / bare URLs
+ * so AI edits and the typewriter can round-trip them back to clickable anchors.
+ * Contract preview cards collapse to their signing URL (CRM rebuilds the card).
+ */
+export function htmlToEmailDraftText(html: string): string {
+  let source = String(html || '').replace(/\r\n/g, '\n');
+  if (!source.trim()) return '';
+
+  // Contract / agreement preview cards → one bare URL (never title + CTA leftovers)
+  const seenPreviewUrls = new Set<string>();
+  source = source.replace(
+    /<(?:div|table)\b[^>]*\bdata-contract-preview\b[^>]*>[\s\S]*?<\/(?:div|table)>/gi,
+    (block) => {
+      const href =
+        block.match(/\bdata-href=["']([^"']+)["']/i)?.[1] ||
+        block.match(/\bhref=["'](https?:\/\/[^"']+)["']/i)?.[1] ||
+        '';
+      const url = String(href || '')
+        .trim()
+        .replace(/&amp;/g, '&');
+      if (!url) return '\n\n';
+      const key = url.toLowerCase();
+      if (seenPreviewUrls.has(key)) return '\n\n';
+      seenPreviewUrls.add(key);
+      return `\n\n${url}\n\n`;
+    },
+  );
+
+  // Anchors → [label](url) (or bare url when label is empty / same as href)
+  source = source.replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, inner) => {
+    const url = String(href || '')
+      .trim()
+      .replace(/&amp;/g, '&');
+    const label = String(inner || '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!url) return label;
+    if (!label || label === url) return url;
+    // Escape brackets in label so markdown stays stable
+    const safeLabel = label.replace(/\[/g, '(').replace(/\]/g, ')');
+    return `[${safeLabel}](${url})`;
+  });
+
+  // Bold → **text** so AI / typewriter keep section titles
+  source = source.replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, _tag, inner) => {
+    const text = String(inner || '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return text ? `**${text}**` : '';
+  });
+
+  return htmlToPlainEmail(source);
+}
+
 export function isComposeBodyEmpty(html: string): boolean {
   return !htmlToPlainEmail(html);
 }
@@ -103,6 +170,8 @@ function stashHtmlBlocks(text: string): { text: string; blocks: string[] } {
   };
   const next = tables.text
     .replace(/@@EMAILBLOCK(\d+)@@/g, '\n\n@@EMAILBLOCK$1@@\n\n')
+    // TipTap contract cards are <div data-contract-preview>, not tables.
+    .replace(/<div\b[^>]*\bdata-contract-preview\b[^>]*>[\s\S]*?<\/div>/gi, (m) => stash(m))
     .replace(/<a\s+[^>]*>[\s\S]*?<\/a>/gi, (m) => stash(m));
   return { text: next, blocks };
 }
@@ -157,6 +226,68 @@ export function formatPlainEmailParagraphs(text: string): string {
   return restoreHtmlBlocks(next.replace(/\n{3,}/g, '\n\n').trim(), stashed.blocks);
 }
 
+const COMPOSE_AI_RAINBOW_CLASS = 'compose-ai-rainbow-text';
+
+/** Strip ephemeral AI typewriter rainbow wrappers before send / finalize. */
+export function stripComposeAiRainbowHtml(html: string): string {
+  return String(html || '').replace(
+    new RegExp(`<span\\b[^>]*\\b${COMPOSE_AI_RAINBOW_CLASS}\\b[^>]*>([\\s\\S]*?)<\\/span>`, 'gi'),
+    '$1',
+  );
+}
+
+function wrapEditorHtmlInRainbow(html: string): string {
+  return String(html || '').replace(
+    /<p(\b[^>]*)>([\s\S]*?)<\/p>/gi,
+    `<p$1><span class="${COMPOSE_AI_RAINBOW_CLASS}">$2</span></p>`,
+  );
+}
+
+function isMidParagraphSplit(source: string, typingFrom: number): boolean {
+  if (typingFrom <= 0 || typingFrom >= source.length) return false;
+  const before = source.slice(0, typingFrom);
+  if (!before.trim()) return false;
+  // Paragraph breaks are blank lines; a single trailing \n is still mid-flow for soft breaks.
+  return !/\n\s*\n\s*$/.test(before);
+}
+
+/**
+ * Like plainTextToEditorHtml, but wraps characters from `typingFrom` onward in
+ * `.compose-ai-rainbow-text` so only the AI-changed suffix animates.
+ * Always goes through plainTextToEditorHtml so anchors / markdown links render as
+ * real hyperlinks instead of streamed `&lt;a href=…&gt;` text.
+ */
+export function plainTextToEditorHtmlWithTypingRange(text: string, typingFrom: number): string {
+  const source = String(text || '').replace(/\r\n/g, '\n');
+  if (!source.trim()) return '';
+  if (/<(p|div|ul|ol|h[1-6])\b/i.test(source) && !/<a\s+[^>]*href=/i.test(source)) {
+    return stripComposeAiRainbowHtml(source);
+  }
+
+  const from = Math.max(0, Math.min(Math.floor(typingFrom), source.length));
+  if (from <= 0) {
+    return wrapEditorHtmlInRainbow(plainTextToEditorHtml(source));
+  }
+
+  const before = source.slice(0, from);
+  const after = source.slice(from);
+  if (!after.trim()) return plainTextToEditorHtml(before);
+
+  const beforeHtml = plainTextToEditorHtml(before);
+  const afterHtml = wrapEditorHtmlInRainbow(plainTextToEditorHtml(after));
+  if (!beforeHtml) return afterHtml;
+  if (!afterHtml) return beforeHtml;
+
+  if (isMidParagraphSplit(source, from)) {
+    // Join mid-paragraph so the rainbow continues inside the same <p>.
+    return (
+      beforeHtml.replace(/<\/p>\s*$/i, '') +
+      afterHtml.replace(/^<p\b[^>]*>/i, '')
+    );
+  }
+  return `${beforeHtml}${afterHtml}`;
+}
+
 /** Plain email text (and mixed anchors/tables) → TipTap paragraph HTML. */
 export function plainTextToEditorHtml(text: string): string {
   const source = String(text || '').replace(/\r\n/g, '\n');
@@ -179,13 +310,15 @@ export function plainTextToEditorHtml(text: string): string {
         .replace(/@@EMAILBLOCK(\d+)@@/g, (_m, n) => `@@KEEP${n}@@`)
         .split('\n')
         .filter((line) => !/^\s*<\/(?:td|tr|th|table)>\s*$/i.test(line))
-        .map((line) => escapeHtml(line))
+        // Linkify bare https/mailto, then apply **bold** section titles.
+        .map((line) => applyInlineMarkdownBold(escapeAndLinkify(line)))
         .join('<br>')
         .replace(/@@KEEP(\d+)@@/g, (_m, n) => {
           const block = stashed.blocks[Number(n)] || '';
           return /data-contract-preview/i.test(block) ? toContractLinkPreviewEditorHtml(block) : block;
         });
-      return `<p>${withBreaks}</p>`;
+      // dir=auto so Hebrew/English paragraphs place punctuation correctly
+      return `<p dir="auto">${withBreaks}</p>`;
     })
     .join('');
 }
@@ -295,6 +428,13 @@ function escapeAndLinkify(plain: string): string {
     .join('');
 }
 
+/** After escaping, turn markdown **bold** (and [[B]]…[[/B]]) into <strong>. */
+function applyInlineMarkdownBold(escapedOrHtml: string): string {
+  return String(escapedOrHtml || '')
+    .replace(/\[\[B\]\]([\s\S]*?)\[\[\/B\]\]/gi, '<strong>$1</strong>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+}
+
 function linkifyUrlsOutsideTags(html: string): string {
   if (!/\bhttps?:\/\//i.test(html) && !/\bmailto:/i.test(html)) return html;
   return html
@@ -324,7 +464,7 @@ function linesToOutlookDivs(htmlWithNewlines: string): string {
 export function convertBodyToHtml(text: string, options?: ConvertBodyToHtmlOptions): string {
   if (!text) return '';
 
-  let content = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let content = stripComposeAiRainbowHtml(String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
   const { body, signature } = peelSignatureHtml(content);
   content = applyContractLinkPreviewHtml(body);
   content = unwrapExistingOutlookWrapper(content);
@@ -352,13 +492,13 @@ export function convertBodyToHtml(text: string, options?: ConvertBodyToHtmlOptio
   const hasParagraphHtml = /<p\b/i.test(withoutAnchors);
 
   if (!hasOtherHtml) {
-    content = withProtectedAnchors(content, escapeAndLinkify);
+    content = withProtectedAnchors(content, (chunk) => applyInlineMarkdownBold(escapeAndLinkify(chunk)));
   } else if (hasParagraphHtml && !hasHeavyHtml) {
     content = content
       .replace(/<\/p>\s*<p\b[^>]*>/gi, '\n\n')
       .replace(/<\/?p\b[^>]*>/gi, '')
       .replace(/<br\s*\/?>/gi, '\n');
-    content = withProtectedAnchors(content, linkifyUrlsOutsideTags);
+    content = withProtectedAnchors(content, (chunk) => applyInlineMarkdownBold(linkifyUrlsOutsideTags(chunk)));
   } else if (hasHeavyHtml) {
     content = withProtectedAnchors(content, linkifyUrlsOutsideTags);
     return finish(wrap(content));
