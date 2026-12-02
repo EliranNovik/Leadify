@@ -22,6 +22,7 @@ import { parseChatSummary } from '../lib/rmqAiV1/chatSummary';
 import { reviewMemoryUse, type MemoryUseReview } from '../lib/rmqAiV1/memoryCheck';
 import { GradientSummaryCard, REPORT_SUMMARY_GRADIENTS } from '../components/reports/GradientSummaryCard';
 import {
+  adminInsertUserMemory,
   currentRmqAiVersions,
   deleteChatGuide,
   deleteKnowledgeFile,
@@ -30,10 +31,13 @@ import {
   ingestKnowledgeText,
   replaceKnowledgeText,
   knowledgeNeedsReview,
+  listAdminUserMemories,
   listChatGuides,
   listFirmLessonCandidates,
   loadLessonChatEvidence,
   listKnowledgeFiles,
+  preferenceCandidatesFromChatMessages,
+  recentUserAsksFromChatMessages,
   promoteKnowledgeToFirm,
   reviewFirmLesson,
   RMQ_AI_EVAL_CASES,
@@ -45,6 +49,7 @@ import {
   type ChatGuideRow,
   type KnowledgeFileRow,
   type LessonChatEvidence,
+  type UserMemoryCategory,
 } from '../lib/rmqAiV1';
 
 type FeedbackPerson = {
@@ -184,8 +189,7 @@ function learningHealthFor(row: {
 }): LearningHealth {
   const tested = row.followed + row.missed;
   if (row.prefs === 0) {
-    if (row.chats >= 5) return 'broken';
-    if (row.chats >= 1) return 'weak';
+    // Chats without a stated preference are "not learning yet", not a broken pipeline.
     return 'new';
   }
   if (row.missed > row.followed && row.missed >= 1) return 'broken';
@@ -262,6 +266,13 @@ function employeeName(user: EmployeeUser): string {
 function employeePhoto(user: EmployeeUser): string | null {
   const employee = employeeRecord(user);
   return resolveEmployeePhotoUrl(employee?.photo_url, employee?.photo);
+}
+
+function isMostlyHebrew(text: string): boolean {
+  const hebrew = (text.match(/[\u0590-\u05FF]/g) || []).length;
+  if (hebrew === 0) return false;
+  const latin = (text.match(/[A-Za-z]/g) || []).length;
+  return hebrew >= Math.max(3, latin);
 }
 
 function formatFeedbackWhen(iso: string | null): string {
@@ -402,6 +413,13 @@ export default function RmqAiControlPage() {
   const [qualityProblems, setQualityProblems] = useState<Array<{ name: string; count: number }>>([]);
   const [qualityRecent, setQualityRecent] = useState<Array<{ name: string; at: string }>>([]);
   const [remembered, setRemembered] = useState<RememberedRow[]>([]);
+  const [rememberedLoadError, setRememberedLoadError] = useState<string | null>(null);
+  const [memoryVisibilityHint, setMemoryVisibilityHint] = useState<string | null>(null);
+  const [detectedPrefs, setDetectedPrefs] = useState<
+    Array<{ userId: string; fact: string; category: UserMemoryCategory; at: string | null }>
+  >([]);
+  const [recentAsksByUser, setRecentAsksByUser] = useState<Record<string, string[]>>({});
+  const [backfillBusyUserId, setBackfillBusyUserId] = useState<string | null>(null);
   const [learningExpandUserId, setLearningExpandUserId] = useState<string | null>(null);
   const [guides, setGuides] = useState<ChatGuideRow[]>([]);
   const [guideCategory, setGuideCategory] = useState<ChatGuideCategory>('rule');
@@ -465,15 +483,14 @@ export default function RmqAiControlPage() {
     );
     setQualityRecent(recent);
 
-    const memoryRows = await supabase
-      .from('ai_user_memory')
-      .select(
-        'id, user_id, fact, category, source_type, evidence_count, durability, expires_at, updated_at, created_at',
-      )
-      .eq('active', true)
-      .order('updated_at', { ascending: false })
-      .limit(400);
-    const memoryData = (memoryRows.data || []).filter((row) => {
+    const memoryLoad = await listAdminUserMemories(400);
+    if (memoryLoad.error && memoryLoad.rows.length === 0) {
+      console.error('[RmqAiControl] ai_user_memory load failed:', memoryLoad.error);
+      setRememberedLoadError(memoryLoad.error);
+    } else {
+      setRememberedLoadError(memoryLoad.error);
+    }
+    const memoryData = memoryLoad.rows.filter((row) => {
       const fact = String(row.fact || '').trim();
       if (!fact || fact.startsWith('Recent work:')) return false;
       if (typeof row.expires_at === 'string' && Date.parse(row.expires_at) <= Date.now()) return false;
@@ -561,15 +578,31 @@ export default function RmqAiControlPage() {
     if (chats.error) {
       setUsageChats([]);
       setUsageBlocked(true);
+      setDetectedPrefs([]);
+      setRecentAsksByUser({});
+      setMemoryVisibilityHint(null);
       return;
     }
     const rows = (chats.data || []) as UsageChat[];
     setUsageBlocked(false);
     setUsageChats(rows);
     const ids = [...new Set(rows.map((row) => row.user_id).filter((id): id is string => Boolean(id)))];
+    const chatUserCount = ids.length;
+    const memoryUserCount = memoryUserIds.length;
+    if (chatUserCount >= 2 && memoryUserCount <= 1) {
+      setMemoryVisibilityHint(
+        memoryLoad.via === 'rpc'
+          ? `Chats are visible for ${chatUserCount} employees but only ${memoryUserCount} have saved preferences. Ordinary CRM questions do not create prefs — only clear style/language/workflow lines (or tool saves) do.`
+          : `Chats are visible for ${chatUserCount} employees but preferences only for ${memoryUserCount}. Run sql/2026-12-01_ai_user_memory_superuser_read_fix.sql so admins can read every employee’s prefs.`,
+      );
+    } else {
+      setMemoryVisibilityHint(null);
+    }
     if (ids.length === 0) {
       setUsageNames({});
       setUsagePhotos({});
+      setDetectedPrefs([]);
+      setRecentAsksByUser({});
       return;
     }
     const { data: users } = await supabase.from('users').select(EMPLOYEE_PROFILE_SELECT).in('auth_id', ids);
@@ -584,6 +617,51 @@ export default function RmqAiControlPage() {
     }
     setUsageNames(names);
     setUsagePhotos(photos);
+
+    const missingPrefUserIds = ids.filter((id) => !memoryUserIds.includes(id)).slice(0, 40);
+    if (missingPrefUserIds.length === 0) {
+      setDetectedPrefs([]);
+      setRecentAsksByUser({});
+      return;
+    }
+    const scan = await supabase
+      .from('ai_chat_history')
+      .select('user_id, updated_at, messages')
+      .in('user_id', missingPrefUserIds)
+      .eq('is_archived', false)
+      .order('updated_at', { ascending: false })
+      .limit(250);
+    const found: Array<{ userId: string; fact: string; category: UserMemoryCategory; at: string | null }> = [];
+    const seen = new Set<string>();
+    const asksByUser: Record<string, string[]> = {};
+    for (const row of scan.data || []) {
+      const userId = String(row.user_id || '');
+      if (!userId) continue;
+      const messages = (Array.isArray(row.messages) ? row.messages : []) as Array<{
+        role?: string;
+        content?: unknown;
+        promptContent?: unknown;
+        tool_calls?: Array<{ function?: { name?: string; arguments?: string }; name?: string; arguments?: string }>;
+      }>;
+      if (!asksByUser[userId] || asksByUser[userId].length < 6) {
+        const existing = asksByUser[userId] || [];
+        const more = recentUserAsksFromChatMessages(messages, 6 - existing.length);
+        asksByUser[userId] = [...existing, ...more].slice(0, 6);
+      }
+      for (const item of preferenceCandidatesFromChatMessages(messages)) {
+        const key = `${userId}::${item.fact.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        found.push({
+          userId,
+          fact: item.fact,
+          category: item.category,
+          at: typeof row.updated_at === 'string' ? row.updated_at : null,
+        });
+      }
+    }
+    setDetectedPrefs(found);
+    setRecentAsksByUser(asksByUser);
   }, []);
 
   useEffect(() => {
@@ -615,6 +693,27 @@ export default function RmqAiControlPage() {
       return true;
     });
   }, [remembered, filterEmployee, learningExpandUserId, filterFrom, filterTo]);
+  const filteredDetectedPrefs = useMemo(() => {
+    return detectedPrefs.filter((row) => {
+      if (filterEmployee && row.userId !== filterEmployee) return false;
+      if (learningExpandUserId && row.userId !== learningExpandUserId) return false;
+      const day = (row.at || '').slice(0, 10);
+      if (filterFrom && (!day || day < filterFrom)) return false;
+      if (filterTo && (!day || day > filterTo)) return false;
+      return true;
+    });
+  }, [detectedPrefs, filterEmployee, learningExpandUserId, filterFrom, filterTo]);
+  const detectedCountByUser = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of detectedPrefs) {
+      if (filterEmployee && row.userId !== filterEmployee) continue;
+      const day = (row.at || '').slice(0, 10);
+      if (filterFrom && (!day || day < filterFrom)) continue;
+      if (filterTo && (!day || day > filterTo)) continue;
+      counts.set(row.userId, (counts.get(row.userId) || 0) + 1);
+    }
+    return counts;
+  }, [detectedPrefs, filterEmployee, filterFrom, filterTo]);
   const filteredUsageChats = useMemo(() => {
     return usageChats.filter((row) => {
       if (filterEmployee && String(row.user_id || '') !== filterEmployee) return false;
@@ -763,6 +862,29 @@ export default function RmqAiControlPage() {
     () => usagePurpose(filteredUsageChats, filterTopic),
     [filteredUsageChats, filterTopic],
   );
+
+  const saveDetectedPrefsForUser = async (userId: string) => {
+    const items = detectedPrefs.filter((row) => row.userId === userId);
+    if (items.length === 0) return;
+    setBackfillBusyUserId(userId);
+    let saved = 0;
+    for (const item of items) {
+      const id = await adminInsertUserMemory({
+        userId: item.userId,
+        fact: item.fact,
+        category: item.category,
+        sourceType: 'admin_chat_backfill',
+      });
+      if (id) saved += 1;
+    }
+    setBackfillBusyUserId(null);
+    if (saved === 0) {
+      toast.error('Could not save detected preferences. Run sql/2026-12-01_ai_user_memory_superuser_read_fix.sql');
+      return;
+    }
+    toast.success(`Saved ${saved} preference${saved === 1 ? '' : 's'} from chats`);
+    await refresh();
+  };
 
   const openKnowledgeDraft = () => {
     setTab('knowledge');
@@ -1107,15 +1229,27 @@ export default function RmqAiControlPage() {
               </p>
             </div>
           </div>
+          {rememberedLoadError ? (
+            <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              Preferences could not be loaded: {rememberedLoadError}
+            </p>
+          ) : null}
+          {memoryVisibilityHint ? (
+            <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              {memoryVisibilityHint}
+            </p>
+          ) : null}
           {learningByEmployee.length === 0 ? (
             <p className="mt-4 text-sm text-gray-500">
-              No AI chats or saved preferences for this filter. Run sql/2026-11-25_ai_user_memory_superuser_read.sql if memories are missing.
+              No AI chats or saved preferences for this filter. Run sql/2026-12-01_ai_user_memory_superuser_read_fix.sql if memories are missing for other employees.
             </p>
           ) : (
             <ul className="mt-4 divide-y divide-gray-200">
               {learningByEmployee.map((row) => {
                 const open = learningExpandUserId === row.userId;
                 const applyDenom = row.followed + row.missed;
+                const detectedForRow = detectedCountByUser.get(row.userId) || 0;
+                const rowDetected = filteredDetectedPrefs.filter((item) => item.userId === row.userId);
                 return (
                   <li key={row.userId}>
                     <button
@@ -1141,6 +1275,7 @@ export default function RmqAiControlPage() {
                           {row.followed} followed · {row.missed} missed
                           {applyDenom > 0 ? ` · ${pct(row.followed / applyDenom)} apply` : ''}
                           {row.chats > 0 ? ` · ${row.chats} chats` : ''}
+                          {detectedForRow > 0 ? ` · ${detectedForRow} found in chats` : ''}
                           {row.lastLearned ? ` · last ${formatFeedbackWhen(row.lastLearned)}` : ''}
                         </p>
                       </div>
@@ -1150,18 +1285,46 @@ export default function RmqAiControlPage() {
                     </button>
                     {open ? (
                       <div className="mb-3 ml-11 rounded-xl border border-gray-100 bg-gray-50 px-3 py-2">
-                        {filteredRemembered.length === 0 ? (
-                          <p className="text-xs text-gray-500">
-                            {row.prefs === 0
-                              ? 'No preferences saved yet for this employee. Auto-learn runs after each chat turn when they state a lasting preference.'
-                              : 'No preference rows match the current date filter.'}
-                          </p>
+                        {filteredRemembered.length === 0 && rowDetected.length === 0 ? (
+                          <div className="space-y-2">
+                            <p className="text-xs text-gray-500">
+                              {row.prefs === 0
+                                ? 'No lasting preferences on file for this employee yet. Auto-learn only saves clear style/language/workflow preferences (and tool saves). Ordinary CRM questions do not create prefs.'
+                                : 'No preference rows match the current date filter.'}
+                            </p>
+                            {(recentAsksByUser[row.userId] || []).length > 0 ? (
+                              <div>
+                                <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+                                  Recent asks from chats
+                                </p>
+                                <ul className="mt-1 space-y-1">
+                                  {(recentAsksByUser[row.userId] || []).map((ask) => {
+                                    const rtl = isMostlyHebrew(ask);
+                                    return (
+                                      <li
+                                        key={ask}
+                                        dir={rtl ? 'rtl' : 'ltr'}
+                                        className={`text-xs leading-relaxed text-gray-600 ${rtl ? 'text-right' : ''}`}
+                                      >
+                                        {rtl ? `״${ask}״` : `“${ask}”`}
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            ) : null}
+                          </div>
                         ) : (
                           <ul className="divide-y divide-gray-200">
                             {filteredRemembered.map((fact) => (
                               <li key={fact.id} className="py-2">
                                 <div className="flex items-start justify-between gap-3">
-                                  <p className="text-sm leading-relaxed text-gray-900">{fact.fact}</p>
+                                  <p
+                                    dir={isMostlyHebrew(fact.fact) ? 'rtl' : 'ltr'}
+                                    className={`text-sm leading-relaxed text-gray-900 ${isMostlyHebrew(fact.fact) ? 'text-right' : ''}`}
+                                  >
+                                    {fact.fact}
+                                  </p>
                                   <span
                                     className={`shrink-0 text-xs font-semibold ${memoryStatusClass(fact.review.status)}`}
                                   >
@@ -1176,8 +1339,45 @@ export default function RmqAiControlPage() {
                                 <p className="mt-1 text-xs leading-relaxed text-gray-500">{fact.review.note}</p>
                               </li>
                             ))}
+                            {rowDetected.map((fact) => (
+                              <li key={`detected-${fact.userId}-${fact.fact}`} className="py-2">
+                                <div className="flex items-start justify-between gap-3">
+                                  <p
+                                    dir={isMostlyHebrew(fact.fact) ? 'rtl' : 'ltr'}
+                                    className={`text-sm leading-relaxed text-gray-900 ${isMostlyHebrew(fact.fact) ? 'text-right' : ''}`}
+                                  >
+                                    {fact.fact}
+                                  </p>
+                                  <span className="shrink-0 text-xs font-semibold text-amber-600">In chats</span>
+                                </div>
+                                <p className="mt-1 text-xs text-gray-400">
+                                  Detected from chat · {fact.category}
+                                  {formatFeedbackWhen(fact.at) ? ` · ${formatFeedbackWhen(fact.at)}` : ''}
+                                </p>
+                                <p className="mt-1 text-xs leading-relaxed text-gray-500">
+                                  Not saved to preferences yet — use Save detected prefs below.
+                                </p>
+                              </li>
+                            ))}
                           </ul>
                         )}
+                        {rowDetected.length > 0 ? (
+                          <div className="mt-2 flex justify-end">
+                            <button
+                              type="button"
+                              className="btn btn-sm rounded-full border-0 bg-[#4218CC] text-white hover:bg-[#3512a8]"
+                              disabled={backfillBusyUserId === row.userId}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void saveDetectedPrefsForUser(row.userId);
+                              }}
+                            >
+                              {backfillBusyUserId === row.userId
+                                ? 'Saving…'
+                                : `Save ${rowDetected.length} detected pref${rowDetected.length === 1 ? '' : 's'}`}
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                   </li>
@@ -1192,11 +1392,20 @@ export default function RmqAiControlPage() {
             Each line is checked against later chats: whether it was sent, whether a reply followed it, or whether a draft ignored it.
             {learningExpandUserId ? ' Showing the employee selected above.' : ''}
           </p>
+          {memoryVisibilityHint ? (
+            <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              {memoryVisibilityHint}
+            </p>
+          ) : null}
           {filteredRemembered.length === 0 ? (
             <p className="mt-4 text-sm text-gray-500">
-              {remembered.length === 0
-                ? 'Nothing saved yet. Run sql/2026-11-25_ai_user_memory_superuser_read.sql to see every employee.'
-                : 'No remembered text for this employee and these dates.'}
+              {rememberedLoadError
+                ? rememberedLoadError
+                : remembered.length === 0
+                  ? 'Nothing saved yet (or not visible). Run sql/2026-12-01_ai_user_memory_superuser_read_fix.sql so superusers can see every employee.'
+                  : filteredDetectedPrefs.length > 0
+                    ? `No saved prefs for this filter, but ${filteredDetectedPrefs.length} preference-like line${filteredDetectedPrefs.length === 1 ? '' : 's'} found in chats. Open the employee row above and click Save detected prefs.`
+                    : 'No remembered text for this employee and these dates.'}
             </p>
           ) : (
             <ul className="mt-3 divide-y divide-gray-200">
@@ -1205,7 +1414,12 @@ export default function RmqAiControlPage() {
                   <EmployeeAvatar name={row.name} photo={row.photo} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start justify-between gap-3">
-                      <p className="text-sm leading-relaxed text-gray-900">{row.fact}</p>
+                      <p
+                        dir={isMostlyHebrew(row.fact) ? 'rtl' : 'ltr'}
+                        className={`text-sm leading-relaxed text-gray-900 ${isMostlyHebrew(row.fact) ? 'text-right' : ''}`}
+                      >
+                        {row.fact}
+                      </p>
                       <span className={`shrink-0 text-sm font-semibold ${memoryStatusClass(row.review.status)}`}>
                         {memoryStatusLabel(row.review.status)}
                       </span>

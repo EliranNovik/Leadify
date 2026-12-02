@@ -16,6 +16,8 @@ import {
   insertLeadExpense,
   updateLeadExpense,
   deleteLeadExpense,
+  leadExpenseGrossAmount,
+  leadExpenseVatAmount,
   type LeadExpensePaidBy,
 } from './leadExpenses';
 import {
@@ -104,6 +106,63 @@ export function canEditFinanceExpenseKind(
   return true;
 }
 
+/** Kinds that expose a paid flag in create/edit and the expenses table. */
+export function financeExpenseKindSupportsPaid(kind: FinanceExpenseKind): boolean {
+  return kind === 'office' || kind === 'loan' || kind === 'paid_by_office';
+}
+
+export type FinanceExpensePaymentMethod = 'credit_card' | 'bank_transfer' | 'cash';
+
+export const FINANCE_EXPENSE_PAYMENT_METHODS: FinanceExpensePaymentMethod[] = [
+  'credit_card',
+  'bank_transfer',
+  'cash',
+];
+
+export const FINANCE_EXPENSE_PAYMENT_METHOD_LABEL: Record<FinanceExpensePaymentMethod, string> = {
+  credit_card: 'Credit card',
+  bank_transfer: 'Bank transfer',
+  cash: 'Cash',
+};
+
+export function normalizeFinanceExpensePaymentMethod(
+  value: unknown,
+): FinanceExpensePaymentMethod | null {
+  const raw = String(value || '').trim();
+  if (raw === 'credit_card' || raw === 'bank_transfer' || raw === 'cash') return raw;
+  return null;
+}
+
+export async function updateFinanceExpensePaid(
+  row: FinanceExpenseEntryRow,
+  input: {
+    paid: boolean;
+    /** Pass explicitly to set/clear; omit to leave the stored method unchanged when paid. */
+    paymentMethod?: FinanceExpensePaymentMethod | null;
+  },
+): Promise<void> {
+  if (!financeExpenseKindSupportsPaid(row.kind)) {
+    throw new Error('This expense type does not support paid status');
+  }
+  const paid = Boolean(input.paid);
+  const paidAt = paid ? new Date().toISOString().slice(0, 10) : null;
+  const patch: Record<string, unknown> = { paid };
+  if (row.kind === 'office') patch.paid_at = paidAt;
+  if (!paid) {
+    patch.payment_method = null;
+  } else if (Object.prototype.hasOwnProperty.call(input, 'paymentMethod')) {
+    patch.payment_method = normalizeFinanceExpensePaymentMethod(input.paymentMethod);
+  }
+  const table =
+    row.kind === 'office'
+      ? 'office_expenses'
+      : row.kind === 'loan'
+        ? 'loan_payment_expense'
+        : 'paid_by_office_expense';
+  const { error } = await supabase.from(table).update(patch).eq('id', row.destination_id);
+  if (error) throw error;
+}
+
 export type FinanceExpenseEntryRow = {
   id: number;
   listKey: string;
@@ -113,6 +172,12 @@ export type FinanceExpenseEntryRow = {
   destination_id: string;
   expense_date: string | null;
   amount: number;
+  /** Lead / office expenses — other kinds stay false. */
+  include_vat: boolean;
+  /** Office / loan / paid-by-office expenses — other kinds stay false. */
+  paid: boolean;
+  /** How paid was settled; only for office / loan / paid-by-office when paid. */
+  payment_method: FinanceExpensePaymentMethod | null;
   currency_code: string | null;
   firm_id: string | null;
   new_lead_id: string | null;
@@ -126,6 +191,28 @@ export type FinanceExpenseEntryRow = {
   created_by_photo: string | null;
   documents: FinanceExpenseDocumentRow[];
 };
+
+/** VAT portion only when the row is marked include_vat (lead / office); otherwise 0. */
+export function financeExpenseVatAmount(row: FinanceExpenseEntryRow): number {
+  if ((row.kind !== 'lead' && row.kind !== 'office') || !row.include_vat) return 0;
+  return leadExpenseVatAmount({
+    amount: row.amount,
+    include_vat: row.include_vat,
+    expense_date: row.expense_date,
+  });
+}
+
+/** Amount + VAT when the row is marked include_vat (lead / office); otherwise the stored amount. */
+export function financeExpenseAmountInclVat(row: FinanceExpenseEntryRow): number {
+  if ((row.kind !== 'lead' && row.kind !== 'office') || !row.include_vat) {
+    return Number(row.amount) || 0;
+  }
+  return leadExpenseGrossAmount({
+    amount: row.amount,
+    include_vat: row.include_vat,
+    expense_date: row.expense_date,
+  });
+}
 
 export type FinanceExpenseListFilters = {
   kind?: FinanceExpenseKind | '';
@@ -389,13 +476,16 @@ export type CreateOfficeFinanceExpenseInput = {
   description?: string | null;
   paid?: boolean;
   paidAt?: string | null;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
   expenseDate?: string | null;
+  includeVat?: boolean;
 };
 
 export async function createOfficeFinanceExpense(input: CreateOfficeFinanceExpenseInput) {
   const currency = (input.currencyCode || FIRM_MANAGEMENT_DEFAULT_CURRENCY).trim() || 'ILS';
   const paid = Boolean(input.paid);
   const paidAt = paid ? input.paidAt || new Date().toISOString().slice(0, 10) : null;
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
   const createdBy = await currentAuthUserId();
   const { data, error } = await supabase
     .from('office_expenses')
@@ -407,6 +497,8 @@ export async function createOfficeFinanceExpense(input: CreateOfficeFinanceExpen
       description: input.description?.trim() || null,
       paid,
       paid_at: paidAt,
+      payment_method: paymentMethod,
+      include_vat: Boolean(input.includeVat),
       created_by: createdBy,
     })
     .select('id')
@@ -688,6 +780,7 @@ export type CreateLoanFinanceExpenseInput = {
   amount: number;
   dueDate?: string | null;
   paid?: boolean;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
   notes?: string | null;
   confirmUpdate?: boolean;
 };
@@ -714,6 +807,7 @@ export async function createLoanFinanceExpense(input: CreateLoanFinanceExpenseIn
   const createdBy = await currentAuthUserId();
   const dueDate = input.dueDate?.trim() || null;
   const paid = Boolean(input.paid);
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
 
   if (existing) {
     if (!input.confirmUpdate) {
@@ -731,6 +825,7 @@ export async function createLoanFinanceExpense(input: CreateLoanFinanceExpenseIn
         amount_nis: input.amount,
         due_date: dueDate,
         paid,
+        payment_method: paymentMethod,
         notes: input.notes?.trim() || null,
       })
       .eq('id', existing.id);
@@ -756,6 +851,7 @@ export async function createLoanFinanceExpense(input: CreateLoanFinanceExpenseIn
       amount_nis: input.amount,
       due_date: dueDate,
       paid,
+      payment_method: paymentMethod,
       notes: input.notes?.trim() || null,
       created_by: createdBy,
     })
@@ -784,6 +880,7 @@ export type CreatePaidByOfficeFinanceExpenseInput = {
   expenseDate: string;
   description?: string | null;
   paid?: boolean;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
 };
 
 /** A case expense the office covered because the client did not pay. */
@@ -794,6 +891,8 @@ export async function createPaidByOfficeFinanceExpense(
   const createdBy = await currentAuthUserId();
   const newLeadId = input.identity.leadType === 'new' ? input.identity.newLeadId : null;
   const legacyLeadId = input.identity.leadType === 'legacy' ? input.identity.legacyLeadId : null;
+  const paid = Boolean(input.paid);
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
 
   const { data, error } = await supabase
     .from('paid_by_office_expense')
@@ -805,7 +904,8 @@ export async function createPaidByOfficeFinanceExpense(
       legacy_lead_id: legacyLeadId,
       lead_number: input.leadNumber?.trim() || null,
       description: input.description?.trim() || null,
-      paid: Boolean(input.paid),
+      paid,
+      payment_method: paymentMethod,
       created_by: createdBy,
     })
     .select('id')
@@ -913,6 +1013,7 @@ export type FinanceExpenseEditDetails = {
   includeVat: boolean;
   paid: boolean;
   paidAt: string | null;
+  paymentMethod: FinanceExpensePaymentMethod | null;
   leadSourceId: number | null;
   rentOfficeId: number | null;
   employeeId: number | null;
@@ -942,6 +1043,7 @@ export async function fetchFinanceExpenseEditDetails(
     includeVat: false,
     paid: false,
     paidAt: null,
+    paymentMethod: null,
     leadSourceId: null,
     rentOfficeId: null,
     employeeId: null,
@@ -1014,7 +1116,9 @@ export async function fetchFinanceExpenseEditDetails(
   } else if (row.kind === 'office') {
     const { data, error } = await supabase
       .from('office_expenses')
-      .select('amount, description, firm_id, currency, expense_type_id, paid, paid_at')
+      .select(
+        'amount, description, firm_id, currency, expense_type_id, paid, paid_at, payment_method, include_vat',
+      )
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1026,6 +1130,8 @@ export async function fetchFinanceExpenseEditDetails(
       base.expenseTypeId = data.expense_type_id != null ? String(data.expense_type_id) : null;
       base.paid = Boolean(data.paid);
       base.paidAt = data.paid_at ? String(data.paid_at).slice(0, 10) : null;
+      base.paymentMethod = normalizeFinanceExpensePaymentMethod(data.payment_method);
+      base.includeVat = Boolean(data.include_vat);
     }
   } else if (row.kind === 'marketing') {
     const { data, error } = await supabase
@@ -1066,7 +1172,7 @@ export async function fetchFinanceExpenseEditDetails(
   } else if (row.kind === 'loan') {
     const { data, error } = await supabase
       .from('loan_payment_expense')
-      .select('amount_nis, expense_month, loan_id, due_date, paid, notes')
+      .select('amount_nis, expense_month, loan_id, due_date, paid, payment_method, notes')
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1076,13 +1182,14 @@ export async function fetchFinanceExpenseEditDetails(
       base.loanId = data.loan_id != null ? String(data.loan_id) : null;
       base.dueDate = data.due_date ? String(data.due_date).slice(0, 10) : null;
       base.paid = Boolean(data.paid);
+      base.paymentMethod = normalizeFinanceExpensePaymentMethod(data.payment_method);
       base.notes = data.notes != null ? String(data.notes) : base.notes;
     }
   } else if (row.kind === 'paid_by_office') {
     const { data, error } = await supabase
       .from('paid_by_office_expense')
       .select(
-        'amount, currency, expense_date, description, paid, lead_number, new_lead_id, legacy_lead_id',
+        'amount, currency, expense_date, description, paid, payment_method, lead_number, new_lead_id, legacy_lead_id',
       )
       .eq('id', row.destination_id)
       .maybeSingle();
@@ -1093,6 +1200,7 @@ export async function fetchFinanceExpenseEditDetails(
       base.expenseDate = data.expense_date ? String(data.expense_date).slice(0, 10) : row.expense_date;
       base.notes = data.description != null ? String(data.description) : '';
       base.paid = Boolean(data.paid);
+      base.paymentMethod = normalizeFinanceExpensePaymentMethod(data.payment_method);
       base.newLeadId = data.new_lead_id != null ? String(data.new_lead_id) : row.new_lead_id;
       base.legacyLeadId = data.legacy_lead_id != null ? Number(data.legacy_lead_id) : row.legacy_lead_id;
       base.leadNumber = data.lead_number != null ? String(data.lead_number) : row.lead_number;
@@ -1120,6 +1228,7 @@ export async function updateFinanceExpense(input: {
   firmName?: string | null;
   paid?: boolean;
   paidAt?: string | null;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
   leadSourceId?: number | null;
   leadSourceName?: string | null;
   rentOfficeId?: number | null;
@@ -1227,6 +1336,7 @@ export async function updateFinanceExpense(input: {
     const currency = (input.currencyCode || FIRM_MANAGEMENT_DEFAULT_CURRENCY).trim() || 'ILS';
     const paid = Boolean(input.paid);
     const paidAt = paid ? input.paidAt || input.expenseDate || null : null;
+    const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
     const { error } = await supabase
       .from('office_expenses')
       .update({
@@ -1237,6 +1347,8 @@ export async function updateFinanceExpense(input: {
         description: input.notes?.trim() || null,
         paid,
         paid_at: paidAt,
+        payment_method: paymentMethod,
+        include_vat: Boolean(input.includeVat),
       })
       .eq('id', row.destination_id);
     if (error) throw error;
@@ -1305,6 +1417,8 @@ export async function updateFinanceExpense(input: {
     await assertCanManageRestrictedFinanceExpenses('edit loan repayments');
     if (!input.loanId) throw new Error('Choose a loan');
     const expense_month = monthStart(input.month || '');
+    const paid = Boolean(input.paid);
+    const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
     const { error } = await supabase
       .from('loan_payment_expense')
       .update({
@@ -1312,7 +1426,8 @@ export async function updateFinanceExpense(input: {
         expense_month,
         amount_nis: input.amount,
         due_date: input.dueDate?.trim() || null,
-        paid: Boolean(input.paid),
+        paid,
+        payment_method: paymentMethod,
         notes: input.notes?.trim() || null,
       })
       .eq('id', row.destination_id);
@@ -1335,6 +1450,8 @@ export async function updateFinanceExpense(input: {
     const newLeadId = input.identity.leadType === 'new' ? input.identity.newLeadId : null;
     const legacyLeadId = input.identity.leadType === 'legacy' ? input.identity.legacyLeadId : null;
     const expenseDate = input.expenseDate || row.expense_date;
+    const paid = Boolean(input.paid);
+    const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
     const { error } = await supabase
       .from('paid_by_office_expense')
       .update({
@@ -1345,7 +1462,8 @@ export async function updateFinanceExpense(input: {
         legacy_lead_id: legacyLeadId,
         lead_number: input.leadNumber?.trim() || row.lead_number,
         description: input.notes?.trim() || null,
-        paid: Boolean(input.paid),
+        paid,
+        payment_method: paymentMethod,
       })
       .eq('id', row.destination_id);
     if (error) throw error;
@@ -1475,18 +1593,25 @@ function isoFromCurrencyJoin(value: unknown): string | null {
   return name || null;
 }
 
-function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey' | 'created_by_name' | 'created_by_photo' | 'lead_number'> & {
+function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey' | 'created_by_name' | 'created_by_photo' | 'lead_number' | 'include_vat' | 'paid' | 'payment_method'> & {
   listKey?: string;
   created_by_name?: string | null;
   created_by_photo?: string | null;
   documents?: FinanceExpenseDocumentRow[];
   lead_number?: string | null;
+  include_vat?: boolean;
+  paid?: boolean;
+  payment_method?: FinanceExpensePaymentMethod | null;
 }): FinanceExpenseEntryRow {
   const leadNumber = partial.lead_number != null ? String(partial.lead_number).trim() : '';
+  const paid = Boolean(partial.paid);
   return {
     ...partial,
     listKey: partial.listKey || `${partial.kind}:${partial.destination_id}`,
     lead_number: leadNumber || null,
+    include_vat: Boolean(partial.include_vat),
+    paid,
+    payment_method: paid ? normalizeFinanceExpensePaymentMethod(partial.payment_method) : null,
     created_by_name: partial.created_by_name ?? null,
     created_by_photo: partial.created_by_photo ?? null,
     documents: partial.documents || [],
@@ -1603,7 +1728,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('lead_expenses')
           .select(
-            'id, created_at, created_by, amount, expense_date, notes, lead_number, new_lead_id, legacy_lead_id, lead_expense_types:expense_type_id ( label ), accounting_currencies:currency_id ( name, iso_code ), leads_contact:contact_id ( name )',
+            'id, created_at, created_by, amount, include_vat, expense_date, notes, lead_number, new_lead_id, legacy_lead_id, lead_expense_types:expense_type_id ( label ), accounting_currencies:currency_id ( name, iso_code ), leads_contact:contact_id ( name )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1622,6 +1747,7 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_date).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
+            include_vat: Boolean(row.include_vat),
             currency_code: isoFromCurrencyJoin(row.accounting_currencies),
             firm_id: null,
             new_lead_id: row.new_lead_id != null ? String(row.new_lead_id) : null,
@@ -1719,7 +1845,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('office_expenses')
           .select(
-            'id, created_at, created_by, amount, currency, description, paid_at, firm_id, firms:firm_id ( name ), lead_expense_types:expense_type_id ( label )',
+            'id, created_at, created_by, amount, include_vat, currency, description, paid, paid_at, payment_method, firm_id, firms:firm_id ( name ), lead_expense_types:expense_type_id ( label )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1738,6 +1864,9 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.paid_at).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
+            include_vat: Boolean(row.include_vat),
+            paid: Boolean(row.paid),
+            payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: row.currency != null ? String(row.currency) : 'ILS',
             firm_id: row.firm_id != null ? String(row.firm_id) : null,
             new_lead_id: null,
@@ -1875,7 +2004,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('loan_payment_expense')
           .select(
-            'id, created_at, created_by, amount_nis, expense_month, notes, loan_id, loans:loan_id ( lender )',
+            'id, created_at, created_by, amount_nis, expense_month, notes, paid, payment_method, loan_id, loans:loan_id ( lender )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1894,6 +2023,8 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_month).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount_nis) || 0,
+            paid: Boolean(row.paid),
+            payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: 'ILS',
             firm_id: null,
             new_lead_id: null,
@@ -1914,7 +2045,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('paid_by_office_expense')
           .select(
-            'id, created_at, created_by, amount, currency, expense_date, description, lead_number, new_lead_id, legacy_lead_id',
+            'id, created_at, created_by, amount, currency, expense_date, description, paid, payment_method, lead_number, new_lead_id, legacy_lead_id',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1933,6 +2064,8 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_date).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
+            paid: Boolean(row.paid),
+            payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: row.currency != null ? String(row.currency) : 'ILS',
             firm_id: null,
             new_lead_id: row.new_lead_id != null ? String(row.new_lead_id) : null,

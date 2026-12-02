@@ -5592,10 +5592,15 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
 
                         const getHandlerDisplay = (): string => {
                             if (isLegacyLead) {
+                                // Prefer case_handler_id so the chip name matches the avatar id
+                                // (derived `handler` text can update while the id — and photo — lag).
+                                const handlerId = (selectedClient as any).case_handler_id;
+                                if (handlerId) {
+                                    const fromId = getEmployeeDisplayNameFromId(handlerId);
+                                    if (fromId && fromId !== '---') return fromId;
+                                }
                                 const fromJoin = (selectedClient as any).handler;
                                 if (fromJoin && String(fromJoin).trim() && String(fromJoin).trim() !== '---' && String(fromJoin).toLowerCase() !== 'not assigned') return String(fromJoin).trim();
-                                const handlerId = (selectedClient as any).case_handler_id;
-                                if (handlerId) return getEmployeeDisplayNameFromId(handlerId) || '---';
                                 return '---';
                             }
                             if ((selectedClient as any).case_handler_id) {
@@ -6611,10 +6616,15 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
 
                         const getHandlerDisplay = (): string => {
                             if (isLegacyLead) {
+                                // Prefer case_handler_id so the chip name matches the avatar id
+                                // (derived `handler` text can update while the id — and photo — lag).
+                                const handlerId = (selectedClient as any).case_handler_id;
+                                if (handlerId) {
+                                    const fromId = getEmployeeDisplayNameFromId(handlerId);
+                                    if (fromId && fromId !== '---') return fromId;
+                                }
                                 const fromJoin = (selectedClient as any).handler;
                                 if (fromJoin && String(fromJoin).trim() && String(fromJoin).trim() !== '---' && String(fromJoin).toLowerCase() !== 'not assigned') return String(fromJoin).trim();
-                                const handlerId = (selectedClient as any).case_handler_id;
-                                if (handlerId) return getEmployeeDisplayNameFromId(handlerId) || '---';
                                 return '---';
                             }
                             if ((selectedClient as any).case_handler_id) {

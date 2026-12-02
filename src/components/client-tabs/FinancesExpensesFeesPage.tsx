@@ -231,6 +231,8 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
   const [viewerDocs, setViewerDocs] = useState<DocumentViewerItem[]>([]);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
+  const currencySelectionLockedRef = useRef(false);
+  const feesLoadSeq = useRef(0);
 
   const identity = useMemo(
     () => resolveLeadFeeIdentity(client),
@@ -338,9 +340,11 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
       setLoadingFees(false);
       return;
     }
+    const seq = ++feesLoadSeq.current;
     setLoadingFees(true);
     try {
       const rows = await fetchLeadSubcontractorFees(identity);
+      if (seq !== feesLoadSeq.current) return;
       setFees(rows);
       try {
         const docs = await fetchFinanceDocsByDestinationIds(
@@ -349,10 +353,13 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
         );
         const next = new Map<number, { entryId: number; documents: FinanceExpenseDocumentRow[] }>();
         docs.forEach((value, key) => next.set(Number(key), value));
+        if (seq !== feesLoadSeq.current) return;
         setDocsByFeeId(next);
       } catch {
+        if (seq !== feesLoadSeq.current) return;
         setDocsByFeeId(new Map());
       }
+      if (seq !== feesLoadSeq.current) return;
       const feeSum = sumSubcontractorFeeAmounts(rows);
       if (rows.length > 0) {
         setLeadFeeLocal(feeSum);
@@ -364,10 +371,11 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
         dispatchSubcontractorFeesChanged({ leadId: client?.id, feeSum });
       }
     } catch (err: any) {
+      if (seq !== feesLoadSeq.current) return;
       console.error('[FinancesExpensesFeesPage] load fees:', err);
       toast.error(err?.message || 'Failed to load fees');
     } finally {
-      setLoadingFees(false);
+      if (seq === feesLoadSeq.current) setLoadingFees(false);
     }
   }, [identity, client?.id]);
 
@@ -400,10 +408,17 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
       }));
       setCurrencies(currencyRows);
 
-      if (preferredCurrencyId && currencyRows.some((c) => String(c.id) === String(preferredCurrencyId))) {
-        setCurrencyId(String(preferredCurrencyId));
-      } else {
-        // Default currency from lead when possible
+      setCurrencyId((current) => {
+        if (
+          currencySelectionLockedRef.current &&
+          currencyRows.some((c) => String(c.id) === current)
+        ) {
+          return current;
+        }
+        if (preferredCurrencyId && currencyRows.some((c) => String(c.id) === String(preferredCurrencyId))) {
+          return String(preferredCurrencyId);
+        }
+        if (preferredCurrencyId) return current;
         const leadCurrencyId =
           client?.currency_id != null ? String(client.currency_id) : '';
         const leadCurrencyName = String(
@@ -416,8 +431,8 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
             c.iso_code === leadCurrencyName ||
             (leadCurrencyName === '₪' && (c.name === '₪' || c.iso_code === 'ILS')),
         );
-        setCurrencyId(String(matchById?.id ?? matchByName?.id ?? currencyRows[0]?.id ?? ''));
-      }
+        return String(matchById?.id ?? matchByName?.id ?? currencyRows[0]?.id ?? '');
+      });
     } catch (err: any) {
       console.error('[FinancesExpensesFeesPage] load options:', err);
       toast.error(err?.message || 'Failed to load firms / currencies');
@@ -428,7 +443,9 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
 
   const refreshFeesAndTotals = async () => {
     if (!identity) return;
+    const seq = ++feesLoadSeq.current;
     const rows = await fetchLeadSubcontractorFees(identity);
+    if (seq !== feesLoadSeq.current) return;
     setFees(rows);
     const feeSum = sumSubcontractorFeeAmounts(rows);
     // Keep leads.subcontractor_fee aligned with fee lines (trigger + explicit write).
@@ -437,6 +454,7 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
     } catch (syncErr) {
       console.warn('[FinancesExpensesFeesPage] scalar sync:', syncErr);
     }
+    if (seq !== feesLoadSeq.current) return;
     setLeadFeeLocal(feeSum);
     dispatchSubcontractorFeesChanged({
       leadId: client?.id,
@@ -519,6 +537,7 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
   }, [identity?.leadType, identity?.legacyLeadId, identity?.newLeadId, client?.id]);
 
   const openAddFeeDrawer = () => {
+    currencySelectionLockedRef.current = false;
     setEditingFeeId(null);
     setEditingLeadFee(false);
     setFirmId('');
@@ -534,6 +553,7 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
   };
 
   const openEditFeeDrawer = (fee: LeadSubcontractorFeeRow) => {
+    currencySelectionLockedRef.current = false;
     setEditingFeeId(fee.id);
     setEditingLeadFee(false);
     setFirmId(fee.firm_id);
@@ -1230,7 +1250,10 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
                       <select
                         className="select select-bordered w-full"
                         value={currencyId}
-                        onChange={(e) => setCurrencyId(e.target.value)}
+                        onChange={(e) => {
+                          currencySelectionLockedRef.current = true;
+                          setCurrencyId(e.target.value);
+                        }}
                         disabled={saving}
                       >
                         {currencies.length === 0 ? (

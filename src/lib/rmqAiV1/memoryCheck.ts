@@ -15,7 +15,23 @@ function isErrorReply(text: string): boolean {
 }
 
 function isClientDraft(text: string): boolean {
-  return /CASE ABOUT|Subject\s*:|Best regards|בברכה|שלום|follow-up/i.test(text) || text.length > 320;
+  // Real client-facing drafts only — not long CRM answers (meeting times, case files).
+  return /CASE ABOUT|Subject\s*:|Best regards|בברכה|שלום|follow-up/i.test(text);
+}
+
+function isLanguageTestReply(userText: string, answer: string): boolean {
+  return isDraftAsk(userText) || isClientDraft(answer);
+}
+
+/** Hebrew letters after dropping short proper-name runs (1–3 words). */
+function hebrewProseCount(text: string): number {
+  const withoutNames = text.replace(/[\u0590-\u05FF][\u0590-\u05FF\s'"׳״-]{0,40}[\u0590-\u05FF]/g, (chunk) => {
+    const letters = (chunk.match(/[\u0590-\u05FF]/g) || []).length;
+    const words = chunk.trim().split(/\s+/).filter(Boolean).length;
+    // Keep short name-like spans out of the language score (e.g. שמעון שוורץ).
+    return letters <= 24 && words <= 3 ? ' ' : chunk;
+  });
+  return hebrewCount(withoutNames);
 }
 
 export type MemoryUseStatus = 'used' | 'missed' | 'not_sent' | 'not_checked' | 'waiting';
@@ -60,16 +76,17 @@ export function verdictForReply(fact: string, userText: string, answer: string):
     return /best regards|בברכה/i.test(reply) ? 'missed' : 'used';
   }
   if (/\benglish\b/.test(cleanFact) && !/hebrew|עברית/.test(cleanFact)) {
-    if (!isClientDraft(reply)) return 'skip';
-    const hebrew = hebrewCount(reply);
+    // "English for English-language leads" only applies to drafts/emails — not CRM lookups.
+    if (!isLanguageTestReply(userText, reply)) return 'skip';
+    const hebrew = hebrewProseCount(reply);
     const latin = (reply.match(/[A-Za-z]/g) || []).length;
-    if (hebrew > 20 && hebrew > latin) return 'missed';
+    if (hebrew >= 40 && hebrew > latin * 1.2) return 'missed';
     if (latin > 40 && latin >= hebrew) return 'used';
     return 'skip';
   }
   if (/hebrew|עברית/.test(cleanFact) && !/\benglish\b/.test(cleanFact)) {
-    if (!drafting) return 'skip';
-    const hebrew = hebrewCount(reply);
+    if (!isLanguageTestReply(userText, reply)) return 'skip';
+    const hebrew = hebrewProseCount(reply);
     const latin = (reply.match(/[A-Za-z]/g) || []).length;
     if (hebrew >= 15) return 'used';
     if (latin > 100 && hebrew < 8) return 'missed';

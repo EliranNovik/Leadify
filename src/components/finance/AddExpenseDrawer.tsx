@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactDOM from 'react-dom';
 import {
   CheckIcon,
+  ChevronDownIcon,
   DocumentPlusIcon,
   FolderOpenIcon,
   MagnifyingGlassIcon,
@@ -16,12 +17,19 @@ import {
   fetchLeadExpenseContacts,
   fetchLeadExpenseTypes,
   insertSplitLeadExpenses,
+  leadExpenseGrossAmount,
   splitExpenseAmountEvenly,
   type LeadExpenseContactOption,
   type LeadExpensePaidBy,
   type LeadExpenseTypeRow,
   type SplitLeadExpenseTarget,
 } from '../../lib/leadExpenses';
+import FirmQuickSetupDrawer, { type FirmQuickSetupTarget } from './FirmQuickSetupDrawer';
+import FinanceOutlinedField, {
+  FINANCE_OUTLINED_CONTROL,
+  FINANCE_OUTLINED_SELECT,
+  FINANCE_OUTLINED_TEXTAREA,
+} from './FinanceOutlinedField';
 import { fetchActiveExpenseTypes, type ExpenseTypeRow } from '../../lib/expenseTypes';
 import { createExternalFirm, firmIsExactMatch, firmMatchesSearch } from '../../lib/externalFirms';
 import { FIRM_MANAGEMENT_DEFAULT_CURRENCY } from '../../lib/firmManagementCosts';
@@ -44,8 +52,11 @@ import {
   canEditFinanceExpenseKind,
   FINANCE_EXPENSE_KIND_ICON,
   FINANCE_EXPENSE_KIND_LABEL,
+  FINANCE_EXPENSE_PAYMENT_METHODS,
+  FINANCE_EXPENSE_PAYMENT_METHOD_LABEL,
   type FinanceExpenseEntryRow,
   type FinanceExpenseKind,
+  type FinanceExpensePaymentMethod,
 } from '../../lib/financeExpenseCreate';
 import { fetchActiveStaffEmployees, type ActiveStaffEmployee } from '../../lib/employeeSalaries';
 import type { LeadFeeIdentity } from '../../lib/leadSubcontractorFees';
@@ -209,6 +220,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
   canManageRestrictedKinds = false,
 }) => {
   const [kind, setKind] = useState<FinanceExpenseKind>('lead');
+  const [kindPickerOpen, setKindPickerOpen] = useState(true);
   const [leadEntryMode, setLeadEntryMode] = useState<'single' | 'split'>('single');
   const [splitTargets, setSplitTargets] = useState<SplitLeadExpenseTarget[]>([]);
   const [saving, setSaving] = useState(false);
@@ -231,6 +243,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const [firmSearch, setFirmSearch] = useState('');
   const [creatingFirm, setCreatingFirm] = useState(false);
   const [firmListOpen, setFirmListOpen] = useState(false);
+  const [firmSetupTarget, setFirmSetupTarget] = useState<FirmQuickSetupTarget | null>(null);
   const firmBoxRef = useRef<HTMLDivElement>(null);
   const [firmTypes, setFirmTypes] = useState<ExpenseTypeRow[]>([]);
   const [firmTypeId, setFirmTypeId] = useState('');
@@ -257,6 +270,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const [notes, setNotes] = useState('');
   const [paid, setPaid] = useState(false);
   const [paidAt, setPaidAt] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<FinanceExpensePaymentMethod | ''>('');
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [editLoading, setEditLoading] = useState(false);
@@ -308,6 +322,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
 
   const resetForm = useCallback(() => {
     setKind('lead');
+    setKindPickerOpen(true);
     setLeadEntryMode('single');
     setSplitTargets([]);
     setLeadQuery('');
@@ -321,6 +336,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setFirmId('');
     setFirmSearch('');
     setFirmListOpen(false);
+    setFirmSetupTarget(null);
     setFirmTypeId('');
     setOfficeTypeId('');
     setSourceId('');
@@ -338,6 +354,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setNotes('');
     setPaid(false);
     setPaidAt('');
+    setPaymentMethod('');
     setPendingDocs([]);
     setSavedPickerOpen(false);
   }, []);
@@ -436,6 +453,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setPendingDocs([]);
     setSavedPickerOpen(false);
     setKind(editRow.kind);
+    setKindPickerOpen(false);
     setSelectedLead(null);
     setLeadQuery('');
     setLeadResults([]);
@@ -454,6 +472,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setIncludeVat(false);
     setPaid(false);
     setPaidAt('');
+    setPaymentMethod('');
     setAmount(editRow.amount != null ? String(editRow.amount) : '');
     setNotes(editRow.notes || '');
     if (editRow.expense_date) {
@@ -483,6 +502,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
         setIncludeVat(details.includeVat);
         setPaid(details.paid);
         setPaidAt(details.paidAt || '');
+        setPaymentMethod(details.paymentMethod || '');
         if (details.leadSourceId) setSourceId(String(details.leadSourceId));
         if (details.rentOfficeId) setRentOfficeId(String(details.rentOfficeId));
         if (details.employeeId) setEmployeeId(String(details.employeeId));
@@ -662,6 +682,10 @@ const AddExpenseDrawer: React.FC<Props> = ({
       toast.success(
         alreadyExisted ? `${firm.name} already exists — selected it` : `${firm.name} added`,
       );
+      // Fresh firms open a left drawer so types / VAT / address can be filled without leaving the expense.
+      if (!alreadyExisted) {
+        setFirmSetupTarget({ id: firm.id, name: firm.name });
+      }
     } catch (err: any) {
       console.error('[AddExpenseDrawer] create firm:', err);
       toast.error(err?.message || 'Could not add the firm');
@@ -733,6 +757,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
 
   const close = () => {
     if (saving) return;
+    setFirmSetupTarget(null);
     onClose();
   };
 
@@ -891,7 +916,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
             notes,
             paid,
             paidAt: paid ? paidAt || expenseDate : null,
+            paymentMethod: paid ? paymentMethod || null : null,
             expenseDate,
+            includeVat,
           });
           toast.success('Expense updated');
         } else {
@@ -905,7 +932,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
             description: notes,
             paid,
             paidAt: paid ? paidAt || expenseDate : null,
+            paymentMethod: paid ? paymentMethod || null : null,
             expenseDate,
+            includeVat,
           });
           entryId = result.entryId;
           toast.success('Office expense added');
@@ -999,6 +1028,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             lender: selectedLoan.lender,
             dueDate: dueDate || null,
             paid,
+            paymentMethod: paid ? paymentMethod || null : null,
             notes,
           });
           toast.success('Expense updated');
@@ -1010,6 +1040,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             amount: rounded,
             dueDate: dueDate || null,
             paid,
+            paymentMethod: paid ? paymentMethod || null : null,
             notes,
           });
           if (result.needsConfirm) {
@@ -1027,6 +1058,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
               amount: rounded,
               dueDate: dueDate || null,
               paid,
+              paymentMethod: paid ? paymentMethod || null : null,
               notes,
               confirmUpdate: true,
             });
@@ -1049,6 +1081,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             vendorLabel: selectedLead.clientName || selectedLead.leadNumber,
             notes,
             paid,
+            paymentMethod: paid ? paymentMethod || null : null,
           });
           toast.success('Expense updated');
         } else {
@@ -1061,6 +1094,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             expenseDate,
             description: notes,
             paid,
+            paymentMethod: paid ? paymentMethod || null : null,
           });
           entryId = result.entryId;
           toast.success('Expense added');
@@ -1139,11 +1173,31 @@ const AddExpenseDrawer: React.FC<Props> = ({
   return ReactDOM.createPortal(
     <div className="fixed inset-0 z-[100]">
       <div className="absolute inset-0 bg-black/30" onClick={close} />
-      <div
-        className={`absolute inset-y-0 right-0 flex w-full flex-col overflow-hidden bg-white shadow-2xl ${
-          isLeadSplit ? 'max-w-xl' : 'max-w-md'
-        }`}
-      >
+      <div className="absolute inset-y-0 right-0 flex max-w-full">
+        <FirmQuickSetupDrawer
+          open={Boolean(firmSetupTarget)}
+          firm={firmSetupTarget}
+          onClose={() => setFirmSetupTarget(null)}
+          onSaved={(updated) => {
+            setFirms((prev) =>
+              prev
+                .map((f) =>
+                  f.id === updated.id
+                    ? { ...f, name: updated.name, legalName: updated.legalName }
+                    : f,
+                )
+                .sort((a, b) => a.name.localeCompare(b.name)),
+            );
+            if (firmId === updated.id) {
+              setFirmId(updated.id);
+            }
+          }}
+        />
+        <div
+          className={`flex h-full w-full flex-col overflow-hidden bg-white shadow-2xl ${
+            isLeadSplit ? 'max-w-xl' : 'max-w-md'
+          }`}
+        >
         <div className="flex items-start justify-between gap-3 px-6 py-5">
           <div>
             <h2 className="text-xl font-bold text-slate-900">
@@ -1174,72 +1228,92 @@ const AddExpenseDrawer: React.FC<Props> = ({
               <span className="loading loading-spinner loading-md text-blue-600" />
             </div>
           ) : null}
-          <div className="form-control">
-            <label className="label py-1">
-              <span className="label-text font-medium text-slate-700">Expense type</span>
-            </label>
-            {/* Every kind on show at once: there are at most seven, and which one is chosen decides
-                most of the rest of the form, so it is worth the room it takes. */}
-            <div role="radiogroup" aria-label="Expense type" className="grid grid-cols-2 gap-2">
-              {visibleKinds.map((k, index) => {
-                const Icon = FINANCE_EXPENSE_KIND_ICON[k];
-                const active = kind === k;
-                return (
-                  <button
-                    key={k}
-                    ref={(el) => {
-                      kindButtons.current[index] = el;
-                    }}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    // Only the chosen box is a tab stop; from there the arrow keys move between
-                    // them, which is how a group of radios is expected to behave.
-                    tabIndex={active ? 0 : -1}
-                    // The kind of an existing expense decides which table it lives in, so editing
-                    // cannot move it — the same reason the dropdown here used to be disabled.
-                    disabled={Boolean(editRow) || editLoading}
-                    onClick={() => setKind(k)}
-                    onKeyDown={(e) => moveKindFocus(e, index)}
-                    className={`group relative flex items-center gap-2.5 rounded-xl border p-2.5 text-left outline-none transition focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-60 ${
-                      active
-                        ? 'border-blue-500 bg-blue-50/70 shadow-sm'
-                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 hover:shadow-sm'
-                    }`}
-                  >
-                    <span
-                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
+          <FinanceOutlinedField label="Expense type">
+            {kindPickerOpen && !editRow ? (
+              <div role="radiogroup" aria-label="Expense type" className="grid grid-cols-2 gap-2 pb-1 pt-0.5">
+                {visibleKinds.map((k, index) => {
+                  const Icon = FINANCE_EXPENSE_KIND_ICON[k];
+                  const active = kind === k;
+                  return (
+                    <button
+                      key={k}
+                      ref={(el) => {
+                        kindButtons.current[index] = el;
+                      }}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      tabIndex={active ? 0 : -1}
+                      disabled={editLoading}
+                      onClick={() => {
+                        setKind(k);
+                        setKindPickerOpen(false);
+                      }}
+                      onKeyDown={(e) => moveKindFocus(e, index)}
+                      className={`group relative flex items-center gap-2.5 rounded-xl border p-2.5 text-left outline-none transition focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-60 ${
                         active
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-500 group-hover:bg-slate-200'
+                          ? 'border-blue-500 bg-blue-50/70 shadow-sm'
+                          : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 hover:shadow-sm'
                       }`}
                     >
-                      <Icon className="h-[18px] w-[18px]" />
-                    </span>
-                    <span
-                      className={`grow truncate text-sm ${
-                        active ? 'font-semibold text-blue-900' : 'font-medium text-slate-700'
-                      }`}
-                    >
-                      {FINANCE_EXPENSE_KIND_LABEL[k]}
-                    </span>
-                    {/* Held open whether ticked or not, so choosing a box does not reflow the label. */}
-                    <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                      {active ? (
-                        <CheckIcon className="h-4 w-4 text-blue-600" strokeWidth={3} />
-                      ) : null}
-                    </span>
+                      <span
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
+                          active
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-slate-100 text-slate-500 group-hover:bg-slate-200'
+                        }`}
+                      >
+                        <Icon className="h-[18px] w-[18px]" />
+                      </span>
+                      <span
+                        className={`grow truncate text-sm ${
+                          active ? 'font-semibold text-blue-900' : 'font-medium text-slate-700'
+                        }`}
+                      >
+                        {FINANCE_EXPENSE_KIND_LABEL[k]}
+                      </span>
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                        {active ? (
+                          <CheckIcon className="h-4 w-4 text-blue-600" strokeWidth={3} />
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 px-1 py-1.5">
+                {(() => {
+                  const Icon = FINANCE_EXPENSE_KIND_ICON[kind];
+                  return (
+                    <>
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
+                        <Icon className="h-[18px] w-[18px]" />
+                      </span>
+                      <span className="min-w-0 grow truncate text-sm font-semibold text-blue-900">
+                        {FINANCE_EXPENSE_KIND_LABEL[kind]}
+                      </span>
+                      <CheckIcon className="h-4 w-4 shrink-0 text-blue-600" strokeWidth={3} />
+                    </>
+                  );
+                })()}
+                {!editRow ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs gap-0.5 text-slate-500"
+                    onClick={() => setKindPickerOpen(true)}
+                    disabled={saving || editLoading}
+                  >
+                    Other
+                    <ChevronDownIcon className="h-3.5 w-3.5" />
                   </button>
-                );
-              })}
-            </div>
-          </div>
+                ) : null}
+              </div>
+            )}
+          </FinanceOutlinedField>
 
           {kind === 'lead' && !editRow ? (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">How to add</span>
-              </label>
+            <FinanceOutlinedField label="How to add">
               <div
                 role="group"
                 aria-label="Simple or split expense"
@@ -1270,16 +1344,13 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   Split
                 </button>
               </div>
-            </div>
+            </FinanceOutlinedField>
           ) : null}
 
           {needsLead ? (
-            <div className="form-control relative">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Lead</span>
-              </label>
+            <FinanceOutlinedField label="Lead" className="relative">
               {selectedLead ? (
-                <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                <div className="flex items-center gap-2 px-1 py-1.5">
                   <div className="min-w-0 grow">
                     <div className="font-semibold text-slate-900">
                       {selectedLead.leadNumber || '—'}
@@ -1303,16 +1374,16 @@ const AddExpenseDrawer: React.FC<Props> = ({
               ) : (
                 <>
                   <div className="relative">
-                    <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                    <MagnifyingGlassIcon className="pointer-events-none absolute left-1 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
                     <input
-                      className="input input-bordered w-full pl-9"
+                      className={`${FINANCE_OUTLINED_CONTROL} pl-7`}
                       placeholder="Search lead number or name"
                       value={leadQuery}
                       onChange={(e) => setLeadQuery(e.target.value)}
                     />
                   </div>
                   {leadSearching ? (
-                    <p className="mt-2 text-xs text-slate-500">Searching…</p>
+                    <p className="mt-1 px-1 text-xs text-slate-500">Searching…</p>
                   ) : leadResults.length > 0 ? (
                     <ul className="mt-1 max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-sm">
                       {leadResults.map((pick) => (
@@ -1338,17 +1409,14 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   ) : null}
                 </>
               )}
-            </div>
+            </FinanceOutlinedField>
           ) : null}
 
           {kind === 'lead' && (isLeadSplit || selectedLead) ? (
             <>
-              <div className="form-control">
-                <label className="label py-1">
-                  <span className="label-text font-medium text-slate-700">Category</span>
-                </label>
+              <FinanceOutlinedField label="Category">
                 <select
-                  className="select select-bordered w-full"
+                  className={FINANCE_OUTLINED_SELECT}
                   value={leadTypeId}
                   onChange={(e) => setLeadTypeId(e.target.value)}
                 >
@@ -1358,7 +1426,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
                     </option>
                   ))}
                 </select>
-              </div>
+              </FinanceOutlinedField>
               {isLeadSplit ? (
                 <div className="space-y-3">
                   <ExpenseSplitTargetPicker
@@ -1392,12 +1460,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   </div>
                 </div>
               ) : (
-              <div className="form-control">
-                <label className="label py-1">
-                  <span className="label-text font-medium text-slate-700">Related contact</span>
-                </label>
+              <FinanceOutlinedField label="Related contact">
                 <select
-                  className="select select-bordered w-full"
+                  className={FINANCE_OUTLINED_SELECT}
                   value={contactId}
                   onChange={(e) => setContactId(e.target.value)}
                 >
@@ -1409,13 +1474,10 @@ const AddExpenseDrawer: React.FC<Props> = ({
                     </option>
                   ))}
                 </select>
-              </div>
+              </FinanceOutlinedField>
               )}
-              <div className="form-control">
-                <label className="label py-1">
-                  <span className="label-text font-medium text-slate-700">Paid by</span>
-                </label>
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2.5">
+              <FinanceOutlinedField label="Paid by">
+                <div className="flex items-center justify-between gap-3 px-1 py-1.5">
                   <span className={`text-sm ${paidBy === 'client' ? 'font-semibold text-slate-800' : 'text-slate-400'}`}>
                     Client
                   </span>
@@ -1430,39 +1492,14 @@ const AddExpenseDrawer: React.FC<Props> = ({
                     Office
                   </span>
                 </div>
-              </div>
-              <div className="form-control">
-                <label className="label py-1">
-                  <span className="label-text font-medium text-slate-700">VAT</span>
-                </label>
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2.5">
-                  <span className={`text-sm ${!includeVat ? 'font-semibold text-slate-800' : 'text-slate-400'}`}>
-                    Without VAT
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="toggle toggle-primary toggle-sm"
-                    checked={includeVat}
-                    onChange={(e) => setIncludeVat(e.target.checked)}
-                    aria-label="Include VAT"
-                  />
-                  <span className={`text-sm ${includeVat ? 'font-semibold text-slate-800' : 'text-slate-400'}`}>
-                    With VAT
-                  </span>
-                </div>
-              </div>
+              </FinanceOutlinedField>
             </>
           ) : null}
 
           {needsFirm ? (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">
-                  {kind === 'office' ? 'Firm / vendor' : 'Firm'}
-                </span>
-              </label>
+            <FinanceOutlinedField label={kind === 'office' ? 'Firm / vendor' : 'Firm'}>
               {selectedFirm && !firmListOpen ? (
-                <div className="flex items-center gap-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                <div className="flex items-center gap-2.5 px-1 py-1.5">
                   <FirmAvatar firm={selectedFirm} className="h-10 w-10" />
                   <div className="min-w-0 grow">
                     <div className="truncate font-semibold text-slate-900">{selectedFirm.name}</div>
@@ -1486,9 +1523,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   {/* z-10 clears the input: DaisyUI's `.input` is relatively positioned with an
                     opaque background and takes z-index 1 when focused, so it paints over anything
                     layered beneath it. */}
-                <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <MagnifyingGlassIcon className="pointer-events-none absolute left-1 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
-                    className="input input-bordered w-full pl-9"
+                    className={`${FINANCE_OUTLINED_CONTROL} pl-7`}
                     placeholder="Search"
                     value={firmSearch}
                     onChange={(e) => {
@@ -1568,16 +1605,13 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   ) : null}
                 </div>
               )}
-            </div>
+            </FinanceOutlinedField>
           ) : null}
 
           {kind === 'other_firm' ? (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Category</span>
-              </label>
+            <FinanceOutlinedField label="Category">
               <select
-                className="select select-bordered w-full"
+                className={FINANCE_OUTLINED_SELECT}
                 value={firmTypeId}
                 onChange={(e) => setFirmTypeId(e.target.value)}
               >
@@ -1587,17 +1621,14 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   </option>
                 ))}
               </select>
-            </div>
+            </FinanceOutlinedField>
           ) : null}
 
           {kind === 'office' ? (
             <>
-              <div className="form-control">
-                <label className="label py-1">
-                  <span className="label-text font-medium text-slate-700">Office category</span>
-                </label>
+              <FinanceOutlinedField label="Office category">
                 <select
-                  className="select select-bordered w-full"
+                  className={FINANCE_OUTLINED_SELECT}
                   value={officeTypeId}
                   onChange={(e) => setOfficeTypeId(e.target.value)}
                 >
@@ -1607,51 +1638,69 @@ const AddExpenseDrawer: React.FC<Props> = ({
                     </option>
                   ))}
                 </select>
-              </div>
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  className="checkbox checkbox-sm"
-                  checked={paid}
-                  onChange={(e) => setPaid(e.target.checked)}
-                />
-                Paid
-              </label>
-              {paid ? (
-                <div className="form-control">
-                  <label className="label py-1">
-                    <span className="label-text font-medium text-slate-700">Paid date</span>
-                  </label>
+              </FinanceOutlinedField>
+              <FinanceOutlinedField label="Paid">
+                <div className="flex items-center justify-between gap-3 px-1 py-1.5">
+                  <span className={`text-sm ${paid ? 'font-semibold text-emerald-700' : 'text-slate-400'}`}>
+                    {paid ? 'Paid' : 'Unpaid'}
+                  </span>
                   <input
-                    type="date"
-                    className="input input-bordered w-full"
-                    value={paidAt}
-                    onChange={(e) => setPaidAt(e.target.value)}
+                    type="checkbox"
+                    className="toggle toggle-success toggle-md border-0 bg-slate-200 [--tglbg:theme(colors.slate.200)] checked:bg-emerald-500 checked:[--tglbg:theme(colors.emerald.500)]"
+                    checked={paid}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPaid(next);
+                      if (!next) setPaymentMethod('');
+                    }}
+                    aria-label="Paid"
                   />
                 </div>
+              </FinanceOutlinedField>
+              {paid ? (
+                <>
+                  <FinanceOutlinedField label="Paid date">
+                    <input
+                      type="date"
+                      className={FINANCE_OUTLINED_CONTROL}
+                      value={paidAt}
+                      onChange={(e) => setPaidAt(e.target.value)}
+                    />
+                  </FinanceOutlinedField>
+                  <FinanceOutlinedField label="Paid by">
+                    <select
+                      className={FINANCE_OUTLINED_SELECT}
+                      value={paymentMethod}
+                      onChange={(e) =>
+                        setPaymentMethod((e.target.value || '') as FinanceExpensePaymentMethod | '')
+                      }
+                    >
+                      <option value="">Select payment method</option>
+                      {FINANCE_EXPENSE_PAYMENT_METHODS.map((method) => (
+                        <option key={method} value={method}>
+                          {FINANCE_EXPENSE_PAYMENT_METHOD_LABEL[method]}
+                        </option>
+                      ))}
+                    </select>
+                  </FinanceOutlinedField>
+                </>
               ) : null}
             </>
           ) : null}
 
           {kind === 'marketing' ? (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Lead source</span>
-              </label>
-              <div className="relative mb-2">
-                {/* z-10 clears the input: DaisyUI's `.input` is relatively positioned with an
-                    opaque background and takes z-index 1 when focused, so it paints over anything
-                    layered beneath it. */}
-                <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <FinanceOutlinedField label="Lead source">
+              <div className="relative mb-1">
+                <MagnifyingGlassIcon className="pointer-events-none absolute left-1 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
-                  className="input input-bordered w-full pl-9"
+                  className={`${FINANCE_OUTLINED_CONTROL} pl-7`}
                   placeholder="Search sources"
                   value={sourceSearch}
                   onChange={(e) => setSourceSearch(e.target.value)}
                 />
               </div>
               <select
-                className="select select-bordered w-full"
+                className={FINANCE_OUTLINED_SELECT}
                 value={sourceId}
                 onChange={(e) => setSourceId(e.target.value)}
               >
@@ -1662,16 +1711,13 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   </option>
                 ))}
               </select>
-            </div>
+            </FinanceOutlinedField>
           ) : null}
 
           {kind === 'rent' ? (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Office</span>
-              </label>
+            <FinanceOutlinedField label="Office">
               <select
-                className="select select-bordered w-full"
+                className={FINANCE_OUTLINED_SELECT}
                 value={rentOfficeId}
                 onChange={(e) => setRentOfficeId(e.target.value)}
               >
@@ -1682,28 +1728,22 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   </option>
                 ))}
               </select>
-            </div>
+            </FinanceOutlinedField>
           ) : null}
 
           {kind === 'partner_draws' ? (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Employee</span>
-              </label>
-              <div className="relative mb-2">
-                {/* z-10 clears the input: DaisyUI's `.input` is relatively positioned with an
-                    opaque background and takes z-index 1 when focused, so it paints over anything
-                    layered beneath it. */}
-                <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <FinanceOutlinedField label="Employee">
+              <div className="relative mb-1">
+                <MagnifyingGlassIcon className="pointer-events-none absolute left-1 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
-                  className="input input-bordered w-full pl-9"
+                  className={`${FINANCE_OUTLINED_CONTROL} pl-7`}
                   placeholder="Search employees"
                   value={employeeSearch}
                   onChange={(e) => setEmployeeSearch(e.target.value)}
                 />
               </div>
               <select
-                className="select select-bordered w-full"
+                className={FINANCE_OUTLINED_SELECT}
                 value={employeeId}
                 onChange={(e) => setEmployeeId(e.target.value)}
               >
@@ -1714,17 +1754,14 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   </option>
                 ))}
               </select>
-            </div>
+            </FinanceOutlinedField>
           ) : null}
 
           {kind === 'loan' ? (
             <>
-              <div className="form-control">
-                <label className="label py-1">
-                  <span className="label-text font-medium text-slate-700">Loan</span>
-                </label>
+              <FinanceOutlinedField label="Loan">
                 <select
-                  className="select select-bordered w-full"
+                  className={FINANCE_OUTLINED_SELECT}
                   value={loanId}
                   onChange={(e) => setLoanId(e.target.value)}
                 >
@@ -1737,52 +1774,73 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   ))}
                 </select>
                 {loans.length === 0 ? (
-                  <p className="mt-1 text-xs text-slate-500">
+                  <p className="mt-1 px-1 text-xs text-slate-500">
                     No loans on file yet. Add one under Admin → All Expenses → Loans.
                   </p>
                 ) : null}
-              </div>
-              <div className="form-control">
-                <label className="label py-1">
-                  <span className="label-text font-medium text-slate-700">Due date</span>
-                </label>
+              </FinanceOutlinedField>
+              <FinanceOutlinedField label="Due date">
                 <input
                   type="date"
-                  className="input input-bordered w-full"
+                  className={FINANCE_OUTLINED_CONTROL}
                   value={dueDate}
                   onChange={(e) => setDueDate(e.target.value)}
                 />
-                <p className="mt-1 text-xs text-slate-500">
+                <p className="mt-1 px-1 text-xs text-slate-500">
                   Leave empty to treat the repayment as due at the end of the month.
                 </p>
-              </div>
+              </FinanceOutlinedField>
             </>
           ) : null}
 
           {kind === 'loan' || kind === 'paid_by_office' ? (
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                className="checkbox checkbox-sm"
-                checked={paid}
-                onChange={(e) => setPaid(e.target.checked)}
-              />
-              Paid
-            </label>
+            <>
+              <FinanceOutlinedField label="Paid">
+                <div className="flex items-center justify-between gap-3 px-1 py-1.5">
+                  <span className={`text-sm ${paid ? 'font-semibold text-emerald-700' : 'text-slate-400'}`}>
+                    {paid ? 'Paid' : 'Unpaid'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="toggle toggle-success toggle-md border-0 bg-slate-200 [--tglbg:theme(colors.slate.200)] checked:bg-emerald-500 checked:[--tglbg:theme(colors.emerald.500)]"
+                    checked={paid}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPaid(next);
+                      if (!next) setPaymentMethod('');
+                    }}
+                    aria-label="Paid"
+                  />
+                </div>
+              </FinanceOutlinedField>
+              {paid ? (
+                <FinanceOutlinedField label="Paid by">
+                  <select
+                    className={FINANCE_OUTLINED_SELECT}
+                    value={paymentMethod}
+                    onChange={(e) =>
+                      setPaymentMethod((e.target.value || '') as FinanceExpensePaymentMethod | '')
+                    }
+                  >
+                    <option value="">Select payment method</option>
+                    {FINANCE_EXPENSE_PAYMENT_METHODS.map((method) => (
+                      <option key={method} value={method}>
+                        {FINANCE_EXPENSE_PAYMENT_METHOD_LABEL[method]}
+                      </option>
+                    ))}
+                  </select>
+                </FinanceOutlinedField>
+              ) : null}
+            </>
           ) : null}
 
-          <div className="flex items-end gap-2">
-            <div className="form-control min-w-0 flex-1">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">
-                  {isLeadSplit ? 'Total amount' : 'Amount'}
-                </span>
-              </label>
+          <div className="flex items-start gap-2">
+            <FinanceOutlinedField label={isLeadSplit ? 'Total amount' : 'Amount'} className="min-w-0 flex-1">
               <input
                 type="text"
                 inputMode="decimal"
                 autoComplete="off"
-                className="input input-bordered w-full"
+                className={FINANCE_OUTLINED_CONTROL}
                 value={amount}
                 placeholder="0.00"
                 onKeyDown={(e) => {
@@ -1790,18 +1848,15 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 }}
                 onChange={(e) => setAmount(sanitizeAmountInput(e.target.value))}
               />
-            </div>
-            <div className="form-control w-40 shrink-0">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Currency</span>
-              </label>
+            </FinanceOutlinedField>
+            <FinanceOutlinedField label="Currency" className="w-40 shrink-0">
               {usesNisOnly ? (
-                <select className="select select-bordered w-full" value="ILS" disabled>
+                <select className={FINANCE_OUTLINED_SELECT} value="ILS" disabled>
                   <option value="ILS">{currencyOptionLabel('ILS')}</option>
                 </select>
               ) : usesIsoCurrency ? (
                 <select
-                  className="select select-bordered w-full"
+                  className={FINANCE_OUTLINED_SELECT}
                   value={isoCurrency}
                   onChange={(e) => setIsoCurrency(e.target.value)}
                 >
@@ -1813,7 +1868,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 </select>
               ) : (
                 <select
-                  className="select select-bordered w-full"
+                  className={FINANCE_OUTLINED_SELECT}
                   value={currencyId}
                   onChange={(e) => setCurrencyId(e.target.value)}
                 >
@@ -1824,33 +1879,77 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   ))}
                 </select>
               )}
-            </div>
+            </FinanceOutlinedField>
           </div>
 
+          {kind === 'lead' || kind === 'office' ? (
+            <FinanceOutlinedField label="VAT">
+              <div
+                role="group"
+                aria-label="VAT"
+                className="inline-flex w-full rounded-full bg-slate-100/90 p-1"
+              >
+                <button
+                  type="button"
+                  disabled={saving || editLoading}
+                  onClick={() => setIncludeVat(false)}
+                  className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
+                    !includeVat
+                      ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                      : 'font-medium text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Without VAT
+                </button>
+                <button
+                  type="button"
+                  disabled={saving || editLoading}
+                  onClick={() => setIncludeVat(true)}
+                  className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
+                    includeVat
+                      ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                      : 'font-medium text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  With VAT
+                </button>
+              </div>
+              {includeVat && Number(amount) > 0 ? (
+                <p className="mt-1.5 px-1 text-xs text-slate-500">
+                  VAT incl.{' '}
+                  <span className="font-semibold text-slate-700">
+                    {leadExpenseGrossAmount({
+                      amount: Number(amount) || 0,
+                      include_vat: true,
+                      expense_date: expenseDate,
+                    }).toLocaleString(undefined, {
+                      minimumFractionDigits: 0,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
+                </p>
+              ) : null}
+            </FinanceOutlinedField>
+          ) : null}
+
           {usesMonth ? (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Month</span>
-              </label>
+            <FinanceOutlinedField label="Month">
               <input
                 type="month"
-                className="input input-bordered w-full"
+                className={FINANCE_OUTLINED_CONTROL}
                 value={month}
                 onChange={(e) => setMonth(e.target.value)}
               />
-            </div>
+            </FinanceOutlinedField>
           ) : (
-            <div className="form-control">
-              <label className="label py-1">
-                <span className="label-text font-medium text-slate-700">Date</span>
-              </label>
+            <FinanceOutlinedField label="Date">
               <input
                 type="date"
-                className="input input-bordered w-full"
+                className={FINANCE_OUTLINED_CONTROL}
                 value={expenseDate}
                 onChange={(e) => setExpenseDate(e.target.value)}
               />
-            </div>
+            </FinanceOutlinedField>
           )}
 
           {isLeadSplit ? (
@@ -1858,12 +1957,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
               Add invoices or receipts on each expense after the split.
             </p>
           ) : (
-          <div className="form-control">
-            <label className="label py-1">
-              <span className="label-text font-medium text-slate-700">Invoices & receipts</span>
-            </label>
+          <FinanceOutlinedField label="Invoices & receipts">
             <label
-              className="flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-center hover:border-blue-400 hover:bg-blue-50/40"
+              className="mb-1 flex cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-center hover:border-blue-400 hover:bg-blue-50/40"
               onDragOver={(e) => {
                 e.preventDefault();
               }}
@@ -1937,20 +2033,17 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 ))}
               </ul>
             ) : null}
-          </div>
+          </FinanceOutlinedField>
           )}
 
-          <div className="form-control">
-            <label className="label py-1">
-              <span className="label-text font-medium text-slate-700">Notes</span>
-            </label>
+          <FinanceOutlinedField label="Notes">
             <textarea
-              className="textarea textarea-bordered w-full"
+              className={FINANCE_OUTLINED_TEXTAREA}
               rows={3}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
             />
-          </div>
+          </FinanceOutlinedField>
         </div>
 
         <div className="flex items-center justify-end gap-2 px-6 py-4">
@@ -1987,6 +2080,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
           roomLeft={Math.max(0, FINANCE_EXPENSE_DOC_MAX_FILES - pendingDocs.length)}
           onAttach={addFiles}
         />
+        </div>
       </div>
     </div>,
     document.body,

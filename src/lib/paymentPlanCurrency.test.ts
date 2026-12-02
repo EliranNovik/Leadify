@@ -8,6 +8,8 @@ globalThis.fetch = (async () =>
   new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
 
 import {
+  currencyFieldsForPaymentSave,
+  displayCurrencyForStoredRow,
   displaySymbolForPaymentSave,
   mapLeadCurrencyToSymbol,
   normalizeProformaCurrencyFields,
@@ -92,6 +94,45 @@ test('the save path still lets a freshly picked token win over a stale id', () =
   // attached. The token has to win or the edit silently reverts.
   assert.equal(displaySymbolForPaymentSave({ currency: '$', currency_id: NIS_ID }), '$');
   assert.equal(displaySymbolForPaymentSave({ currency: '₪', currency_id: USD_ID }), '₪');
+  const catalog = [
+    { id: NIS_ID, name: 'NIS', iso_code: 'ILS' },
+    { id: USD_ID, name: 'US Dollar', iso_code: 'USD' },
+  ];
+  // With the catalog loaded, an id lookup used to run first and turn "$" back into ₪.
+  assert.equal(displaySymbolForPaymentSave({ currency: '$', currency_id: NIS_ID }, catalog), '$');
+  assert.equal(displaySymbolForPaymentSave({ currency: 'US Dollar', currency_id: NIS_ID }, catalog), '$');
+});
+
+test('saving a payment stores the picked currency, not the previous id', () => {
+  const catalog = [
+    { id: NIS_ID, name: 'NIS', iso_code: 'ILS' },
+    { id: USD_ID, name: 'US Dollar', iso_code: 'USD' },
+  ];
+  const saved = currencyFieldsForPaymentSave(
+    { currency: 'US Dollar', currency_id: NIS_ID },
+    catalog,
+  );
+  assert.equal(saved.currency, '$');
+  assert.equal(saved.currency_id, USD_ID);
+  const fromPicker = currencyFieldsForPaymentSave({ currency: 'USD', currencyId: USD_ID });
+  assert.equal(fromPicker.currency_id, USD_ID);
+});
+
+test('a stored shekel token does not hide a non-shekel currency id on refresh', () => {
+  const catalog = [
+    { id: NIS_ID, name: 'NIS', iso_code: 'ILS' },
+    { id: USD_ID, name: 'US Dollar', iso_code: 'USD' },
+  ];
+  const overwritten = displayCurrencyForStoredRow({ currency: '₪', currency_id: USD_ID }, catalog);
+  assert.equal(overwritten.displaySymbol, '$');
+  assert.equal(overwritten.currencyId, USD_ID);
+  const blank = displayCurrencyForStoredRow({ currency: '', currency_id: USD_ID }, catalog);
+  assert.equal(blank.displaySymbol, '$');
+  const explicit = displayCurrencyForStoredRow({ currency: '$', currency_id: NIS_ID }, catalog);
+  assert.equal(explicit.displaySymbol, '$');
+  assert.equal(explicit.currencyId, USD_ID);
+  const shekel = displayCurrencyForStoredRow({ currency: '₪', currency_id: NIS_ID }, catalog);
+  assert.equal(shekel.displaySymbol, '₪');
 });
 
 test('resolveProformaCurrency trusts the id over a contradicting token', async () => {

@@ -927,7 +927,7 @@ const AdminPage: React.FC<AdminPageProps> = ({
           </div>
 
           {/* Limited Access Boxes */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl mx-auto">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 max-w-5xl mx-auto">
             {/* Email Templates Box */}
             <button
               onClick={() => {
@@ -968,6 +968,28 @@ const AdminPage: React.FC<AdminPageProps> = ({
                 <div>
                   <div className="text-3xl font-extrabold text-white leading-tight">Public Messages</div>
                   <div className="text-white/80 text-sm font-medium mt-2">Manage public messages</div>
+                </div>
+              </div>
+            </button>
+
+            {/* RMQ AI Box */}
+            <button
+              onClick={() => {
+                const miscTab = ADMIN_TABS.findIndex(tab => tab.label === 'Misc');
+                const rmqAiSub = ADMIN_TABS[miscTab]?.subcategories.findIndex(sub => sub === 'RMQ AI');
+                setSelected({ tab: miscTab, sub: rmqAiSub || 0 });
+              }}
+              className="rounded-2xl cursor-pointer transition-all duration-300 hover:scale-[1.03] hover:shadow-2xl shadow-xl bg-gradient-to-tr from-indigo-600 via-violet-600 to-fuchsia-500 text-white relative overflow-hidden p-8 h-48"
+            >
+              <div className="flex items-center gap-4">
+                <div className="flex items-center justify-center w-16 h-16 rounded-full bg-white/20 shadow">
+                  <svg className="w-8 h-8 text-white opacity-90" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 00-2.456 2.456zM16.894 20.567L16.5 21.75l-.394-1.183a2.25 2.25 0 00-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 001.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 001.423 1.423l1.183.394-1.183.394a2.25 2.25 0 00-1.423 1.423z" />
+                  </svg>
+                </div>
+                <div>
+                  <div className="text-3xl font-extrabold text-white leading-tight">RMQ AI</div>
+                  <div className="text-white/80 text-sm font-medium mt-2">Learning & control</div>
                 </div>
               </div>
             </button>
@@ -1322,7 +1344,7 @@ const AdminPage: React.FC<AdminPageProps> = ({
         }`}
       >
         {/* Top nav + search */}
-        <div className="max-w-6xl mx-auto mb-3 flex flex-col lg:flex-row lg:flex-nowrap lg:items-center lg:justify-between gap-2.5" ref={searchBoxRef}>
+        <div className="max-w-6xl mx-auto mb-3 flex flex-col gap-2.5" ref={searchBoxRef}>
           <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap scrollbar-thin scrollbar-thumb-black/10 scrollbar-track-transparent">
             {topLinks.map((item) => (
               <button
@@ -1344,7 +1366,7 @@ const AdminPage: React.FC<AdminPageProps> = ({
             ))}
           </div>
 
-          <div className="relative w-full lg:w-80 lg:flex-shrink-0">
+          <div className="relative w-full max-w-sm">
             <MagnifyingGlassIcon className="w-5 h-5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 z-10" />
             <input
               type="text"
@@ -1395,7 +1417,7 @@ const AdminPage: React.FC<AdminPageProps> = ({
 
           {/* Quick action cards (boxed) */}
           <div
-            className={`flex md:grid md:grid-cols-2 lg:grid-cols-5 gap-6 max-w-6xl mx-auto transition-all duration-500 ease-in-out overflow-x-auto scrollbar-hide pb-2 md:pb-0 ${isTopSectionCollapsed ? 'opacity-0 max-h-0 overflow-hidden' : 'opacity-100 max-h-screen'
+            className={`flex md:grid md:grid-cols-2 lg:grid-cols-3 gap-6 max-w-6xl mx-auto transition-all duration-500 ease-in-out overflow-x-auto scrollbar-hide pb-2 md:pb-0 ${isTopSectionCollapsed ? 'opacity-0 max-h-0 overflow-hidden' : 'opacity-100 max-h-screen'
               }`}
           >
             <button
@@ -1526,6 +1548,34 @@ const AdminPage: React.FC<AdminPageProps> = ({
                 </div>
               </div>
               <svg className="absolute bottom-2 right-2 w-12 h-8 opacity-30" fill="none" stroke="#5b9c88" strokeWidth="2" viewBox="0 0 48 32"><rect x="2" y="8" width="4" height="16" /><rect x="8" y="12" width="4" height="12" /><rect x="14" y="6" width="4" height="18" /><rect x="20" y="10" width="4" height="14" /><rect x="26" y="14" width="4" height="10" /><rect x="32" y="4" width="4" height="20" /><rect x="38" y="8" width="4" height="16" /></svg>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const miscTab = ADMIN_TABS.findIndex(tab => tab.label === 'Misc');
+                const rmqAiSub = ADMIN_TABS[miscTab]?.subcategories.findIndex(sub => sub === 'RMQ AI');
+                setSelected({ tab: miscTab, sub: rmqAiSub || 0 });
+                setOpenTab(null);
+                setIsTopSectionCollapsed(true);
+              }}
+              className="flex-shrink-0 rounded-2xl cursor-pointer transition-all duration-300 hover:scale-[1.02] hover:shadow-md shadow-sm bg-[#efe8ff] text-gray-800 relative overflow-hidden p-6 h-32 w-64 md:w-auto border border-[#e0d0ff]"
+            >
+              <div className="absolute -top-10 -right-10 w-28 h-28 rounded-full bg-white/45 blur-2xl" />
+              <div className="flex items-center gap-4">
+                <div className="flex items-center justify-center w-14 h-14 rounded-full bg-white/70 border border-white shadow-sm">
+                  <svg className="w-7 h-7 text-[#7c3aed] opacity-90" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 00-2.456 2.456zM16.894 20.567L16.5 21.75l-.394-1.183a2.25 2.25 0 00-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 001.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 001.423 1.423l1.183.394-1.183.394a2.25 2.25 0 00-1.423 1.423z" />
+                  </svg>
+                </div>
+                <div>
+                  <div className="text-3xl font-extrabold text-[#4c1d95] leading-tight">RMQ AI</div>
+                  <div className="text-[#7c6aa8] text-xs font-medium mt-1">Learning & control</div>
+                </div>
+              </div>
+              <svg className="absolute bottom-2 right-2 w-10 h-10 opacity-25" fill="none" stroke="#8b5cf6" strokeWidth="1.5" viewBox="0 0 32 32">
+                <path d="M16 4l1.2 3.8L21 9l-3.8 1.2L16 14l-1.2-3.8L11 9l3.8-1.2L16 4zM24 16l.8 2.4L27 19l-2.2.8L24 22l-.8-2.2L21 19l2.2-.8L24 16zM8 18l.7 2.1L11 21l-2.3.7L8 24l-.7-2.3L5 21l2.3-.9L8 18z" />
+              </svg>
             </button>
           </div>
         </div>

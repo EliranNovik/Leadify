@@ -3,12 +3,15 @@ import ReactDOM from 'react-dom';
 import { Link } from 'react-router-dom';
 import {
   BanknotesIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   DocumentTextIcon,
   EllipsisVerticalIcon,
   MagnifyingGlassIcon,
   PencilSquareIcon,
   PlusIcon,
   TrashIcon,
+  XMarkIcon,
 } from '@heroicons/react/24/outline';
 import toast from 'react-hot-toast';
 import AddExpenseDrawer from './AddExpenseDrawer';
@@ -20,11 +23,19 @@ import {
   fetchFinanceExpenseEntries,
   FINANCE_EXPENSE_KIND_ICON,
   FINANCE_EXPENSE_KIND_LABEL,
+  FINANCE_EXPENSE_PAYMENT_METHODS,
+  FINANCE_EXPENSE_PAYMENT_METHOD_LABEL,
   canEditFinanceExpenseKind,
   canViewFinanceExpenseKind,
+  financeExpenseAmountInclVat,
+  financeExpenseKindSupportsPaid,
+  financeExpenseVatAmount,
   formatFinanceExpenseAmount,
+  normalizeFinanceExpensePaymentMethod,
+  updateFinanceExpensePaid,
   type FinanceExpenseEntryRow,
   type FinanceExpenseKind,
+  type FinanceExpensePaymentMethod,
 } from '../../lib/financeExpenseCreate';
 import { FINANCE_EXPENSE_DOCUMENTS_BUCKET } from '../../lib/financeExpenseDocuments';
 import { buildClientFinancesTabPath } from '../../lib/proformaClientNavigation';
@@ -41,16 +52,33 @@ import {
 
 const TABLE_COLGROUP = (
   <colgroup>
+    <col className="w-[10%]" />
+    <col className="w-[7%]" />
+    <col className="w-[8%]" />
+    <col className="w-[13%]" />
     <col className="w-[11%]" />
-    <col className="w-[12%]" />
-    <col className="w-[24%]" />
-    <col className="w-[18%]" />
-    <col className="w-[12%]" />
-    <col className="w-[14%]" />
-    <col className="w-24" />
+    <col className="w-[7%]" />
+    <col className="w-[7%]" />
+    <col className="w-[7%]" />
+    <col className="w-20" />
+    <col className="w-16" />
+    <col className="w-36" />
     <col className="w-12" />
   </colgroup>
 );
+
+const PAID_TOGGLE_CLASS =
+  'toggle toggle-success toggle-sm border-0 bg-slate-200 [--tglbg:theme(colors.slate.200)] checked:bg-emerald-500 checked:[--tglbg:theme(colors.emerald.500)] disabled:opacity-40';
+
+const PAID_BY_SELECT_CLASS =
+  'h-8 w-full max-w-[10rem] cursor-pointer appearance-none rounded-full border bg-[length:0.9rem] bg-[position:right_0.65rem_center] bg-no-repeat py-0 pl-3 pr-8 text-xs font-medium shadow-sm outline-none transition focus:ring-2';
+
+const PAID_BY_SELECT_EMPTY_CLASS = `${PAID_BY_SELECT_CLASS} border-slate-200 bg-slate-50 text-slate-400 hover:border-slate-300 hover:bg-white focus:border-slate-300 focus:ring-slate-100`;
+
+const PAID_BY_SELECT_FILLED_CLASS = `${PAID_BY_SELECT_CLASS} border-emerald-200 bg-emerald-50 text-emerald-800 hover:border-emerald-300 hover:bg-emerald-50/80 focus:border-emerald-400 focus:ring-emerald-100`;
+
+const PAID_BY_CHEVRON =
+  "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2394a3b8' stroke-width='2'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' d='M19.5 8.25l-7.5 7.5-7.5-7.5'/%3E%3C/svg%3E\")";
 
 // The order the cards appear in; their labels and icons are shared with the drawer that adds them.
 const KIND_TOTALS: Array<{
@@ -345,12 +373,12 @@ function CreatedByCell({ name, photoUrl }: { name: string | null; photoUrl: stri
   const label = (name || '').trim() || '—';
   const url = (photoUrl || '').trim();
   return (
-    <div className="flex items-center gap-2.5 min-w-0">
+    <div className="flex min-w-0 items-center gap-2">
       {url ? (
         <img
           src={url}
           alt=""
-          className="h-8 w-8 shrink-0 rounded-full object-cover"
+          className="h-7 w-7 shrink-0 rounded-full object-cover"
           onError={(e) => {
             e.currentTarget.style.display = 'none';
             const fallback = e.currentTarget.nextElementSibling;
@@ -359,7 +387,7 @@ function CreatedByCell({ name, photoUrl }: { name: string | null; photoUrl: stri
         />
       ) : null}
       <span
-        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-200 text-xs font-semibold text-slate-600 ${url ? 'hidden' : ''}`}
+        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-200 text-[11px] font-semibold text-slate-600 ${url ? 'hidden' : ''}`}
         aria-hidden
       >
         {initialsFromName(label)}
@@ -481,8 +509,15 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const [docsRow, setDocsRow] = useState<FinanceExpenseEntryRow | null>(null);
   const [viewerDocs, setViewerDocs] = useState<DocumentViewerItem[]>([]);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [paidMethodModal, setPaidMethodModal] = useState<{
+    row: FinanceExpenseEntryRow;
+    method: FinanceExpensePaymentMethod | '';
+  } | null>(null);
+  const [paidMethodSaving, setPaidMethodSaving] = useState(false);
   const [search, setSearch] = useState('');
-  const [selectedKinds, setSelectedKinds] = useState<FinanceExpenseKind[]>([]);
+  const [filterKind, setFilterKind] = useState<FinanceExpenseKind | ''>('');
+  const [filterCategory, setFilterCategory] = useState('');
+  const [filterPaid, setFilterPaid] = useState<'' | 'paid' | 'unpaid'>('');
   const [dateFrom, setDateFrom] = useState(localDateIso);
   const [dateTo, setDateTo] = useState(localDateIso);
   const [cashBoxRows, setCashBoxRows] = useState<CashBoxTransaction[]>(() => initialCache?.cashBoxRows || []);
@@ -492,23 +527,32 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const [nisAmountByRow, setNisAmountByRow] = useState<Map<string, number>>(
     () => initialCache?.nisAmountByRow || new Map(),
   );
+  const [showKindTotals, setShowKindTotals] = useState(false);
 
   const visibleKindTotals = useMemo(
     () => KIND_TOTALS.filter((k) => canViewFinanceExpenseKind(k.id, canManageRestrictedKinds)),
     [canManageRestrictedKinds],
   );
 
+  const [reloadToken, setReloadToken] = useState(0);
+  const hasRowsRef = useRef(false);
+  hasRowsRef.current = rows.length > 0;
+
   const load = useCallback(async (force = false) => {
     const cacheKey = financeExpensesCacheKey(search, dateFrom, dateTo, canManageRestrictedKinds);
-    const cached = financeExpensesViewCache.get(cacheKey);
-    if (!force && cached && Date.now() - cached.cachedAt < FINANCE_EXPENSES_CACHE_TTL_MS) {
-      setRows(cached.rows);
-      setCashBoxRows(cached.cashBoxRows);
-      setNisAmountByRow(new Map(cached.nisAmountByRow));
-      setLoading(false);
-      return;
+    if (force) {
+      financeExpensesViewCache.delete(cacheKey);
+    } else {
+      const cached = financeExpensesViewCache.get(cacheKey);
+      if (cached && Date.now() - cached.cachedAt < FINANCE_EXPENSES_CACHE_TTL_MS) {
+        setRows(cached.rows);
+        setCashBoxRows(cached.cashBoxRows);
+        setNisAmountByRow(new Map(cached.nisAmountByRow));
+        setLoading(false);
+        return;
+      }
     }
-    setLoading(rows.length === 0);
+    setLoading(!hasRowsRef.current);
     try {
       const [data, cashRows] = await Promise.all([
         fetchFinanceExpenseEntries({
@@ -532,7 +576,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
           data.map(async (row) => [
             row.listKey,
             await converter.toNis(
-              Number(row.amount) || 0,
+              financeExpenseAmountInclVat(row),
               row.currency_code || 'ILS',
               row.expense_date,
             ),
@@ -551,7 +595,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
         const nisMap = new Map(
           data.map((row) => [
             row.listKey,
-            convertToNIS(Number(row.amount) || 0, row.currency_code || 'ILS'),
+            convertToNIS(financeExpenseAmountInclVat(row), row.currency_code || 'ILS'),
           ]),
         );
         setNisAmountByRow(nisMap);
@@ -573,14 +617,19 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     } finally {
       setLoading(false);
     }
-  }, [canManageRestrictedKinds, dateFrom, dateTo, rows.length, search]);
+  }, [canManageRestrictedKinds, dateFrom, dateTo, search]);
+
+  const refreshExpenses = useCallback(() => {
+    financeExpensesViewCache.clear();
+    setReloadToken((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
-      void load();
-    }, search ? 250 : 0);
+      void load(reloadToken > 0);
+    }, search && reloadToken === 0 ? 250 : 0);
     return () => window.clearTimeout(t);
-  }, [load, search]);
+  }, [load, search, reloadToken]);
 
   const openCreate = () => {
     setEditRow(null);
@@ -607,10 +656,107 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
       await deleteFinanceExpense(row);
       toast.success('Expense deleted');
       if (docsRow?.listKey === row.listKey) setDocsRow(null);
-      await load(true);
+      refreshExpenses();
     } catch (err: any) {
       console.error('[FinanceExpensesTab] delete:', err);
       toast.error(err?.message || 'Failed to delete expense');
+    }
+  };
+
+  const closePaidMethodModal = () => {
+    if (paidMethodSaving) return;
+    setPaidMethodModal(null);
+  };
+
+  const handlePaidToggle = async (row: FinanceExpenseEntryRow, paid: boolean) => {
+    if (!financeExpenseKindSupportsPaid(row.kind)) return;
+    if (paid) {
+      setPaidMethodModal({
+        row,
+        method: row.payment_method || '',
+      });
+      return;
+    }
+    const previousPaid = row.paid;
+    const previousMethod = row.payment_method;
+    setRows((prev) =>
+      prev.map((r) =>
+        r.listKey === row.listKey ? { ...r, paid: false, payment_method: null } : r,
+      ),
+    );
+    try {
+      await updateFinanceExpensePaid(row, { paid: false, paymentMethod: null });
+      financeExpensesViewCache.clear();
+    } catch (err: any) {
+      console.error('[FinanceExpensesTab] paid toggle:', err);
+      setRows((prev) =>
+        prev.map((r) =>
+          r.listKey === row.listKey
+            ? { ...r, paid: previousPaid, payment_method: previousMethod }
+            : r,
+        ),
+      );
+      toast.error(err?.message || 'Failed to update paid status');
+    }
+  };
+
+  const savePaidMethodModal = async () => {
+    if (!paidMethodModal) return;
+    const method = normalizeFinanceExpensePaymentMethod(paidMethodModal.method);
+    if (!method) {
+      toast.error('Choose a payment method');
+      return;
+    }
+    const { row } = paidMethodModal;
+    const previousPaid = row.paid;
+    const previousMethod = row.payment_method;
+    setPaidMethodSaving(true);
+    setRows((prev) =>
+      prev.map((r) =>
+        r.listKey === row.listKey ? { ...r, paid: true, payment_method: method } : r,
+      ),
+    );
+    try {
+      await updateFinanceExpensePaid(row, { paid: true, paymentMethod: method });
+      financeExpensesViewCache.clear();
+      setPaidMethodModal(null);
+    } catch (err: any) {
+      console.error('[FinanceExpensesTab] paid method modal:', err);
+      setRows((prev) =>
+        prev.map((r) =>
+          r.listKey === row.listKey
+            ? { ...r, paid: previousPaid, payment_method: previousMethod }
+            : r,
+        ),
+      );
+      toast.error(err?.message || 'Failed to mark as paid');
+    } finally {
+      setPaidMethodSaving(false);
+    }
+  };
+
+  const handlePaymentMethodChange = async (
+    row: FinanceExpenseEntryRow,
+    paymentMethod: FinanceExpensePaymentMethod | null,
+  ) => {
+    if (!financeExpenseKindSupportsPaid(row.kind) || !row.paid || !paymentMethod) return;
+    const previousMethod = row.payment_method;
+    setRows((prev) =>
+      prev.map((r) =>
+        r.listKey === row.listKey ? { ...r, payment_method: paymentMethod } : r,
+      ),
+    );
+    try {
+      await updateFinanceExpensePaid(row, { paid: true, paymentMethod });
+      financeExpensesViewCache.clear();
+    } catch (err: any) {
+      console.error('[FinanceExpensesTab] payment method:', err);
+      setRows((prev) =>
+        prev.map((r) =>
+          r.listKey === row.listKey ? { ...r, payment_method: previousMethod } : r,
+        ),
+      );
+      toast.error(err?.message || 'Failed to update payment method');
     }
   };
 
@@ -636,17 +782,57 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     return byKind;
   }, [nisAmountByRow, visibleKindTotals, visibleRows]);
 
-  const filteredRows = useMemo(() => {
-    if (selectedKinds.length === 0) return visibleRows;
-    const selected = new Set(selectedKinds);
-    return visibleRows.filter((row) => selected.has(row.kind));
-  }, [visibleRows, selectedKinds]);
+  const categoryOptions = useMemo(() => {
+    const labels = new Set<string>();
+    visibleRows.forEach((row) => {
+      if (filterKind && row.kind !== filterKind) return;
+      const label = String(row.category_label || '').trim();
+      if (label) labels.add(label);
+    });
+    return [...labels].sort((a, b) => a.localeCompare(b));
+  }, [visibleRows, filterKind]);
 
-  const toggleKind = (kindId: FinanceExpenseKind) => {
-    setSelectedKinds((prev) =>
-      prev.includes(kindId) ? prev.filter((k) => k !== kindId) : [...prev, kindId],
-    );
-  };
+  useEffect(() => {
+    if (filterCategory && !categoryOptions.includes(filterCategory)) {
+      setFilterCategory('');
+    }
+  }, [categoryOptions, filterCategory]);
+
+  const filteredRows = useMemo(() => {
+    return visibleRows.filter((row) => {
+      if (filterKind && row.kind !== filterKind) return false;
+      if (filterCategory) {
+        const label = String(row.category_label || '').trim();
+        if (label !== filterCategory) return false;
+      }
+      if (filterPaid) {
+        if (!financeExpenseKindSupportsPaid(row.kind)) return false;
+        if (filterPaid === 'paid' && !row.paid) return false;
+        if (filterPaid === 'unpaid' && row.paid) return false;
+      }
+      return true;
+    });
+  }, [visibleRows, filterKind, filterCategory, filterPaid]);
+
+  const tableTotals = useMemo(() => {
+    let amountNis = 0;
+    let vatNis = 0;
+    let totalNisSum = 0;
+    filteredRows.forEach((row) => {
+      const nis = nisAmountByRow.get(row.listKey) || 0;
+      const amountInclVat = financeExpenseAmountInclVat(row);
+      const vat = financeExpenseVatAmount(row);
+      const rowVatNis = amountInclVat > 0 ? (vat / amountInclVat) * nis : 0;
+      vatNis += rowVatNis;
+      amountNis += nis - rowVatNis;
+      totalNisSum += nis;
+    });
+    return {
+      amountNis: Math.round(amountNis * 100) / 100,
+      vatNis: Math.round(vatNis * 100) / 100,
+      totalNis: Math.round(totalNisSum * 100) / 100,
+    };
+  }, [filteredRows, nisAmountByRow]);
 
   const cashBoxBalance = useMemo(
     () => cashBoxRows.reduce((sum, row) => sum + row.amount_nis, 0),
@@ -661,7 +847,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
         onBack={() => {
           setCashBoxOpen(false);
           setOpenCashTransactionOnEntry(false);
-          void load(true);
+          refreshExpenses();
         }}
       />
     );
@@ -669,82 +855,37 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
 
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 sm:grid-cols-[minmax(0,4fr)_1px_minmax(17rem,1fr)] sm:gap-x-3">
-        <div className="flex flex-col gap-3">
-          <div className="order-2 flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-            <label className="form-control w-full max-w-xs lg:w-64 lg:max-w-none">
-              <span className="label py-1">
-                <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Search</span>
-              </span>
-              <div className="relative">
-                <MagnifyingGlassIcon className="pointer-events-none absolute left-4 top-1/2 z-10 h-5 w-5 -translate-y-1/2 text-gray-400" />
-                <input
-                  className="input input-bordered w-full rounded-full bg-white pl-11"
-                  placeholder="Search..."
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-              </div>
-            </label>
-            <div className="flex w-full flex-col gap-3 sm:flex-row sm:justify-end lg:w-auto">
-              <label className="form-control w-full lg:w-40">
-                <span className="label py-1">
-                  <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">From</span>
-                </span>
-                <input
-                  type="date"
-                  className="input input-bordered w-full bg-white"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                />
-              </label>
-              <label className="form-control w-full lg:w-40">
-                <span className="label py-1">
-                  <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">To</span>
-                </span>
-                <input
-                  type="date"
-                  className="input input-bordered w-full bg-white"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                />
-              </label>
-            </div>
-          </div>
-          <div className="order-1 grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <TotalPill
-            label="Total"
-            icon={BanknotesIcon}
-            theme={EXPENSE_SUMMARY_THEMES.total}
-            value={formatFinanceExpenseAmount(totalNis, 'ILS')}
-            isZero={!totalNis}
-            loading={loading && rows.length === 0}
-            active={selectedKinds.length === 0}
-            onClick={() => setSelectedKinds([])}
-          />
-          {visibleKindTotals.map((kindMeta) => {
-            const kindTotalNis = totalsByKind.get(kindMeta.id) || 0;
-            return (
+      <div className="space-y-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-3">
+          <div className="inline-flex shrink-0 items-end">
+            <div className="w-[11.5rem] shrink-0 sm:w-52 [&>button]:w-full">
               <TotalPill
-                key={kindMeta.id}
-                label={kindMeta.label}
-                icon={kindMeta.icon}
-                theme={EXPENSE_SUMMARY_THEMES[kindMeta.id]}
-                value={formatFinanceExpenseAmount(kindTotalNis, 'ILS')}
-                isZero={!kindTotalNis}
+                label="Total Expenses"
+                icon={BanknotesIcon}
+                theme={EXPENSE_SUMMARY_THEMES.total}
+                value={formatFinanceExpenseAmount(totalNis, 'ILS')}
+                isZero={!totalNis}
                 loading={loading && rows.length === 0}
-                active={selectedKinds.includes(kindMeta.id)}
-                onClick={() => toggleKind(kindMeta.id)}
+                active={!filterKind}
+                onClick={() => setFilterKind('')}
               />
-            );
-          })}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowKindTotals((prev) => !prev)}
+              className="mb-2 ml-1 inline-flex shrink-0 items-center gap-0.5 rounded-full px-1 py-0.5 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+              aria-expanded={showKindTotals}
+            >
+              {showKindTotals ? 'Less' : 'More'}
+              {showKindTotals ? (
+                <ChevronUpIcon className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDownIcon className="h-3.5 w-3.5" />
+              )}
+            </button>
           </div>
-        </div>
 
-        <div className="hidden bg-gray-300/80 sm:block" aria-hidden />
-
-        <div className="grid grid-rows-[4.5rem_4.5rem] gap-2">
-          <div className="grid min-h-[4.5rem] grid-cols-[1.35fr_2fr] overflow-hidden rounded-2xl bg-gradient-to-tr from-teal-600 via-emerald-500 to-green-500 shadow-xl">
+          <div className="grid min-h-[4.5rem] w-full grid-cols-[1.2fr_1.8fr] overflow-hidden rounded-2xl bg-gradient-to-tr from-teal-600 via-emerald-500 to-green-500 shadow-xl sm:w-72">
             <button
               type="button"
               onClick={() => {
@@ -783,24 +924,141 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
               </button>
             </div>
           </div>
+        </div>
+
+        {showKindTotals ? (
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {visibleKindTotals.map((kindMeta) => {
+              const kindTotalNis = totalsByKind.get(kindMeta.id) || 0;
+              return (
+                <TotalPill
+                  key={kindMeta.id}
+                  label={kindMeta.label}
+                  icon={kindMeta.icon}
+                  theme={EXPENSE_SUMMARY_THEMES[kindMeta.id]}
+                  value={formatFinanceExpenseAmount(kindTotalNis, 'ILS')}
+                  isZero={!kindTotalNis}
+                  loading={loading && rows.length === 0}
+                  active={filterKind === kindMeta.id}
+                  onClick={() =>
+                    setFilterKind((prev) => (prev === kindMeta.id ? '' : kindMeta.id))
+                  }
+                />
+              );
+            })}
+          </div>
+        ) : null}
+
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+          <label className="form-control w-full min-w-0 max-w-xs sm:w-56 sm:max-w-none">
+            <span className="label py-1">
+              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Search</span>
+            </span>
+            <div className="relative">
+              <MagnifyingGlassIcon className="pointer-events-none absolute left-4 top-1/2 z-10 h-5 w-5 -translate-y-1/2 text-gray-400" />
+              <input
+                className="input input-bordered w-full rounded-full bg-white pl-11"
+                placeholder="Search..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+          </label>
+
+          <label className="form-control w-full sm:w-40">
+            <span className="label py-1">
+              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Kind</span>
+            </span>
+            <select
+              className="select select-bordered w-full bg-white"
+              value={filterKind}
+              onChange={(e) => setFilterKind((e.target.value || '') as FinanceExpenseKind | '')}
+            >
+              <option value="">All kinds</option>
+              {visibleKindTotals.map((kindMeta) => (
+                <option key={kindMeta.id} value={kindMeta.id}>
+                  {kindMeta.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="form-control w-full sm:w-44">
+            <span className="label py-1">
+              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Category</span>
+            </span>
+            <select
+              className="select select-bordered w-full bg-white"
+              value={filterCategory}
+              onChange={(e) => setFilterCategory(e.target.value)}
+            >
+              <option value="">All categories</option>
+              {categoryOptions.map((label) => (
+                <option key={label} value={label}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="form-control w-full sm:w-36">
+            <span className="label py-1">
+              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Paid</span>
+            </span>
+            <select
+              className="select select-bordered w-full bg-white"
+              value={filterPaid}
+              onChange={(e) => setFilterPaid((e.target.value || '') as '' | 'paid' | 'unpaid')}
+            >
+              <option value="">All</option>
+              <option value="paid">Paid</option>
+              <option value="unpaid">Not paid</option>
+            </select>
+          </label>
+
+          <label className="form-control w-full sm:w-40">
+            <span className="label py-1">
+              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">From</span>
+            </span>
+            <input
+              type="date"
+              className="input input-bordered w-full bg-white"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+            />
+          </label>
+
+          <label className="form-control w-full sm:w-40">
+            <span className="label py-1">
+              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">To</span>
+            </span>
+            <input
+              type="date"
+              className="input input-bordered w-full bg-white"
+              value={dateTo}
+              onChange={(e) => setDateTo(e.target.value)}
+            />
+          </label>
+
           <button
             type="button"
-            className="row-start-2 flex min-h-[4.5rem] w-full items-center justify-center gap-2 rounded-2xl border-none bg-[#391BC8] px-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#2f16aa]"
+            className="inline-flex h-12 items-center justify-center gap-1.5 rounded-full border-none bg-[#391BC8] px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#2f16aa]"
             onClick={openCreate}
           >
-            <span className="rounded-full bg-white/20 p-2">
-              <PlusIcon className="h-5 w-5" />
-            </span>
+            <PlusIcon className="h-4 w-4" />
             Add expense
           </button>
         </div>
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[56rem] table-fixed border-separate border-spacing-0 text-base">
+        <table className="w-full min-w-[72rem] table-fixed border-separate border-spacing-0 text-base">
           {TABLE_COLGROUP}
           <thead>
             <tr>
+              <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+                Created by
+              </th>
               <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
                 Date
               </th>
@@ -816,11 +1074,20 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
               <th className="px-4 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
                 Amount
               </th>
-              <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
-                Created by
+              <th className="px-4 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
+                VAT
+              </th>
+              <th className="px-4 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
+                Total NIS
               </th>
               <th className="w-24 px-1 pb-2 pt-0 text-center text-sm font-semibold uppercase tracking-wide text-gray-500">
                 Documents
+              </th>
+              <th className="w-16 px-1 pb-2 pt-0 text-center text-sm font-semibold uppercase tracking-wide text-gray-500">
+                Paid
+              </th>
+              <th className="w-36 px-2 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+                Paid by
               </th>
               <th className="w-12 px-1 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
                 <span className="sr-only">Actions</span>
@@ -831,7 +1098,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
             {loading ? (
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={12}
                   className="rounded-2xl bg-white py-10 text-center shadow-sm"
                 >
                   <span className="loading loading-spinner loading-md text-blue-600" />
@@ -840,7 +1107,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
             ) : filteredRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={12}
                   className="rounded-2xl bg-white py-10 text-center text-base text-gray-500 shadow-sm"
                 >
                   {visibleRows.length === 0
@@ -849,71 +1116,150 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                 </td>
               </tr>
             ) : (
-              filteredRows.map((row, index) => {
-                const first = index === 0;
-                const last = index === filteredRows.length - 1;
-                const rowLine = last ? '' : 'border-b border-gray-100';
-                return (
-                  <tr key={row.listKey}>
-                    <td
-                      className={`bg-white px-4 py-3 whitespace-nowrap ${rowLine} ${first ? 'rounded-tl-2xl' : ''} ${last ? 'rounded-bl-2xl' : ''}`}
-                    >
-                      {formatDate(row.expense_date)}
-                    </td>
-                    <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-700 ${rowLine}`}>
-                      {FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
-                    </td>
-                    <td className={`bg-white px-4 py-3 ${rowLine}`}>
-                      <VendorRelatedCell row={row} />
-                    </td>
-                    <td className={`truncate bg-white px-4 py-3 ${rowLine}`}>{row.category_label || '—'}</td>
-                    <td className={`bg-white px-4 py-3 whitespace-nowrap text-right font-semibold ${rowLine}`}>
-                      {formatFinanceExpenseAmount(row.amount, row.currency_code)}
-                    </td>
-                    <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-700 ${rowLine}`}>
-                      <CreatedByCell name={row.created_by_name} photoUrl={row.created_by_photo} />
-                    </td>
-                    <td className={`w-24 bg-white px-1 py-3 text-center ${rowLine}`}>
-                      <button
-                        type="button"
-                        className={`relative inline-flex h-9 w-9 items-center justify-center rounded-full ${
-                          row.documents?.length
-                            ? 'text-blue-600 hover:bg-blue-50'
-                            : 'text-gray-400 hover:bg-blue-50 hover:text-blue-600'
-                        }`}
-                        title={
-                          row.documents?.length
-                            ? `${row.documents.length} document${row.documents.length === 1 ? '' : 's'}`
-                            : 'Add documents'
-                        }
-                        aria-label={
-                          row.documents?.length
-                            ? `${row.documents.length} documents`
-                            : 'Add documents'
-                        }
-                        onClick={() => setDocsRow(row)}
+              <>
+                {filteredRows.map((row, index) => {
+                  const first = index === 0;
+                  const rowLine = 'border-b border-gray-100';
+                  const vatAmount = financeExpenseVatAmount(row);
+                  const rowTotalNis = nisAmountByRow.get(row.listKey);
+                  const supportsPaid = financeExpenseKindSupportsPaid(row.kind);
+                  return (
+                    <tr key={row.listKey}>
+                      <td
+                        className={`bg-white px-4 py-3 whitespace-nowrap text-gray-700 ${rowLine} ${first ? 'rounded-tl-2xl' : ''}`}
                       >
-                        <DocumentTextIcon className="h-6 w-6" />
-                        {row.documents?.length ? (
-                          <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-600 px-1 text-[10px] font-bold leading-none text-white">
-                            {row.documents.length}
-                          </span>
-                        ) : null}
-                      </button>
-                    </td>
-                    <td
-                      className={`w-12 bg-white px-1 py-3 text-right ${rowLine} ${first ? 'rounded-tr-2xl' : ''} ${last ? 'rounded-br-2xl' : ''}`}
-                    >
-                      <RowActionsMenu
-                        canEdit={canEditFinanceExpenseKind(row.kind, canManageRestrictedKinds)}
-                        canDelete={isSuperUser}
-                        onEdit={() => openEdit(row)}
-                        onDelete={() => void handleDelete(row)}
-                      />
-                    </td>
-                  </tr>
-                );
-              })
+                        <CreatedByCell name={row.created_by_name} photoUrl={row.created_by_photo} />
+                      </td>
+                      <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-500 ${rowLine}`}>
+                        {formatDate(row.expense_date)}
+                      </td>
+                      <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-500 ${rowLine}`}>
+                        {FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
+                      </td>
+                      <td className={`bg-white px-4 py-3 align-middle ${rowLine}`}>
+                        <div className="whitespace-normal break-words leading-snug">
+                          <VendorRelatedCell row={row} />
+                        </div>
+                      </td>
+                      <td className={`bg-white px-4 py-3 align-middle whitespace-normal break-words leading-snug ${rowLine}`}>
+                        {row.category_label || '—'}
+                      </td>
+                      <td className={`bg-white px-4 py-3 whitespace-nowrap text-right font-semibold ${rowLine}`}>
+                        {formatFinanceExpenseAmount(row.amount, row.currency_code)}
+                      </td>
+                      <td className={`bg-white px-4 py-3 whitespace-nowrap text-right font-medium text-gray-500 ${rowLine}`}>
+                        {vatAmount > 0
+                          ? formatFinanceExpenseAmount(vatAmount, row.currency_code)
+                          : formatFinanceExpenseAmount(0, row.currency_code)}
+                      </td>
+                      <td className={`bg-white px-4 py-3 whitespace-nowrap text-right font-semibold text-emerald-600 ${rowLine}`}>
+                        {rowTotalNis != null
+                          ? formatFinanceExpenseAmount(rowTotalNis, 'ILS')
+                          : '—'}
+                      </td>
+                      <td className={`w-24 bg-white px-1 py-3 text-center ${rowLine}`}>
+                        <button
+                          type="button"
+                          className={`relative inline-flex h-9 w-9 items-center justify-center rounded-full ${
+                            row.documents?.length
+                              ? 'text-blue-600 hover:bg-blue-50'
+                              : 'text-gray-400 hover:bg-blue-50 hover:text-blue-600'
+                          }`}
+                          title={
+                            row.documents?.length
+                              ? `${row.documents.length} document${row.documents.length === 1 ? '' : 's'}`
+                              : 'Add documents'
+                          }
+                          aria-label={
+                            row.documents?.length
+                              ? `${row.documents.length} documents`
+                              : 'Add documents'
+                          }
+                          onClick={() => setDocsRow(row)}
+                        >
+                          <DocumentTextIcon className="h-6 w-6" />
+                          {row.documents?.length ? (
+                            <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-600 px-1 text-[10px] font-bold leading-none text-white">
+                              {row.documents.length}
+                            </span>
+                          ) : null}
+                        </button>
+                      </td>
+                      <td className={`w-16 bg-white px-1 py-3 text-center ${rowLine}`}>
+                        {supportsPaid ? (
+                          <input
+                            type="checkbox"
+                            className={PAID_TOGGLE_CLASS}
+                            checked={row.paid}
+                            aria-label={row.paid ? 'Paid' : 'Unpaid'}
+                            title={row.paid ? 'Paid' : 'Unpaid'}
+                            onChange={(e) => void handlePaidToggle(row, e.target.checked)}
+                          />
+                        ) : (
+                          <span className="text-gray-300">—</span>
+                        )}
+                      </td>
+                      <td className={`w-36 bg-white px-2 py-3 ${rowLine}`}>
+                        {supportsPaid && row.paid ? (
+                          <select
+                            className={
+                              row.payment_method
+                                ? PAID_BY_SELECT_FILLED_CLASS
+                                : PAID_BY_SELECT_EMPTY_CLASS
+                            }
+                            style={{ backgroundImage: PAID_BY_CHEVRON }}
+                            value={row.payment_method || ''}
+                            aria-label="Paid by"
+                            onChange={(e) =>
+                              void handlePaymentMethodChange(
+                                row,
+                                normalizeFinanceExpensePaymentMethod(e.target.value),
+                              )
+                            }
+                          >
+                            <option value="">Select…</option>
+                            {FINANCE_EXPENSE_PAYMENT_METHODS.map((method) => (
+                              <option key={method} value={method}>
+                                {FINANCE_EXPENSE_PAYMENT_METHOD_LABEL[method]}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="text-gray-300">—</span>
+                        )}
+                      </td>
+                      <td
+                        className={`w-12 bg-white px-1 py-3 text-right ${rowLine} ${first ? 'rounded-tr-2xl' : ''}`}
+                      >
+                        <RowActionsMenu
+                          canEdit={canEditFinanceExpenseKind(row.kind, canManageRestrictedKinds)}
+                          canDelete={isSuperUser}
+                          onEdit={() => openEdit(row)}
+                          onDelete={() => void handleDelete(row)}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+                <tr>
+                  <td
+                    colSpan={5}
+                    className="rounded-bl-2xl bg-slate-50 px-4 py-3 text-sm font-semibold uppercase tracking-wide text-slate-600"
+                  >
+                    Total
+                  </td>
+                  <td className="bg-slate-50 px-4 py-3 whitespace-nowrap text-right font-bold text-slate-900">
+                    {formatFinanceExpenseAmount(tableTotals.amountNis, 'ILS')}
+                  </td>
+                  <td className="bg-slate-50 px-4 py-3 whitespace-nowrap text-right font-semibold text-gray-500">
+                    {formatFinanceExpenseAmount(tableTotals.vatNis, 'ILS')}
+                  </td>
+                  <td className="bg-slate-50 px-4 py-3 whitespace-nowrap text-right font-bold text-emerald-600">
+                    {formatFinanceExpenseAmount(tableTotals.totalNis, 'ILS')}
+                  </td>
+                  <td colSpan={4} className="rounded-br-2xl bg-slate-50 px-4 py-3" />
+                </tr>
+              </>
             )}
           </tbody>
         </table>
@@ -924,13 +1270,13 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
         editRow={editRow}
         canManageRestrictedKinds={canManageRestrictedKinds}
         onClose={closeDrawer}
-        onSaved={() => void load(true)}
+        onSaved={refreshExpenses}
       />
       <ExpenseDocumentsDrawer
         open={Boolean(docsRow)}
         row={docsRow}
         onClose={() => setDocsRow(null)}
-        onChanged={() => void load(true)}
+        onChanged={refreshExpenses}
         onOpenDocument={(docs, index) => {
           setViewerDocs(docs);
           setViewerIndex(index);
@@ -946,6 +1292,105 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
         initialIndex={viewerIndex ?? 0}
         bucketName={FINANCE_EXPENSE_DOCUMENTS_BUCKET}
       />
+      {paidMethodModal
+        ? ReactDOM.createPortal(
+            <div className="fixed inset-0 z-[140] flex items-center justify-center p-4">
+              <div
+                className="absolute inset-0 bg-black/40"
+                onClick={paidMethodSaving ? undefined : closePaidMethodModal}
+              />
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="paid-method-modal-title"
+                className="relative w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3
+                      id="paid-method-modal-title"
+                      className="text-lg font-bold text-slate-900"
+                    >
+                      Mark as paid
+                    </h3>
+                    <p className="mt-0.5 text-sm text-slate-500">
+                      Choose how this expense was paid.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm btn-circle"
+                    onClick={closePaidMethodModal}
+                    disabled={paidMethodSaving}
+                    aria-label="Close"
+                  >
+                    <XMarkIcon className="h-5 w-5" />
+                  </button>
+                </div>
+
+                <div className="mt-4 space-y-2">
+                  {FINANCE_EXPENSE_PAYMENT_METHODS.map((method) => {
+                    const selected = paidMethodModal.method === method;
+                    return (
+                      <button
+                        key={method}
+                        type="button"
+                        disabled={paidMethodSaving}
+                        onClick={() =>
+                          setPaidMethodModal((prev) =>
+                            prev ? { ...prev, method } : prev,
+                          )
+                        }
+                        className={`flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition ${
+                          selected
+                            ? 'border-emerald-500 bg-emerald-50 font-semibold text-emerald-800'
+                            : 'border-slate-200 bg-white font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        {FINANCE_EXPENSE_PAYMENT_METHOD_LABEL[method]}
+                        <span
+                          className={`flex h-4 w-4 items-center justify-center rounded-full border ${
+                            selected
+                              ? 'border-emerald-500 bg-emerald-500'
+                              : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {selected ? (
+                            <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                          ) : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-5 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={closePaidMethodModal}
+                    disabled={paidMethodSaving}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn rounded-full border-none bg-emerald-600 px-6 text-white hover:bg-emerald-700"
+                    onClick={() => void savePaidMethodModal()}
+                    disabled={paidMethodSaving || !paidMethodModal.method}
+                  >
+                    {paidMethodSaving ? (
+                      <span className="loading loading-spinner loading-sm" />
+                    ) : (
+                      'Save'
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 };

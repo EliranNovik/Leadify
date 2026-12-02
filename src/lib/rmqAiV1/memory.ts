@@ -78,6 +78,214 @@ export async function listActiveUserMemories(limit = 12): Promise<AiUserMemoryRo
   ).slice(0, limit);
 }
 
+export type AdminUserMemoryRow = {
+  id: string;
+  user_id: string;
+  fact: string;
+  category: string;
+  source_type: string | null;
+  evidence_count: number | null;
+  durability: string | null;
+  expires_at: string | null;
+  updated_at: string | null;
+  created_at: string | null;
+  active?: boolean | null;
+};
+
+/** Superuser-only: reads every employee's active prefs via SECURITY DEFINER RPC. */
+export async function listAdminUserMemories(limit = 400): Promise<{
+  rows: AdminUserMemoryRow[];
+  error: string | null;
+  via: 'rpc' | 'table' | 'none';
+}> {
+  const capped = Math.max(1, Math.min(limit, 1000));
+  const rpc = await supabase.rpc('list_ai_user_memory_admin', { p_limit: capped });
+  const table = await supabase
+    .from('ai_user_memory')
+    .select(
+      'id, user_id, fact, category, source_type, evidence_count, durability, expires_at, updated_at, created_at, active',
+    )
+    .eq('active', true)
+    .order('updated_at', { ascending: false })
+    .limit(capped);
+
+  const rpcRows = !rpc.error && Array.isArray(rpc.data) ? (rpc.data as AdminUserMemoryRow[]) : [];
+  const tableRows = !table.error && Array.isArray(table.data) ? (table.data as AdminUserMemoryRow[]) : [];
+
+  // Prefer RPC when it returns rows (true firm-wide view). If RPC is empty because
+  // is_app_superuser() failed, fall back to table RLS (own rows) instead of hiding them.
+  if (rpcRows.length > 0) {
+    return { rows: rpcRows, error: null, via: 'rpc' };
+  }
+  if (tableRows.length > 0) {
+    return {
+      rows: tableRows,
+      error: rpc.error
+        ? `Admin memory RPC failed — showing rows visible under table RLS. Run sql/2026-12-01_ai_user_memory_superuser_read_fix.sql (${rpc.error.message})`
+        : null,
+      via: 'table',
+    };
+  }
+  if (table.error && rpc.error) {
+    return {
+      rows: [],
+      error:
+        table.error.message ||
+        rpc.error.message ||
+        'Could not load preferences. Run sql/2026-12-01_ai_user_memory_superuser_read_fix.sql',
+      via: 'none',
+    };
+  }
+  return {
+    rows: [],
+    error: rpc.error
+      ? `Admin memory RPC missing/empty. Run sql/2026-12-01_ai_user_memory_superuser_read_fix.sql (${rpc.error.message})`
+      : null,
+    via: !rpc.error ? 'rpc' : 'table',
+  };
+}
+
+/** Superuser-only: save a preference for another employee (chat backfill). */
+export async function adminInsertUserMemory(input: {
+  userId: string;
+  fact: string;
+  category: UserMemoryCategory;
+  sourceType?: string;
+}): Promise<string | null> {
+  const { data, error } = await supabase.rpc('admin_insert_ai_user_memory', {
+    p_user_id: input.userId,
+    p_fact: input.fact,
+    p_category: input.category,
+    p_source_type: input.sourceType || 'admin_chat_backfill',
+  });
+  if (error) {
+    console.error('admin_insert_ai_user_memory failed', error);
+    return null;
+  }
+  return typeof data === 'string' ? data : data ? String(data) : null;
+}
+
+export function plainTextFromChatContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && 'text' in part) {
+          return String((part as { text?: string }).text || '');
+        }
+        return '';
+      })
+      .join(' ');
+  }
+  if (content && typeof content === 'object' && 'text' in content) {
+    return String((content as { text?: string }).text || '');
+  }
+  return '';
+}
+
+function categoryFromToolArg(raw: unknown): UserMemoryCategory {
+  const value = String(raw || 'preference').toLowerCase();
+  if (value === 'tone' || value === 'language' || value === 'format' || value === 'workflow' || value === 'preference') {
+    return value;
+  }
+  return 'preference';
+}
+
+function prefsFromSaveUserMemoryToolCalls(
+  message: {
+    role?: string;
+    content?: unknown;
+    tool_calls?: Array<{ function?: { name?: string; arguments?: string }; name?: string; arguments?: string }>;
+  },
+): Array<{ fact: string; category: UserMemoryCategory }> {
+  const out: Array<{ fact: string; category: UserMemoryCategory }> = [];
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  for (const call of calls) {
+    const name = String(call?.function?.name || call?.name || '');
+    if (name !== 'save_user_memory') continue;
+    const rawArgs = call?.function?.arguments || call?.arguments || '';
+    try {
+      const args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs;
+      const fact = String(args?.fact || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+      if (fact.length < 8 || isTaskDump(fact)) continue;
+      out.push({ fact, category: categoryFromToolArg(args?.category) });
+    } catch {
+      // ignore malformed tool args
+    }
+  }
+  if (message.role === 'tool') {
+    const text = plainTextFromChatContent(message.content);
+    if (/save_user_memory|"saved"\s*:/.test(text)) {
+      try {
+        const parsed = JSON.parse(text) as { saved?: { fact?: string; category?: string }; fact?: string; category?: string };
+        const fact = String(parsed?.saved?.fact || parsed?.fact || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 220);
+        if (fact.length >= 8 && !isTaskDump(fact)) {
+          out.push({ fact, category: categoryFromToolArg(parsed?.saved?.category || parsed?.category) });
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return out;
+}
+
+/** Pull durable preference candidates out of saved chat transcripts. */
+export function preferenceCandidatesFromChatMessages(
+  messages: Array<{
+    role?: string;
+    content?: unknown;
+    promptContent?: unknown;
+    tool_calls?: Array<{ function?: { name?: string; arguments?: string }; name?: string; arguments?: string }>;
+  }>,
+): Array<{ fact: string; category: UserMemoryCategory }> {
+  const seen = new Set<string>();
+  const out: Array<{ fact: string; category: UserMemoryCategory }> = [];
+  const add = (item: { fact: string; category: UserMemoryCategory }) => {
+    const key = item.fact.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(item);
+  };
+  for (const message of messages) {
+    for (const item of prefsFromSaveUserMemoryToolCalls(message)) add(item);
+    if (message.role !== 'user') continue;
+    const text = (
+      plainTextFromChatContent(message.promptContent) || plainTextFromChatContent(message.content)
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) continue;
+    for (const item of memoriesFromUserText(text)) add(item);
+  }
+  return out;
+}
+
+/** Recent user asks for admin diagnosis when no prefs were saved. */
+export function recentUserAsksFromChatMessages(
+  messages: Array<{ role?: string; content?: unknown; promptContent?: unknown }>,
+  limit = 6,
+): string[] {
+  const asks: string[] = [];
+  for (let i = messages.length - 1; i >= 0 && asks.length < limit; i -= 1) {
+    const message = messages[i];
+    if (message?.role !== 'user') continue;
+    const text = (
+      plainTextFromChatContent(message.promptContent) || plainTextFromChatContent(message.content)
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text || text === 'AI is thinking...' || text === 'Looking up CRM data...') continue;
+    if (isCannedAsk(text)) continue;
+    asks.push(text.length > 160 ? `${text.slice(0, 160).trim()}…` : text);
+  }
+  return asks;
+}
+
 /** language/tone/format first, then confidence × evidence, then recency. */
 export function rankUserMemories<T extends AiUserMemoryRow & { updated_at?: string | null }>(
   rows: T[],
@@ -130,7 +338,12 @@ export async function upsertUserMemory(input: {
 
   const existing = await listActiveUserMemories(40);
   const match = existing.find((row) => similarFacts(row.fact, input.fact));
-  const user = (await supabase.auth.getUser()).data.user;
+  // Prefer getSession (local) over getUser (network + auth lock) so preference
+  // saves are not dropped when Navigator locks time out under load.
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  const user = session?.user ?? (await supabase.auth.getUser()).data.user;
   if (!user) return null;
 
   if (match) {
@@ -428,7 +641,10 @@ function styleMemoriesFromText(text: string): Array<{ fact: string; category: Us
   if (/\b(long (reply|draft|email)|profesional|professional reply|formal reply)\b/i.test(text)) {
     found.push({ fact: 'Prefers long professional client replies', category: 'tone' });
   }
-  if (/\b(short|concise|brief)\b/i.test(text) && /\b(reply|draft|email|answer|summary)\b/i.test(text)) {
+  if (
+    (/\b(short|concise|brief)\b/i.test(text) && /\b(reply|draft|email|answer|summary)\b/i.test(text)) ||
+    /(תשובה|מייל|טיוטה|ניסוח).{0,30}(קצר|קצרה|ממוקד)|(^|[\s,])קצר(ה)?([\s,]|$)/i.test(text)
+  ) {
     found.push({ fact: 'Prefers short concise replies', category: 'format' });
   }
   if (/\b(more )?personal|warmer|less formal|more human|too (formal|salesy|generic|robotic)\b/i.test(text)) {
@@ -453,7 +669,8 @@ function styleMemoriesFromText(text: string): Array<{ fact: string; category: Us
   }
   if (
     (/\b(hebrew|עברית)\b/i.test(text) && /\b(reply|draft|email|write|whatsapp|always|prefer|in)\b/i.test(text)) ||
-    /\b(always|prefer|from now on).{0,40}\b(hebrew|עברית)\b/i.test(text)
+    /\b(always|prefer|from now on).{0,40}\b(hebrew|עברית)\b/i.test(text) ||
+    /(תכתוב|לכתוב|תשובה|מייל|וואטסאפ).{0,40}עברית|עברית.{0,40}(תכתוב|לכתוב|תשובה|מייל)/i.test(text)
   ) {
     found.push({ fact: 'Prefers Hebrew for client drafts', category: 'language' });
   }

@@ -222,6 +222,8 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
   const [viewerDocs, setViewerDocs] = useState<DocumentViewerItem[]>([]);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
+  const currencySelectionLockedRef = useRef(false);
+  const expensesLoadSeq = useRef(0);
 
   const identity = useMemo(
     () => resolveLeadFeeIdentity(client),
@@ -234,28 +236,33 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
       setLoading(false);
       return;
     }
+    const seq = ++expensesLoadSeq.current;
     setLoading(true);
     try {
       const rows = await fetchLeadExpenses(identity);
+      if (seq !== expensesLoadSeq.current) return;
       setExpenses(rows);
       try {
         const docs = await fetchFinanceDocsByDestinationIds(
           'lead_expenses',
           rows.map((row) => row.id),
         );
-        const next = new Map<number, { entryId: number; documents: FinanceExpenseDocumentRow[] }>();
-        docs.forEach((value, key) => next.set(Number(key), value));
-        setDocsByExpenseId(next);
-      } catch {
-        setDocsByExpenseId(new Map());
-      }
-    } catch (err: any) {
-      console.error('[FinancesLeadExpensesSection] load:', err);
-      toast.error(err?.message || 'Failed to load expenses');
-    } finally {
-      setLoading(false);
+      const next = new Map<number, { entryId: number; documents: FinanceExpenseDocumentRow[] }>();
+      docs.forEach((value, key) => next.set(Number(key), value));
+      if (seq !== expensesLoadSeq.current) return;
+      setDocsByExpenseId(next);
+    } catch {
+      if (seq !== expensesLoadSeq.current) return;
+      setDocsByExpenseId(new Map());
     }
-  }, [identity]);
+  } catch (err: any) {
+    if (seq !== expensesLoadSeq.current) return;
+    console.error('[FinancesLeadExpensesSection] load:', err);
+    toast.error(err?.message || 'Failed to load expenses');
+  } finally {
+    if (seq === expensesLoadSeq.current) setLoading(false);
+  }
+}, [identity]);
 
   useEffect(() => {
     void loadExpenses();
@@ -273,6 +280,7 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
     setEditingId(null);
     setExpenseTypeId('');
     setAmount('');
+    currencySelectionLockedRef.current = false;
     setCurrencyId('');
     setExpenseDate('');
     setNotes('');
@@ -329,12 +337,20 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
           setExpenseTypeId('');
         }
 
-        if (
-          preferred?.currencyId &&
-          currencyRows.some((c) => String(c.id) === String(preferred.currencyId))
-        ) {
-          setCurrencyId(String(preferred.currencyId));
-        } else if (!preferred?.currencyId) {
+        setCurrencyId((current) => {
+          if (
+            currencySelectionLockedRef.current &&
+            currencyRows.some((c) => String(c.id) === current)
+          ) {
+            return current;
+          }
+          if (
+            preferred?.currencyId &&
+            currencyRows.some((c) => String(c.id) === String(preferred.currencyId))
+          ) {
+            return String(preferred.currencyId);
+          }
+          if (preferred?.currencyId) return current;
           const leadCurrencyId =
             client?.currency_id != null ? String(client.currency_id) : '';
           const leadCurrencyName = String(
@@ -347,8 +363,8 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
               c.iso_code === leadCurrencyName ||
               (leadCurrencyName === '₪' && (c.name === '₪' || c.iso_code === 'ILS')),
           );
-          setCurrencyId(String(matchById?.id ?? matchByName?.id ?? currencyRows[0]?.id ?? ''));
-        }
+          return String(matchById?.id ?? matchByName?.id ?? currencyRows[0]?.id ?? '');
+        });
 
         if (
           preferred?.contactId &&
@@ -421,6 +437,7 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
 
   const openEditDrawer = (row: LeadExpenseRow) => {
     setOpenRowMenuId(null);
+    currencySelectionLockedRef.current = false;
     setDrawerMode('single');
     setEditingId(row.id);
     setExpenseTypeId(row.expense_type_id);
@@ -510,6 +527,7 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
           expenseTypeId,
           totalAmount: amountNum,
           currencyId: Number.isFinite(currencyNum as number) ? currencyNum : null,
+          currency: currencyCode,
           expenseDate: expenseDate || null,
           notes,
           includeVat,
@@ -524,6 +542,7 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
           expenseTypeId,
           amount: amountNum,
           currencyId: Number.isFinite(currencyNum as number) ? currencyNum : null,
+          currency: currencyCode,
           expenseDate: expenseDate || null,
           notes,
           includeVat,
@@ -540,6 +559,7 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
           expenseTypeId,
           amount: amountNum,
           currencyId: Number.isFinite(currencyNum as number) ? currencyNum : null,
+          currency: currencyCode,
           expenseDate: expenseDate || null,
           notes,
           includeVat,
@@ -962,7 +982,10 @@ const FinancesLeadExpensesSection: React.FC<FinancesLeadExpensesSectionProps> = 
                         <select
                           className="select select-bordered w-full"
                           value={currencyId}
-                          onChange={(e) => setCurrencyId(e.target.value)}
+                          onChange={(e) => {
+                            currencySelectionLockedRef.current = true;
+                            setCurrencyId(e.target.value);
+                          }}
                           disabled={saving}
                         >
                           {currencies.map((c) => (

@@ -2,10 +2,7 @@ import { supabase } from './supabase';
 import { convertToNIS, ensureBoiRatesReady } from './boiCurrencyConversion';
 import type { LeadFeeIdentity } from './leadSubcontractorFees';
 import { resolveLeadFeeIdentity } from './leadSubcontractorFees';
-import {
-  displaySymbolForPaymentSave,
-  resolveCurrencyIdForSave,
-} from './paymentPlanCurrency';
+import { currencyFieldsForPaymentSave } from './paymentPlanCurrency';
 import { calculatePaymentPlanVatAmount } from './paymentPlanVat';
 import { isExpenseNoVatPayment } from './proformaVat';
 
@@ -262,19 +259,19 @@ async function createFinanceExpenseRow(input: {
   contactName: string;
   amount: number;
   currencyId: number | null;
+  /** ISO code, name, or symbol the user picked. Kept beside the id so refresh does not fall back to ₪. */
+  currency?: string | null;
   expenseDate?: string | null;
   includeVat: boolean;
   paidBy: LeadExpensePaidBy;
   notes: string;
 }): Promise<{ paymentPlanId: number | null; legacyPaymentPlanRowId: number | null }> {
-  const currencyId = resolveCurrencyIdForSave(
-    { currency_id: input.currencyId },
-    undefined,
-  );
-  const currency = displaySymbolForPaymentSave(
-    { currency_id: currencyId },
-    undefined,
-  );
+  const savedCurrency = currencyFieldsForPaymentSave({
+    currency: input.currency,
+    currencyId: input.currencyId,
+  });
+  const currencyId = savedCurrency.currency_id;
+  const currency = savedCurrency.currency;
   const vatValue = resolveExpenseVatAmount({
     amount: input.amount,
     includeVat: input.includeVat,
@@ -355,6 +352,7 @@ async function updateFinanceExpenseRow(input: {
   contactName: string;
   amount: number;
   currencyId: number | null;
+  currency?: string | null;
   expenseDate?: string | null;
   includeVat: boolean;
   paidBy: LeadExpensePaidBy;
@@ -367,14 +365,12 @@ async function updateFinanceExpenseRow(input: {
     return createFinanceExpenseRow(input);
   }
 
-  const currencyId = resolveCurrencyIdForSave(
-    { currency_id: input.currencyId },
-    undefined,
-  );
-  const currency = displaySymbolForPaymentSave(
-    { currency_id: currencyId },
-    undefined,
-  );
+  const savedCurrency = currencyFieldsForPaymentSave({
+    currency: input.currency,
+    currencyId: input.currencyId,
+  });
+  const currencyId = savedCurrency.currency_id;
+  const currency = savedCurrency.currency;
   const vatValue = resolveExpenseVatAmount({
     amount: input.amount,
     includeVat: input.includeVat,
@@ -632,6 +628,7 @@ export async function insertLeadExpense(input: {
   expenseTypeId: string;
   amount: number;
   currencyId: number | null;
+  currency?: string | null;
   expenseDate?: string | null;
   notes?: string | null;
   includeVat?: boolean;
@@ -656,12 +653,18 @@ export async function insertLeadExpense(input: {
     notes: input.notes,
   });
 
+  const savedCurrency = currencyFieldsForPaymentSave({
+    currency: input.currency,
+    currencyId: input.currencyId,
+  });
+
   const financeIds = await createFinanceExpenseRow({
     identity: input.identity,
     contactId: input.contactId,
     contactName,
     amount: input.amount,
-    currencyId: input.currencyId,
+    currencyId: savedCurrency.currency_id,
+    currency: savedCurrency.currency,
     expenseDate: input.expenseDate,
     includeVat,
     paidBy: flags.paid_by,
@@ -675,7 +678,7 @@ export async function insertLeadExpense(input: {
     lead_number: input.identity.leadNumber || null,
     expense_type_id: input.expenseTypeId,
     amount: input.amount,
-    currency_id: input.currencyId,
+    currency_id: savedCurrency.currency_id,
     expense_date: input.expenseDate?.trim() || null,
     notes: input.notes?.trim() || null,
     include_vat: includeVat,
@@ -732,6 +735,7 @@ export async function insertSplitLeadExpenses(input: {
   expenseTypeId: string;
   totalAmount: number;
   currencyId: number | null;
+  currency?: string | null;
   expenseDate?: string | null;
   notes?: string | null;
   includeVat?: boolean;
@@ -762,14 +766,12 @@ export async function insertSplitLeadExpenses(input: {
 
   const includeVat = Boolean(input.includeVat);
   const flags = normalizePaidFlags(input);
-  const currencyId = resolveCurrencyIdForSave(
-    { currency_id: input.currencyId },
-    undefined,
-  );
-  const currency = displaySymbolForPaymentSave(
-    { currency_id: currencyId },
-    undefined,
-  );
+  const savedCurrency = currencyFieldsForPaymentSave({
+    currency: input.currency,
+    currencyId: input.currencyId,
+  });
+  const currencyId = savedCurrency.currency_id;
+  const currency = savedCurrency.currency;
   const [typeLabel, createdByDisplay] = await Promise.all([
     resolveExpenseTypeLabel(input.expenseTypeId),
     resolveCreatedByDisplayName(),
@@ -830,6 +832,7 @@ export async function updateLeadExpense(input: {
   expenseTypeId: string;
   amount: number;
   currencyId: number | null;
+  currency?: string | null;
   expenseDate?: string | null;
   notes?: string | null;
   includeVat?: boolean;
@@ -860,6 +863,10 @@ export async function updateLeadExpense(input: {
     typeLabel,
     notes: input.notes,
   });
+  const savedCurrency = currencyFieldsForPaymentSave({
+    currency: input.currency,
+    currencyId: input.currencyId,
+  });
 
   const financeIds = await updateFinanceExpenseRow({
     identity: input.identity,
@@ -872,7 +879,8 @@ export async function updateLeadExpense(input: {
     contactId: input.contactId,
     contactName,
     amount: input.amount,
-    currencyId: input.currencyId,
+    currencyId: savedCurrency.currency_id,
+    currency: savedCurrency.currency,
     expenseDate: input.expenseDate,
     includeVat,
     paidBy: flags.paid_by,
@@ -884,7 +892,7 @@ export async function updateLeadExpense(input: {
     .update({
       expense_type_id: input.expenseTypeId,
       amount: input.amount,
-      currency_id: input.currencyId,
+      currency_id: savedCurrency.currency_id,
       expense_date: input.expenseDate?.trim() || null,
       notes: input.notes?.trim() || null,
       include_vat: includeVat,

@@ -155,16 +155,118 @@ export function displaySymbolForPaymentSave(
   },
   availableCurrencies?: AccountingCurrencyRow[],
 ): string {
-  const id = resolveCurrencyIdForSave(input, availableCurrencies);
-  const match = findAccountingCurrency(input.currency, id, availableCurrencies);
-  if (match) return mapLeadCurrencyToSymbol(match.iso_code || match.name);
-  // Token first: this is the save path, so the token is the currency the user just picked.
+  // Token first, and before any id lookup. A freshly picked "$" often arrives beside the previous
+  // currency_id. Looking the id up in `availableCurrencies` first turned that save back into ₪,
+  // and the next refresh painted the old currency over the one the user chose.
   const fromToken = symbolFromCurrencyToken(input.currency);
-  if (fromToken) return fromToken;
+  if (fromToken) {
+    const tokenMatch = findAccountingCurrency(input.currency, null, availableCurrencies);
+    if (tokenMatch) return mapLeadCurrencyToSymbol(tokenMatch.iso_code || tokenMatch.name);
+    return fromToken;
+  }
+  const id = resolveCurrencyIdForSave(
+    { currencyId: input.currencyId, currency_id: input.currency_id },
+    availableCurrencies,
+  );
+  const match = findAccountingCurrency(null, id, availableCurrencies);
+  if (match) return mapLeadCurrencyToSymbol(match.iso_code || match.name);
   // Token said nothing, so read the id the row stores. Without this the id was dropped entirely
   // whenever `availableCurrencies` was not supplied — which is every proforma page — and a USD plan
   // rendered as ₪.
   return symbolFromCurrencyId(input.currencyId ?? input.currency_id) ?? '₪';
+}
+
+/**
+ * Currency text + id to write on a payment or expense row.
+ *
+ * A live picker id (`currencyId`) or a token that names a catalog row wins over `currency_id`.
+ * Edit saves were spreading the row's old id back on top of the new selection, so the write
+ * stored shekels and the refresh put them back on screen.
+ */
+export function currencyFieldsForPaymentSave(
+  input: {
+    currency?: string | null;
+    currencyId?: number | string | null;
+    currency_id?: number | string | null;
+  },
+  availableCurrencies?: AccountingCurrencyRow[],
+): { currency: string; currency_id: number } {
+  const liveId = pickCurrencyId(input.currencyId);
+  const token = symbolFromCurrencyToken(input.currency);
+  if (token) {
+    const match = findAccountingCurrency(input.currency, null, availableCurrencies);
+    if (match) {
+      return {
+        currency: mapLeadCurrencyToSymbol(match.iso_code || match.name),
+        currency_id: Number(match.id),
+      };
+    }
+    if (liveId != null) return { currency: token, currency_id: liveId };
+    return {
+      currency: token,
+      currency_id: resolveCurrencyIdForSave({ currency: token }, availableCurrencies),
+    };
+  }
+  const currency_id = liveId ?? resolveCurrencyIdForSave(input, availableCurrencies);
+  return {
+    currency: displaySymbolForPaymentSave({ currency: null, currency_id }, availableCurrencies),
+    currency_id,
+  };
+}
+
+const KNOWN_DISPLAY_SYMBOLS = new Set(['₪', '$', '€', '£']);
+
+/**
+ * Symbol + id to show for a row already stored.
+ *
+ * A blank, `?`, or shekel token must not cover a non-shekel `currency_id`. That token is what got
+ * written when the id was ignored, and reading it back on refresh replaced the currency the user
+ * saved. An explicit dollar/euro/pound token still wins over a stale id.
+ */
+export function displayCurrencyForStoredRow(
+  input: {
+    currency?: string | null;
+    currencyId?: number | string | null;
+    currency_id?: number | string | null;
+  },
+  availableCurrencies?: AccountingCurrencyRow[],
+): { displaySymbol: string; currencyId: number | null } {
+  const currencyId = pickCurrencyId(input.currencyId, input.currency_id);
+  const fromId =
+    currencyId != null
+      ? displaySymbolForPaymentSave({ currency: null, currency_id: currencyId }, availableCurrencies)
+      : null;
+  const fromToken = symbolFromCurrencyToken(input.currency);
+  if (fromToken && KNOWN_DISPLAY_SYMBOLS.has(fromToken)) {
+    if (fromToken === '₪' && fromId && fromId !== '₪') {
+      return { displaySymbol: fromId, currencyId };
+    }
+    const tokenId = resolveCurrencyIdForSave({ currency: fromToken }, availableCurrencies);
+    return {
+      displaySymbol: fromToken,
+      currencyId: tokenId,
+    };
+  }
+  if (fromId && currencyId != null) return { displaySymbol: fromId, currencyId };
+  return {
+    displaySymbol: fromToken || fromId || '₪',
+    currencyId: currencyId ?? (fromToken ? resolveCurrencyIdForSave({ currency: fromToken }, availableCurrencies) : null),
+  };
+}
+
+/** PostgREST embeds a many-to-one as an object or, depending on the relationship, a one-item array. */
+export function firstEmbeddedCurrency(
+  value: AccountingCurrencyRow | AccountingCurrencyRow[] | null | undefined,
+): AccountingCurrencyRow | null {
+  if (value == null) return null;
+  const row = Array.isArray(value) ? value[0] : value;
+  if (!row) return null;
+  const id = Number(row.id);
+  return {
+    id: Number.isFinite(id) ? id : 0,
+    name: String(row.name ?? ''),
+    iso_code: String(row.iso_code ?? ''),
+  };
 }
 
 export function displaySymbolFromAccountingRow(

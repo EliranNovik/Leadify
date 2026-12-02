@@ -116,10 +116,12 @@ const AnchorDropdownPortal: React.FC<{
 
 import { generateProformaName } from '../../lib/proforma';
 import {
+  currencyFieldsForPaymentSave,
   currencyIdFromSymbol,
+  displayCurrencyForStoredRow,
   displaySymbolForPaymentSave,
-  displaySymbolFromAccountingRow,
   findAccountingCurrency,
+  firstEmbeddedCurrency,
   isNisCurrency,
   mapLeadCurrencyToSymbol as mapPaymentCurrencyToSymbol,
   resolveCurrencyIdForSave,
@@ -1131,8 +1133,16 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     return '₪';
   };
 
+  const autoPlanCurrencyTouchedRef = useRef(false);
+  const autoPlanClientIdRef = useRef<string | null>(null);
+
   // Update autoPlanData currency and contact when client changes
   useEffect(() => {
+    const clientId = client?.id != null ? String(client.id) : null;
+    if (autoPlanClientIdRef.current !== clientId) {
+      autoPlanClientIdRef.current = clientId;
+      autoPlanCurrencyTouchedRef.current = false;
+    }
     if (client) {
       const isLegacyLead = client?.lead_type === 'legacy' || client?.id?.toString().startsWith('legacy_');
       let currency = '₪'; // Default
@@ -1257,7 +1267,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
 
         return {
           ...prev,
-          currency,
+          currency: autoPlanCurrencyTouchedRef.current ? prev.currency : currency,
           totalAmount,
           paymentAmounts,
           // Set default contact to main client name if not set
@@ -2298,6 +2308,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
 
   // Use a ref to track if we're currently fetching to prevent infinite loops
   const isFetchingRef = React.useRef(false);
+  const financePlanLoadSeq = React.useRef(0);
   const contactsLoadedRef = React.useRef<string | null>(null);
   const cacheRestoredRef = React.useRef(false);
   const restoredContactsRef = React.useRef<any[] | null>(null);
@@ -2390,6 +2401,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
       const contactsAlreadyLoaded = contactsLoadedRef.current === clientIdKey && (contacts.length > 0 || (restoredContactsRef.current && restoredContactsRef.current.length > 0));
 
       isFetchingRef.current = true;
+      const loadSeq = ++financePlanLoadSeq.current;
       if (!cacheRestoredRef.current) setIsLoadingFinancePlan(true);
 
       // CRITICAL: Ensure contacts are loaded BEFORE fetching payment plans
@@ -2441,6 +2453,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
             .select(`
               *,
               accounting_currencies!finances_paymentplanrow_currency_id_fkey (
+                id,
                 name,
                 iso_code
               ),
@@ -2572,7 +2585,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
             `)
             .eq('lead_id', client.id) // Use the specific lead_id for this lead/sublead
             .is('cancel_date', null)
-            .order('date', { ascending: true });
+            .order('due_date', { ascending: true });
 
           // CRITICAL: Only filter by lead_id - don't filter by client_id
           // Multiple leads can share the same contact (client_id), so we must match by lead_id first
@@ -2654,23 +2667,18 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
             const processedPayments = data.map(plan => {
               const value = Number(plan.value || 0);
 
-              // Get currency from the joined accounting_currencies table
-              let currency = '₪'; // Default fallback
-              let currencyId = plan.currency_id;
-
-              if (plan.accounting_currencies && plan.accounting_currencies.name) {
-                currency = displaySymbolFromAccountingRow(plan.accounting_currencies);
-                currencyId = plan.accounting_currencies.id;
-              } else if (plan.currency_id) {
-                // If we have currency_id but no joined data, use a simple mapping
-                switch (plan.currency_id) {
-                  case 1: currency = '₪'; break; // NIS
-                  case 2: currency = '€'; break; // EUR
-                  case 3: currency = '$'; break; // USD
-                  case 4: currency = '£'; break; // GBP
-                  default: currency = '₪'; break;
-                }
-              }
+              const embeddedCurrency = firstEmbeddedCurrency(plan.accounting_currencies);
+              const storedCurrency = displayCurrencyForStoredRow(
+                {
+                  currency: embeddedCurrency
+                    ? (embeddedCurrency.iso_code || embeddedCurrency.name)
+                    : null,
+                  currency_id: embeddedCurrency?.id || plan.currency_id,
+                },
+                availableCurrencies,
+              );
+              const currency = storedCurrency.displaySymbol;
+              const currencyId = storedCurrency.currencyId ?? plan.currency_id;
 
               const valueVat = readPaymentPlanVatFromRow(
                 {
@@ -2817,7 +2825,11 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
             const processedPayments = data.map(plan => {
               const value = Number(plan.value);
               const valueVat = readPaymentPlanVatFromRow(plan, false);
-              const currency = mapPaymentCurrencyToSymbol(plan.currency || '₪');
+              const storedCurrency = displayCurrencyForStoredRow(
+                { currency: plan.currency, currency_id: plan.currency_id },
+                availableCurrencies,
+              );
+              const currency = storedCurrency.displaySymbol;
 
               const paymentTotal = value + valueVat;
 
@@ -2826,6 +2838,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                 value,
                 valueVat,
                 currency,
+                currencyId: storedCurrency.currencyId,
                 paymentTotal
               };
             });
@@ -2867,7 +2880,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
 
             // Calculate total per contact and then calculate percentages
             payments = processedPayments.map(processed => {
-              const { plan, value, valueVat, currency, paymentTotal } = processed;
+              const { plan, value, valueVat, currency, currencyId, paymentTotal } = processed;
 
               const contactName = plan.client_name || 'Unknown Contact';
               const orderText = typeof plan.payment_order === 'number' ? getOrderText(plan.payment_order) : (plan.payment_order || 'First Payment');
@@ -2890,7 +2903,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                 paid_at: plan.paid_at || null,
                 paid_by: plan.paid_by || null,
                 currency,
-                currency_id: plan.currency_id ?? currencyIdFromSymbol(currency) ?? null,
+                currency_id: currencyId ?? plan.currency_id ?? null,
                 isLegacy: false,
                 ready_to_pay: plan.ready_to_pay || false, // Include ready_to_pay field
                 ready_to_pay_text: (plan as any).ready_to_pay_text || null,
@@ -2920,6 +2933,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           payments.forEach(payment => {
             newPaidMap[payment.id.toString()] = payment.paid || false;
           });
+          if (loadSeq !== financePlanLoadSeq.current) return;
           setPaidMap(newPaidMap);
 
           setFinancePlan({
@@ -2928,14 +2942,16 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
             payments: payments,
           });
           void loadLinkPaidPlanIds(client.id, payments.map((p) => p.id));
-        } else {
+        } else if (loadSeq === financePlanLoadSeq.current) {
           setFinancePlan(null);
           setPaidMap({});
         }
       } catch (error) {
         console.error('Error fetching payment plans:', error);
-        setFinancePlan(null);
-        setPaidMap({});
+        if (loadSeq === financePlanLoadSeq.current) {
+          setFinancePlan(null);
+          setPaidMap({});
+        }
       } finally {
         cacheRestoredRef.current = false;
         setIsLoadingFinancePlan(false);
@@ -3147,6 +3163,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
 
   const refreshPaymentPlans = async () => {
     if (!client?.id) return;
+    const loadSeq = ++financePlanLoadSeq.current;
 
     try {
       const planIds = (financePlan?.payments || []).map((p) => p.id);
@@ -3218,6 +3235,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           .select(`
                   *,
                   accounting_currencies!finances_paymentplanrow_currency_id_fkey (
+                    id,
                     name,
                     iso_code
                   ),
@@ -3288,22 +3306,18 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           const processedPayments = data.map(plan => {
             const value = Number(plan.value || 0);
 
-            // Get currency from the joined accounting_currencies table
-            let currency = '₪'; // Default fallback
-            let currencyId = plan.currency_id;
-
-            if (plan.accounting_currencies && plan.accounting_currencies.name) {
-              currency = displaySymbolFromAccountingRow(plan.accounting_currencies);
-              currencyId = plan.accounting_currencies.id;
-            } else if (plan.currency_id) {
-              switch (plan.currency_id) {
-                case 1: currency = '₪'; break;
-                case 2: currency = '€'; break;
-                case 3: currency = '$'; break;
-                case 4: currency = '£'; break;
-                default: currency = '₪'; break;
-              }
-            }
+            const embeddedCurrency = firstEmbeddedCurrency(plan.accounting_currencies);
+            const storedCurrency = displayCurrencyForStoredRow(
+              {
+                currency: embeddedCurrency
+                  ? (embeddedCurrency.iso_code || embeddedCurrency.name)
+                  : null,
+                currency_id: embeddedCurrency?.id || plan.currency_id,
+              },
+              availableCurrencies,
+            );
+            const currency = storedCurrency.displaySymbol;
+            const currencyId = storedCurrency.currencyId ?? plan.currency_id;
 
             const valueVat = readPaymentPlanVatFromRow(
               {
@@ -3432,7 +3446,11 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           const processedPayments = data.map(plan => {
             const value = Number(plan.value);
             const valueVat = readPaymentPlanVatFromRow(plan, false);
-            const currency = mapPaymentCurrencyToSymbol(plan.currency || '₪');
+            const storedCurrency = displayCurrencyForStoredRow(
+              { currency: plan.currency, currency_id: plan.currency_id },
+              availableCurrencies,
+            );
+            const currency = storedCurrency.displaySymbol;
 
             const paymentTotal = value + valueVat;
 
@@ -3441,6 +3459,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
               value,
               valueVat,
               currency,
+              currencyId: storedCurrency.currencyId,
               paymentTotal
             };
           });
@@ -3482,7 +3501,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
 
           // Calculate total per contact and then calculate percentages
           payments = processedPayments.map(processed => {
-            const { plan, value, valueVat, currency, paymentTotal } = processed;
+            const { plan, value, valueVat, currency, currencyId, paymentTotal } = processed;
 
             const contactName = plan.client_name || 'Unknown Contact';
             const orderText = typeof plan.payment_order === 'number' ? getOrderText(plan.payment_order) : (plan.payment_order || 'First Payment');
@@ -3505,7 +3524,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
               paid_at: plan.paid_at || null,
               paid_by: plan.paid_by || null,
               currency,
-              currency_id: plan.currency_id ?? currencyIdFromSymbol(currency) ?? null,
+              currency_id: currencyId ?? plan.currency_id ?? null,
               isLegacy: false,
               ready_to_pay: plan.ready_to_pay || false,
               ready_to_pay_by: plan.ready_to_pay_by || null,
@@ -3530,6 +3549,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
         payments.forEach(payment => {
           newPaidMap[payment.id.toString()] = payment.paid || false;
         });
+        if (loadSeq !== financePlanLoadSeq.current) return;
         setPaidMap(newPaidMap);
 
         setFinancePlan({
@@ -3549,7 +3569,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           paymentPlanIds: payments.map((p) => p.id),
         });
         setTaxReceiptByPlanId(taxReceipts);
-      } else {
+      } else if (loadSeq === financePlanLoadSeq.current) {
         setFinancePlan(null);
         setPaidMap({});
       }
@@ -4527,10 +4547,14 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
         // Parse due_percent to remove % sign if present
         const duePercentValue = parseDuePercent(paymentDataToUse.duePercent);
 
-        const currencyId = resolveCurrencyIdForSave(
-          { ...paymentDataToUse, currency_id: originalPayment.currency_id },
+        const savedEdit = currencyFieldsForPaymentSave(
+          {
+            currency: paymentDataToUse.currency,
+            currencyId: paymentDataToUse.currencyId,
+          },
           availableCurrencies,
         );
+        const currencyId = savedEdit.currency_id;
 
         // Recalculate VAT for legacy on save (17% before 2025-01-01, 18% on or after; legacy uses date column)
         const legacyVatValue = calculatePaymentPlanVatAmount(
@@ -4573,14 +4597,15 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           paymentDataToUseValueVat: paymentDataToUse.valueVat
         });
 
-        const savedEditCurrency = displaySymbolForPaymentSave(
-          { ...paymentDataToUse, currency_id: originalPayment.currency_id },
+        const savedEdit = currencyFieldsForPaymentSave(
+          {
+            currency: paymentDataToUse.currency,
+            currencyId: paymentDataToUse.currencyId,
+          },
           availableCurrencies,
         );
-        const savedEditCurrencyId = resolveCurrencyIdForSave(
-          { ...paymentDataToUse, currency_id: originalPayment.currency_id },
-          availableCurrencies,
-        );
+        const savedEditCurrency = savedEdit.currency;
+        const savedEditCurrencyId = savedEdit.currency_id;
 
         const { error: newError } = await supabase
           .from('payment_plans')
@@ -5281,13 +5306,10 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
         }
 
         // Determine currency_id based on the payment currency
-        const { currency_id: currencyId, currency } = (() => {
-          const resolved = {
-            currency_id: resolveCurrencyIdForSave(dataToSave, availableCurrencies),
-            currency: displaySymbolForPaymentSave(dataToSave, availableCurrencies),
-          };
-          return resolved;
-        })();
+        const { currency_id: currencyId, currency } = currencyFieldsForPaymentSave(
+          { currency: dataToSave.currency, currencyId: dataToSave.currencyId },
+          availableCurrencies,
+        );
 
         // Map payment order strings to numeric values for legacy payments
         const getOrderNumber = (orderString: string): number => {
@@ -5380,8 +5402,12 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           throw new Error('Invalid lead ID');
         }
 
-        const savedCurrency = displaySymbolForPaymentSave(dataToSave, availableCurrencies);
-        const savedCurrencyId = resolveCurrencyIdForSave(dataToSave, availableCurrencies);
+        const savedCurrencyFields = currencyFieldsForPaymentSave(
+          { currency: dataToSave.currency, currencyId: dataToSave.currencyId },
+          availableCurrencies,
+        );
+        const savedCurrency = savedCurrencyFields.currency;
+        const savedCurrencyId = savedCurrencyFields.currency_id;
 
         const paymentData: any = {
           lead_id: leadIdForPayment, // Use the specific lead_id for this lead/sublead
@@ -5547,14 +5573,12 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
         }
 
         // Determine currency_id based on the payment currency
-        const currencyId = resolveCurrencyIdForSave(
+        const savedAutoCurrency = currencyFieldsForPaymentSave(
           { currency: autoPlanData.currency },
           availableCurrencies,
         );
-        const currency = displaySymbolForPaymentSave(
-          { currency: autoPlanData.currency, currency_id: currencyId },
-          availableCurrencies,
-        );
+        const currencyId = savedAutoCurrency.currency_id;
+        const currency = savedAutoCurrency.currency;
 
         // Helper function to convert text order to numeric (same as new leads logic)
         const getOrderNumber = (orderString: string): number => {
@@ -5774,6 +5798,11 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           paymentOrders.push(defaultOrder);
         }
 
+        const savedAutoCurrency = currencyFieldsForPaymentSave(
+          { currency: autoPlanData.currency },
+          availableCurrencies,
+        );
+
         for (let i = 0; i < autoPlanData.numberOfPayments; i++) {
           // Use actual payment amount if available, otherwise calculate from percentage
           const value = paymentAmounts[i] !== undefined ? paymentAmounts[i] : (totalAmount * Number(activePercents[i] || 0)) / 100;
@@ -5805,14 +5834,8 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
             client_name: autoPlanData.contact || client?.name || 'Main Contact',
             payment_order: orderText,
             notes: '',
-            currency: displaySymbolForPaymentSave(
-              { currency: autoPlanData.currency },
-              availableCurrencies,
-            ),
-            currency_id: resolveCurrencyIdForSave(
-              { currency: autoPlanData.currency },
-              availableCurrencies,
-            ),
+            currency: savedAutoCurrency.currency,
+            currency_id: savedAutoCurrency.currency_id,
             created_by: currentUserName,
             plan_number: planNumber, // Which of this contact's plans these rows belong to
           };
@@ -6493,7 +6516,10 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                         <select
                           className="select select-bordered w-full"
                           value={autoPlanData.currency}
-                          onChange={(e) => setAutoPlanData(prev => ({ ...prev, currency: e.target.value }))}
+                          onChange={(e) => {
+                            autoPlanCurrencyTouchedRef.current = true;
+                            setAutoPlanData(prev => ({ ...prev, currency: e.target.value }));
+                          }}
                         >
                           {availableCurrencies.length === 0 ? (
                             <>
@@ -8588,7 +8614,8 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                                                 setNewPaymentData((d: any) => ({
                                                   ...d,
                                                   currency: selectedCurrency,
-                                                  currencyId: selectedCurrencyData?.id || 1,
+                                                  currencyId: selectedCurrencyData?.id
+                                                    ?? resolveCurrencyIdForSave({ currency: selectedCurrency }, availableCurrencies),
                                                   includeVat: selectedIsNis ? (d.includeVat !== false) : false,
                                                   valueVat: vat
                                                 }));
@@ -8719,7 +8746,8 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                                                 setNewPaymentData((d: any) => ({
                                                   ...d,
                                                   currency: selectedCurrency,
-                                                  currencyId: selectedCurrencyData?.id || 1,
+                                                  currencyId: selectedCurrencyData?.id
+                                                    ?? resolveCurrencyIdForSave({ currency: selectedCurrency }, availableCurrencies),
                                                   includeVat: selectedIsNis ? (d.includeVat !== false) : false,
                                                   valueVat: vat
                                                 }));
@@ -9738,7 +9766,10 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                       <select
                         className="select select-bordered w-full"
                         value={autoPlanData.currency}
-                        onChange={(e) => setAutoPlanData(prev => ({ ...prev, currency: e.target.value }))}
+                        onChange={(e) => {
+                          autoPlanCurrencyTouchedRef.current = true;
+                          setAutoPlanData(prev => ({ ...prev, currency: e.target.value }));
+                        }}
                       >
                         {availableCurrencies.length === 0 ? (
                           <>

@@ -329,9 +329,19 @@ const RolesTab: React.FC<ClientTabProps> = ({
     return null;
   };
 
-  // Helper to get employee ID from role assignee — ID columns first (new and legacy)
+  // Employee for the person shown on the card (name + avatar + profile click).
+  // Prefer the assignee label over the id column: after a save (or a master→sublead
+  // display refresh) the name can update while case_handler_id / companion ids lag,
+  // which left the previous employee's photo on the card.
   const getEmployeeIdFromRole = (role: Role): string | number | null => {
     const employeesToUse = (allEmployeesProp && allEmployeesProp.length > 0) ? allEmployeesProp : allEmployees;
+
+    if (role.assignee && role.assignee !== '---' && !isUnassignedValue(role.assignee)) {
+      const byName = employeesToUse.find((emp: any) => {
+        return emp.display_name && emp.display_name.trim().toLowerCase() === role.assignee.trim().toLowerCase();
+      });
+      if (byName?.id != null) return byName.id;
+    }
 
     if (role.legacyFieldName) {
       const raw = (client as any)[role.legacyFieldName];
@@ -340,12 +350,11 @@ const RolesTab: React.FC<ClientTabProps> = ({
       }
     }
 
-    if (!role.assignee || role.assignee === '---') return null;
+    return null;
+  };
 
-    const employee = employeesToUse.find((emp: any) => {
-      return emp.display_name && emp.display_name.trim().toLowerCase() === role.assignee.trim().toLowerCase();
-    });
-    return employee?.id || null;
+  const resolveRoleEmployee = (role: Role) => {
+    return getEmployeeById(getEmployeeIdFromRole(role)) || getEmployeeById(role.assignee);
   };
 
   // Update local employees state when prop changes (employees are loaded in parent)
@@ -551,11 +560,21 @@ const RolesTab: React.FC<ClientTabProps> = ({
         title: 'Handler',
         assignee: isLegacyLead
           ? (() => {
+            // case_handler_id is the source of truth; the derived `handler` label can
+            // briefly (or wrongly) show a newer name while the id — and avatar — lag.
+            const handlerDisplayName = getEmployeeDisplayName((client as any).case_handler_id, employeesToUse);
+            if (
+              handlerDisplayName &&
+              handlerDisplayName !== '---' &&
+              handlerDisplayName.toLowerCase() !== 'not_assigned' &&
+              handlerDisplayName.toLowerCase() !== 'not assigned' &&
+              handlerDisplayName !== 'Loading...'
+            ) {
+              return handlerDisplayName;
+            }
             const fromJoin = legacyDisplay('handler');
             if (fromJoin) return fromJoin;
-            const handlerDisplayName = getEmployeeDisplayName((client as any).case_handler_id, employeesToUse);
-            if (!handlerDisplayName || handlerDisplayName === '---' || handlerDisplayName.toLowerCase() === 'not_assigned' || handlerDisplayName.toLowerCase() === 'not assigned') return '---';
-            return handlerDisplayName;
+            return '---';
           })()
           : resolveAssignee((client as any).handler, (client as any).case_handler_id),
         fieldName: 'handler',
@@ -1916,7 +1935,8 @@ const RolesTab: React.FC<ClientTabProps> = ({
                       <div className="flex items-center gap-3">
                         {hasAssignee ? (
                           <RoleEmployeeAvatar
-                            employee={getEmployeeById(getEmployeeIdFromRole(role)) || getEmployeeById(role.assignee)}
+                            key={`role-avatar-${role.id}-${String(getEmployeeIdFromRole(role) ?? role.assignee)}`}
+                            employee={resolveRoleEmployee(role)}
                             displayName={role.assignee}
                             size="md"
                             onOpenProfile={(employeeId) => navigate(`/my-profile/${employeeId}`)}
