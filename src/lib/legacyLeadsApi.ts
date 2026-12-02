@@ -48,6 +48,17 @@ export interface CombinedLead {
   /** Set when lead is linked to a master via linked_master_lead column */
   linked_master_lead?: string | number | null;
   category_id?: number | string | null;
+  /** Which Header multi-source path produced / annotated this row. */
+  searchMatchKind?:
+    | 'lead'
+    | 'contact'
+    | 'email'
+    | 'phone'
+    | 'case_handling_applicant'
+    | 'document'
+    | null;
+  /** Short subtitle for Header dropdown (e.g. Applicant: … / Doc: …). */
+  searchMatchHint?: string | null;
 }
 
 type SearchIntent =

@@ -496,7 +496,7 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
     const already = fees.some((f) => String(f.firm_id) === String(migrateFirmId));
     if (already) return;
 
-    await insertLeadSubcontractorFee({
+    const migrated = await insertLeadSubcontractorFee({
       identity,
       firmId: migrateFirmId,
       amount: Math.round(leadFee * 100) / 100,
@@ -504,6 +504,28 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
       notes: 'Migrated from lead record',
       createdBy: user?.id || null,
     });
+    const currencyCode =
+      currencies.find((c) => String(c.id) === String(currencyNum))?.iso_code ||
+      currencies.find((c) => String(c.id) === String(currencyNum))?.name ||
+      null;
+    try {
+      await ensureRegistryForKindDestination({
+        kind: 'subcontractor',
+        destinationId: migrated.id,
+        expenseDate: migrated.created_at?.slice(0, 10) || new Date().toISOString().slice(0, 10),
+        amount: Number(migrated.amount) || 0,
+        currencyCode,
+        firmId: migrateFirmId,
+        newLeadId: identity.leadType === 'new' ? identity.newLeadId || null : null,
+        legacyLeadId: identity.leadType === 'legacy' ? identity.legacyLeadId || null : null,
+        categoryLabel: 'Subcontractor fee',
+        vendorLabel: firmOptions.find((f) => f.id === migrateFirmId)?.name || null,
+        notes: 'Migrated from lead record',
+        createdBy: user?.id || null,
+      });
+    } catch (regErr) {
+      console.warn('[FinancesExpensesFeesPage] migrate registry:', regErr);
+    }
   };
 
   // Live list + header updates when fee rows change (DB trigger syncs leads.subcontractor_fee).
@@ -695,8 +717,8 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
         currencies.find((c) => String(c.id) === currencyId)?.name ||
         null;
       const vendorLabel = firmOptions.find((f) => f.id === firmId)?.name || null;
-      const attachPending = async (destinationId: number) => {
-        if (!pendingDocs.length) return;
+      const syncRegistryAndDocs = async (destinationId: number) => {
+        // Always register as subcontractor so Finance Expenses shows correct kind/category/created_by.
         const entryId = await ensureRegistryForKindDestination({
           kind: 'subcontractor',
           destinationId,
@@ -709,7 +731,9 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
           categoryLabel: 'Subcontractor fee',
           vendorLabel,
           notes,
+          createdBy: user?.id || null,
         });
+        if (!pendingDocs.length) return;
         const uploaded = await uploadFinanceExpenseDocuments(
           entryId,
           pendingDocs.map((d) => ({ file: d.file, documentType: d.documentType })),
@@ -727,7 +751,7 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
           notes,
           updatedBy: user?.id || null,
         });
-        await attachPending(editingFeeId);
+        await syncRegistryAndDocs(editingFeeId);
         toast.success('Fee updated');
       } else {
         try {
@@ -747,7 +771,7 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
           notes,
           createdBy: user?.id || null,
         });
-        await attachPending(created.id);
+        await syncRegistryAndDocs(created.id);
         toast.success('Fee added');
       }
       await refreshFeesAndTotals();

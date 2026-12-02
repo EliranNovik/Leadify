@@ -645,39 +645,88 @@ async function enrichExpensesWithCreatorNames(rows: LeadExpenseRow[]): Promise<L
   }));
 }
 
-async function attachExpensePaidStatus(rows: LeadExpenseRow[]): Promise<void> {
+export type LeadExpensePlanPaidMeta = {
+  paid: boolean;
+  paidAt: string | null;
+  /** Person name who marked the plan paid (`payment_plans.paid_by`). */
+  paidByName: string | null;
+  /** Client vs firm cost bearer on Expense plan rows. */
+  expensePaidBy: LeadExpensePaidBy | null;
+};
+
+function normalizePlanExpensePaidBy(value: unknown): LeadExpensePaidBy | null {
+  const raw = String(value || '').trim().toLowerCase();
+  if (raw === 'firm' || raw === 'client') return raw;
+  return null;
+}
+
+/** Load paid / paid_at / paid_by / expense_paid_by for linked payment-plan Expense rows. */
+export async function fetchLeadExpensePlanPaidMeta(
+  rows: Array<{
+    payment_plan_id?: number | null;
+    legacy_payment_plan_row_id?: number | null;
+  }>,
+): Promise<{
+  byPlanId: Map<number, LeadExpensePlanPaidMeta>;
+  byLegacyId: Map<number, LeadExpensePlanPaidMeta>;
+}> {
   const planIds = [
     ...new Set(rows.map((row) => row.payment_plan_id).filter((id): id is number => id != null)),
   ];
   const legacyIds = [
     ...new Set(
-      rows.map((row) => row.legacy_payment_plan_row_id).filter((id): id is number => id != null),
+      rows
+        .map((row) => row.legacy_payment_plan_row_id)
+        .filter((id): id is number => id != null),
     ),
   ];
-  const paidByPlan = new Map<number, boolean>();
-  const paidByLegacy = new Map<number, boolean>();
+  const byPlanId = new Map<number, LeadExpensePlanPaidMeta>();
+  const byLegacyId = new Map<number, LeadExpensePlanPaidMeta>();
 
   if (planIds.length > 0) {
-    const { data } = await supabase.from('payment_plans').select('id, paid').in('id', planIds);
+    const { data } = await supabase
+      .from('payment_plans')
+      .select('id, paid, paid_at, paid_by, expense_paid_by')
+      .in('id', planIds);
     (data || []).forEach((row: any) => {
-      paidByPlan.set(Number(row.id), Boolean(row.paid));
+      const paid = Boolean(row.paid);
+      byPlanId.set(Number(row.id), {
+        paid,
+        paidAt: paid && row.paid_at ? String(row.paid_at).slice(0, 10) : null,
+        paidByName: row.paid_by != null ? String(row.paid_by).trim() || null : null,
+        expensePaidBy: normalizePlanExpensePaidBy(row.expense_paid_by),
+      });
     });
   }
   if (legacyIds.length > 0) {
     const { data } = await supabase
       .from('finances_paymentplanrow')
-      .select('id, paid')
+      .select('id, paid, actual_date, expense_paid_by')
       .in('id', legacyIds);
     (data || []).forEach((row: any) => {
-      paidByLegacy.set(Number(row.id), Boolean(row.paid));
+      const actualDate =
+        row.actual_date != null ? String(row.actual_date).slice(0, 10) : null;
+      // Legacy Finances treats actual_date as the paid signal.
+      const paid = Boolean(row.paid) || Boolean(actualDate);
+      byLegacyId.set(Number(row.id), {
+        paid,
+        paidAt: paid ? actualDate : null,
+        paidByName: null,
+        expensePaidBy: normalizePlanExpensePaidBy(row.expense_paid_by),
+      });
     });
   }
 
+  return { byPlanId, byLegacyId };
+}
+
+async function attachExpensePaidStatus(rows: LeadExpenseRow[]): Promise<void> {
+  const { byPlanId, byLegacyId } = await fetchLeadExpensePlanPaidMeta(rows);
   rows.forEach((row) => {
     if (row.payment_plan_id != null) {
-      row.paid = paidByPlan.get(row.payment_plan_id) ?? false;
+      row.paid = byPlanId.get(row.payment_plan_id)?.paid ?? false;
     } else if (row.legacy_payment_plan_row_id != null) {
-      row.paid = paidByLegacy.get(row.legacy_payment_plan_row_id) ?? false;
+      row.paid = byLegacyId.get(row.legacy_payment_plan_row_id)?.paid ?? false;
     } else {
       row.paid = false;
     }

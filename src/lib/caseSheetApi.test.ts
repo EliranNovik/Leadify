@@ -6,8 +6,13 @@ import {
   caseSheetSharePath,
   formatCaseSheetEditedAt,
   caseSheetIdentity,
+  classifyCaseSheetCellStatus,
   hasCaseSheetIdentity,
+  isCaseSheetReceivedMark,
   isForeignCellChange,
+  resolveCaseSheetColumnsForAi,
+  scoreCaseHandlingNameMatch,
+  summarizeMatchedCaseSheetRow,
   viewerColor,
   viewerInitials,
   CASE_SHEET_NAME_MAX,
@@ -303,4 +308,66 @@ test('a deleted tab\'s name is reused, but never while it is still taken', () =>
 
 test('a name already taken in another case of letters still counts as taken', () => {
   assert.equal(nextCaseSheetName(['sheet 1', 'SHEET 2']), 'Sheet 3');
+});
+
+test('Case Handling received marks cover the handler shorthand', () => {
+  for (const mark of ['V', 'v', '✓', '✔', 'וי', 'התקבל', 'התקבל מאביה']) {
+    assert.equal(isCaseSheetReceivedMark(mark), true);
+  }
+  assert.equal(isCaseSheetReceivedMark(''), false);
+  assert.equal(isCaseSheetReceivedMark('12/03/2026'), false);
+  assert.equal(classifyCaseSheetCellStatus('לא רלוונטי'), 'not_relevant');
+  assert.equal(classifyCaseSheetCellStatus('27.03-הוגשה בקשה בכך הסתיים טיפול'), 'received');
+});
+
+test('a matched Case Handling row splits received vs outstanding document columns', () => {
+  const summary = summarizeMatchedCaseSheetRow({
+    columns: ['Name', 'Passport', 'Birth certificate', 'Notes'],
+    cells: [
+      { colIndex: 0, value: 'Irina Cohen' },
+      { colIndex: 1, value: 'V' },
+      { colIndex: 3, value: 'ordered 1/11' },
+    ],
+    matchedColIndex: 0,
+  });
+
+  assert.equal(summary.matchedValue, 'Irina Cohen');
+  assert.deepEqual(summary.received, ['Passport']);
+  assert.deepEqual(summary.outstanding, ['Birth certificate']);
+  assert.equal(summary.documents.find((d) => d.column === 'Notes')?.status, 'in_progress');
+});
+
+test('Case Handling name search scores close misspellings highly', () => {
+  assert.ok(scoreCaseHandlingNameMatch('DANIEL ISAC EVEN', 'DANIEL ISAAC EVEN') >= 58);
+  assert.ok(scoreCaseHandlingNameMatch('DANIEL ISAAC EVEN', 'DANIEL ISAAC EVEN') === 100);
+  assert.equal(scoreCaseHandlingNameMatch('DANIEL ISAC EVEN', 'RONA TRON') < 58, true);
+});
+
+test('letter-only A–Z columns are not reported as outstanding empty documents', () => {
+  const columns = resolveCaseSheetColumnsForAi(
+    Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i)),
+    [
+      { colIndex: 4, value: 'שם בלועזית' },
+      { colIndex: 6, value: 'ייפוי כוח עברית' },
+      { colIndex: 8, value: 'תעודת לידה' },
+      { colIndex: 11, value: 'תעודת נישואין' },
+    ],
+  );
+
+  const summary = summarizeMatchedCaseSheetRow({
+    columns,
+    cells: [
+      { colIndex: 4, value: 'RONA TRON' },
+      { colIndex: 6, value: 'התקבל מאביה' },
+      { colIndex: 8, value: '27.03-הוגשה בקשה בכך הסתיים טיפול' },
+      { colIndex: 11, value: 'לא רלוונטי' },
+    ],
+    matchedColIndex: 4,
+  });
+
+  assert.equal(summary.matchedColumn, 'שם בלועזית');
+  assert.deepEqual(summary.received.sort(), ['ייפוי כוח עברית', 'תעודת לידה'].sort());
+  assert.deepEqual(summary.outstanding, []);
+  assert.deepEqual(summary.notRelevant, ['תעודת נישואין']);
+  assert.equal(summary.documents.some((d) => d.column === 'P' || d.column === 'A'), false);
 });

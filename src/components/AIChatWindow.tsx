@@ -94,6 +94,7 @@ import {
   ChatCalendarMeetingCards,
   meetingPrepAskLabel,
   meetingPrepPrompt,
+  ChatCaseHandlingDocsTable,
   ChatEmployeePresenceTable,
   ChatExpensesTable,
   ChatLeadSummaryCards,
@@ -105,6 +106,7 @@ import {
   ChatRisksBox,
   ChatSignedContractsTable,
   parseCalendarDayCards,
+  parseCaseHandlingDocsCard,
   parseClientMeetingCard,
   parseDuePaymentsCard,
   parseEmployeePresenceCard,
@@ -117,6 +119,7 @@ import {
   splitLeadSummaryParts,
   stripMeetingBookedMarker,
   type ChatCalendarDayData,
+  type ChatCaseHandlingDocsData,
   type ChatDuePaymentsData,
   type ChatEmployeePresenceData,
   type ChatExpensesData,
@@ -146,6 +149,7 @@ import {
 import { siteIconSources } from '../lib/siteIconSources';
 import { resolveLeadShareClientRoute } from '../lib/calendarClientRoute';
 import { formatChatCurrencyText } from '../lib/leadCurrencyDisplay';
+import { detectCaseHandlingChatLocale } from '../lib/caseHandlingChatLocale';
 import {
   applyAiInputSuggestion,
   extractConversationHints,
@@ -195,6 +199,7 @@ interface Message {
   sendInvoices?: ChatSendInvoicesData;
   missedComms?: ChatMissedCommsData;
   expenses?: ChatExpensesData;
+  caseHandlingDocs?: ChatCaseHandlingDocsData;
   employeePresence?: ChatEmployeePresenceData;
   leadSummary?: ChatLeadSummaryData;
   webSources?: WebSearchCardData;
@@ -1898,6 +1903,7 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
         sendInvoices: _sendInvoices,
         missedComms: _missedComms,
         expenses: _expenses,
+        caseHandlingDocs: _caseHandlingDocs,
         employeePresence: _employeePresence,
         leadSummary: _leadSummary,
         webSources: _webSources,
@@ -1991,6 +1997,7 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
       let paymentReminders: ChatPaymentRemindersData | undefined;
       let missedComms: ChatMissedCommsData | undefined;
       let expenses: ChatExpensesData | undefined;
+      let caseHandlingDocs: ChatCaseHandlingDocsData | undefined;
       let employeePresence: ChatEmployeePresenceData | undefined;
       let leadSummary: ChatLeadSummaryData | undefined;
       let webSources: WebSearchCardData | undefined;
@@ -2134,6 +2141,16 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
               expenses = parseExpensesCard(toolResult) || expenses;
               if (expenses) holdTypewriter = true;
             }
+            if (fnName === 'search_case_handling') {
+              const parsedDocs = parseCaseHandlingDocsCard(toolResult);
+              if (parsedDocs) {
+                caseHandlingDocs = {
+                  ...parsedDocs,
+                  locale: detectCaseHandlingChatLocale(userText),
+                };
+                holdTypewriter = true;
+              }
+            }
             if (fnName === 'list_employee_presence') {
               employeePresence = parseEmployeePresenceCard(toolResult) || employeePresence;
               if (employeePresence) holdTypewriter = true;
@@ -2274,6 +2291,7 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
           paymentReminders,
           missedComms,
           expenses,
+          caseHandlingDocs,
           employeePresence,
           leadSummary,
           webSources,
@@ -4416,6 +4434,69 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
           font-weight: 600;
           color: var(--ai-text-muted);
         }
+        .ai-case-doc-status {
+          display: inline-flex;
+          align-items: center;
+          padding: 0.12rem 0.45rem;
+          border-radius: 999px;
+          font-size: 0.72rem;
+          font-weight: 700;
+          letter-spacing: 0.01em;
+          white-space: nowrap;
+        }
+        .ai-case-doc-received {
+          background: rgba(22, 163, 74, 0.12);
+          color: #15803d;
+        }
+        .ai-case-doc-outstanding {
+          background: rgba(220, 38, 38, 0.1);
+          color: #b91c1c;
+        }
+        .ai-case-doc-na {
+          background: rgba(100, 116, 139, 0.12);
+          color: #475569;
+        }
+        .ai-case-doc-progress {
+          background: rgba(37, 99, 235, 0.1);
+          color: #1d4ed8;
+        }
+        .ai-drawer-dark .ai-case-doc-received {
+          background: rgba(34, 197, 94, 0.16);
+          color: #86efac;
+        }
+        .ai-drawer-dark .ai-case-doc-outstanding {
+          background: rgba(248, 113, 113, 0.16);
+          color: #fca5a5;
+        }
+        .ai-drawer-dark .ai-case-doc-na {
+          background: rgba(148, 163, 184, 0.16);
+          color: #cbd5e1;
+        }
+        .ai-drawer-dark .ai-case-doc-progress {
+          background: rgba(96, 165, 250, 0.16);
+          color: #93c5fd;
+        }
+        .ai-case-doc-detail {
+          max-width: 22rem;
+          white-space: normal;
+          line-height: 1.35;
+          color: var(--ai-text-muted);
+          font-size: 0.82rem;
+        }
+        .ai-case-doc-outstanding-summary {
+          margin-top: 0.75rem;
+          padding-top: 0.65rem;
+          border-top: 1px solid rgba(148, 163, 184, 0.18);
+          color: var(--ai-text);
+          font-size: 0.86rem;
+          line-height: 1.45;
+        }
+        .ai-drawer-dark .ai-case-doc-outstanding-summary {
+          border-top-color: rgba(255, 255, 255, 0.08);
+        }
+        .ai-case-doc-outstanding-summary strong {
+          font-weight: 700;
+        }
         .ai-lead-roles-grid {
           display: grid !important;
           grid-template-columns: 1fr 1fr 1fr !important;
@@ -6232,7 +6313,7 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
                   Boolean(msg.draftAction) || looksLikeEmailDraft(plainTextFromMessage(msg));
                 const assistantText = asEmailDraft
                   ? stripAiEmailSignature(String(msg.content || ''))
-                  : msg.calendarMeetings || msg.signedContracts || msg.paidPayments || msg.duePayments || msg.paymentReminders || msg.sendInvoices || msg.missedComms || msg.expenses || msg.employeePresence
+                  : msg.calendarMeetings || msg.signedContracts || msg.paidPayments || msg.duePayments || msg.paymentReminders || msg.sendInvoices || msg.missedComms || msg.expenses || msg.caseHandlingDocs || msg.employeePresence
                     ? calendarDayIntro(String(msg.content || ''))
                     : stripMeetingBookedMarker(String(msg.content || ''));
                 const summaryText = msg.leadSummary ? String(msg.content || '') : '';
@@ -6261,7 +6342,7 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
                         : `ai-bubble-assistant ${
                             msg.paidPayments || msg.duePayments || msg.paymentReminders || msg.sendInvoices || msg.signedContracts || msg.missedComms
                               ? 'w-full max-w-full'
-                              : msg.calendarMeetings || msg.expenses || msg.employeePresence || msg.leadSummary
+                              : msg.calendarMeetings || msg.expenses || msg.caseHandlingDocs || msg.employeePresence || msg.leadSummary
                                 ? 'max-w-full'
                                 : 'max-w-[92%]'
                           } ${thinking ? 'ai-bubble-thinking' : ''}`
@@ -6357,6 +6438,9 @@ const AIChatWindow: React.FC<AIChatWindowProps> = ({ isOpen, onClose, onClientUp
                     ) : null}
                     {msg.role === 'assistant' && msg.expenses ? (
                       <ChatExpensesTable data={msg.expenses} employees={chatEmployees} />
+                    ) : null}
+                    {msg.role === 'assistant' && msg.caseHandlingDocs ? (
+                      <ChatCaseHandlingDocsTable data={msg.caseHandlingDocs} />
                     ) : null}
                     {msg.role === 'assistant' && msg.employeePresence ? (
                       <ChatEmployeePresenceTable data={msg.employeePresence} employees={chatEmployees} />

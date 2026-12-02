@@ -19,6 +19,13 @@ import { formatChatCurrencyText } from '../lib/leadCurrencyDisplay';
 import { ChatLeadNumberText } from './ChatLeadNumberText';
 import { ChatEmployeeAvatar, ChatEmployeeNameText, type ChatEmployeeHit } from './ChatEmployeeNameText';
 import UnavailabilityTypeBadge from './UnavailabilityTypeBadge';
+import {
+  caseHandlingStatusLabelLocalized,
+  caseHandlingTableLabels,
+  localizeCaseHandlingDetail,
+  localizeCaseHandlingDocument,
+  type CaseHandlingChatLocale,
+} from '../lib/caseHandlingChatLocale';
 
 export type ChatMeetingFact = {
   date?: string | null;
@@ -348,6 +355,50 @@ export function parseExpensesCard(raw: string): ChatExpensesData | null {
     if (!parsed || typeof parsed !== 'object' || parsed.kind !== 'expenses') return null;
     if (!Array.isArray(parsed.rows) || parsed.rows.length === 0) return null;
     return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export type ChatCaseHandlingDocRow = {
+  document?: string | null;
+  status?: string | null;
+  statusKey?: 'received' | 'outstanding' | 'not_relevant' | 'in_progress' | string | null;
+  detail?: string | null;
+};
+
+export type ChatCaseHandlingMatch = {
+  leadNumber?: string | null;
+  leadName?: string | null;
+  leadId?: string | null;
+  person?: string | null;
+  sheetName?: string | null;
+  rowNumber?: number | null;
+  receivedCount?: number | null;
+  outstandingCount?: number | null;
+  rows: ChatCaseHandlingDocRow[];
+};
+
+export type ChatCaseHandlingDocsData = {
+  kind: 'case_handling_docs';
+  query?: string | null;
+  count?: number;
+  matches: ChatCaseHandlingMatch[];
+  note?: string | null;
+  /** From the user’s ask language — drives column titles and status labels. */
+  locale?: CaseHandlingChatLocale | null;
+};
+
+export function parseCaseHandlingDocsCard(raw: string): ChatCaseHandlingDocsData | null {
+  try {
+    const parsed = JSON.parse(raw) as ChatCaseHandlingDocsData;
+    if (!parsed || typeof parsed !== 'object' || parsed.kind !== 'case_handling_docs') return null;
+    if (!Array.isArray(parsed.matches) || parsed.matches.length === 0) return null;
+    const matches = parsed.matches.filter(
+      (match) => match && Array.isArray(match.rows) && match.rows.length > 0,
+    );
+    if (matches.length === 0) return null;
+    return { ...parsed, matches };
   } catch {
     return null;
   }
@@ -1469,6 +1520,117 @@ export function ChatEmployeePresenceTable({
           </div>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+function caseHandlingStatusClass(statusKey?: string | null): string {
+  const key = String(statusKey || '').toLowerCase();
+  if (key === 'received') return 'ai-case-doc-received';
+  if (key === 'outstanding') return 'ai-case-doc-outstanding';
+  if (key === 'not_relevant') return 'ai-case-doc-na';
+  return 'ai-case-doc-progress';
+}
+
+export function ChatCaseHandlingDocsTable({ data }: { data: ChatCaseHandlingDocsData }) {
+  const locale: CaseHandlingChatLocale = data.locale === 'he' ? 'he' : 'en';
+  const labels = caseHandlingTableLabels(locale);
+
+  return (
+    <div className="ai-meeting-stack" dir={locale === 'he' ? 'rtl' : 'ltr'}>
+      {data.matches.map((match, matchIndex) => {
+        const leadNumber = cleanCardText(match.leadNumber);
+        const leadName = cleanCardText(match.leadName);
+        const person = cleanCardText(match.person);
+        const sheetName = cleanCardText(match.sheetName);
+        const rowNumber = Number(match.rowNumber) || 0;
+        const outstandingDocs = match.rows
+          .filter((row) => String(row.statusKey || '').toLowerCase() === 'outstanding')
+          .map((row) => localizeCaseHandlingDocument(cleanCardText(row.document), locale))
+          .filter(Boolean);
+        return (
+          <div
+            key={`${leadNumber || 'lead'}-${person || matchIndex}-${matchIndex}`}
+            className="ai-meeting-card ai-signed-card"
+          >
+            <div className="ai-meeting-card-head">
+              <span className="ai-meeting-card-lead">
+                {person || labels.applicant}
+                {leadNumber ? (
+                  <>
+                    {' · '}
+                    <ChatLeadNumberText text={leadNumber} />
+                  </>
+                ) : null}
+                {leadName ? ` · ${leadName}` : null}
+              </span>
+              <span className="ai-meeting-card-title">
+                {[
+                  sheetName || '',
+                  rowNumber > 0 ? `${labels.row} ${rowNumber}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || labels.caseHandling}
+              </span>
+            </div>
+            <div className="ai-signed-table-wrap">
+              <table className="ai-signed-table">
+                <thead>
+                  <tr>
+                    <th>{labels.document}</th>
+                    <th>{labels.status}</th>
+                    <th>{labels.detail}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {match.rows.map((row, index) => {
+                    const document = localizeCaseHandlingDocument(
+                      cleanCardText(row.document),
+                      locale,
+                    );
+                    const status = caseHandlingStatusLabelLocalized(row.statusKey, locale);
+                    const detail = localizeCaseHandlingDetail(cleanCardText(row.detail), locale);
+                    return (
+                      <tr key={`${document || 'doc'}-${index}`}>
+                        <td>{document || '—'}</td>
+                        <td>
+                          <span className={`ai-case-doc-status ${caseHandlingStatusClass(row.statusKey)}`}>
+                            {status}
+                          </span>
+                        </td>
+                        <td className="ai-case-doc-detail">{detail || '—'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {(match.receivedCount != null || match.outstandingCount != null) && (
+              <div className="ai-signed-footer">
+                {match.receivedCount != null ? (
+                  <span>
+                    {match.receivedCount} {labels.received}
+                  </span>
+                ) : null}
+                {match.outstandingCount != null ? (
+                  <span>
+                    {match.outstandingCount} {labels.outstanding}
+                  </span>
+                ) : null}
+              </div>
+            )}
+            <div className="ai-case-doc-outstanding-summary">
+              {outstandingDocs.length > 0 ? (
+                <>
+                  <strong>{labels.stillOutstanding}:</strong> {outstandingDocs.join(', ')}
+                </>
+              ) : (
+                labels.nothingOutstanding
+              )}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }

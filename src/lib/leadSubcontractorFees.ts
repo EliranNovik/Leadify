@@ -380,17 +380,27 @@ export async function updateLeadSubcontractorFee(input: {
 export async function setLeadSubcontractorFeePaid(input: {
   feeId: number;
   paid: boolean;
+  /** credit_card | bank_transfer | cash — cleared when unpaid. */
+  paymentMethod?: 'credit_card' | 'bank_transfer' | 'cash' | null;
   updatedBy?: string | null;
 }): Promise<void> {
-  const { error } = await supabase
-    .from('lead_subcontractor_fees')
-    .update({
-      paid: input.paid,
-      paid_at: input.paid ? new Date().toISOString() : null,
-      updated_at: new Date().toISOString(),
-      updated_by: input.updatedBy || null,
-    })
-    .eq('id', input.feeId);
+  const paid = Boolean(input.paid);
+  const patch: Record<string, unknown> = {
+    paid,
+    paid_at: paid ? new Date().toISOString() : null,
+    updated_at: new Date().toISOString(),
+    updated_by: input.updatedBy || null,
+  };
+  if (!paid) {
+    patch.payment_method = null;
+  } else if (Object.prototype.hasOwnProperty.call(input, 'paymentMethod')) {
+    patch.payment_method = input.paymentMethod || null;
+  }
+  let { error } = await supabase.from('lead_subcontractor_fees').update(patch).eq('id', input.feeId);
+  if (error && /payment_method|schema cache|column/i.test(error.message || '')) {
+    delete patch.payment_method;
+    ({ error } = await supabase.from('lead_subcontractor_fees').update(patch).eq('id', input.feeId));
+  }
   if (error) throw error;
 }
 

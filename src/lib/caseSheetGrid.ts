@@ -1237,6 +1237,34 @@ export function rangeCells(range: CaseSheetRange | null): CaseSheetCellRef[] {
   return cells;
 }
 
+/** How many cells a selection covers — without allocating them. */
+export function rangeCellCount(range: CaseSheetRange | null): number {
+  if (!range) return 0;
+  const { rowFrom, rowTo, colFrom, colTo } = rangeBounds(range);
+  return (rowTo - rowFrom + 1) * (colTo - colFrom + 1);
+}
+
+/**
+ * Whether a cell sits inside the selection rectangle.
+ *
+ * Used while painting the sheet so a large row/column select does not have to build a Set of every
+ * cell just to answer "is this one highlighted?".
+ */
+export function isCellInRange(
+  range: CaseSheetRange | null,
+  rowIndex: number,
+  colIndex: number,
+): boolean {
+  if (!range) return false;
+  const { rowFrom, rowTo, colFrom, colTo } = rangeBounds(range);
+  return (
+    rowIndex >= rowFrom &&
+    rowIndex <= rowTo &&
+    colIndex >= colFrom &&
+    colIndex <= colTo
+  );
+}
+
 /**
  * The rectangle covering whole rows or whole columns, the way clicking a header does in Excel.
  *

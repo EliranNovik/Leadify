@@ -66,6 +66,7 @@ import {
   FINANCE_EXPENSE_RECURRENCE_HORIZON,
   stampFinanceExpenseDueDates,
   stampFinanceExpenseRecurrence,
+  retargetMarketingFinanceExpense,
   updateFinanceExpense,
   updateFinanceExpenseRecurrenceMeta,
   type LoanOption,
@@ -1007,6 +1008,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
             notes,
             expenseDate: saveExpenseDate,
             includeVat,
+            paid,
+            paidAt: paid ? paymentDate || paidAt || saveExpenseDate : null,
+            paymentMethod: paid ? paymentMethod || null : null,
           });
         }
         if (kind === 'other_firm') {
@@ -1159,6 +1163,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
               expenseTypeLabel: 'Management expense',
               notes,
               includeVat,
+              paid,
+              paidAt: paid ? paymentDate || paidAt || saveMonth : null,
+              paymentMethod: paid ? paymentMethod || null : null,
             });
           }
           if (selectedChannel) {
@@ -1168,6 +1175,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
               expenseMonth: saveMonth,
               amount: rounded,
               includeVat,
+              paid,
+              paidAt: paid ? paymentDate || paidAt || saveMonth : null,
+              paymentMethod: paid ? paymentMethod || null : null,
             });
             if (result.needsConfirm) {
               if (!opts.allowConfirmPrompt) return { ...result, skipped: true };
@@ -1181,6 +1191,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 expenseMonth: saveMonth,
                 amount: rounded,
                 includeVat,
+                paid,
+                paidAt: paid ? paymentDate || paidAt || saveMonth : null,
+                paymentMethod: paid ? paymentMethod || null : null,
                 confirmUpdate: true,
               });
             }
@@ -1193,6 +1206,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
               expenseMonth: saveMonth,
               amount: rounded,
               includeVat,
+              paid,
+              paidAt: paid ? paymentDate || paidAt || saveMonth : null,
+              paymentMethod: paid ? paymentMethod || null : null,
             });
             if (result.needsConfirm) {
               if (!opts.allowConfirmPrompt) return { ...result, skipped: true };
@@ -1206,6 +1222,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 expenseMonth: saveMonth,
                 amount: rounded,
                 includeVat,
+                paid,
+                paidAt: paid ? paymentDate || paidAt || saveMonth : null,
+                paymentMethod: paid ? paymentMethod || null : null,
                 confirmUpdate: true,
               });
             }
@@ -1234,6 +1253,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
         });
         toast.success(`Expense split across ${splitTargets.length} contacts`);
       } else if (editRow) {
+        let editRowForRecurrence: FinanceExpenseEntryRow = editRow;
         if (kind === 'lead') {
           if (!leadTypeId) throw new Error('Choose an expense type');
           if (!selectedLead) throw new Error('Choose a lead');
@@ -1270,6 +1290,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
             notes,
             expenseDate,
             includeVat,
+            paid,
+            paidAt: paid ? paymentDate || paidAt || expenseDate : null,
+            paymentMethod: paid ? paymentMethod || null : null,
           });
         } else if (kind === 'other_firm') {
           if (!firmId || !selectedFirm) throw new Error('Choose a firm');
@@ -1356,7 +1379,97 @@ const AddExpenseDrawer: React.FC<Props> = ({
             includeVat,
           });
         } else if (kind === 'marketing') {
-          if (marketingSubtype === 'management') {
+          const originalIsManagement =
+            editRow.destination_table === 'firm_management_costs';
+          const targetIsManagement = marketingSubtype === 'management';
+          if (originalIsManagement !== targetIsManagement) {
+            if (targetIsManagement) {
+              if (!selectedFirm) throw new Error('Choose a firm');
+              if (!marketingExpenseTypeId) {
+                throw new Error('Marketing expense type is not configured');
+              }
+              const converted = await retargetMarketingFinanceExpense({
+                row: editRow,
+                target: 'management',
+                amount: rounded,
+                month,
+                includeVat,
+                notes,
+                firmId,
+                firmName: selectedFirm.name,
+                expenseTypeId: marketingExpenseTypeId,
+                expenseTypeLabel: 'Management expense',
+                currencyCode: isoCurrency,
+                paid,
+                paidAt: paid ? paymentDate || paidAt || month : null,
+                paymentMethod: paid ? paymentMethod || null : null,
+              });
+              editRowForRecurrence = {
+                ...editRow,
+                id: converted.entryId,
+                kind: 'marketing',
+                destination_table: converted.destinationTable,
+                destination_id: converted.destinationId,
+                expense_date: `${month}-01`,
+                amount: rounded,
+                firm_id: firmId || null,
+                category_label: 'Management expense',
+                vendor_label: selectedFirm.name,
+              };
+            } else if (selectedChannel) {
+              const converted = await retargetMarketingFinanceExpense({
+                row: editRow,
+                target: 'media',
+                amount: rounded,
+                month,
+                includeVat,
+                channelId: selectedChannel.id,
+                channelName: selectedChannel.label,
+                paid,
+                paidAt: paid ? paymentDate || paidAt || month : null,
+                paymentMethod: paid ? paymentMethod || null : null,
+              });
+              editRowForRecurrence = {
+                ...editRow,
+                id: converted.entryId,
+                kind: 'marketing',
+                destination_table: converted.destinationTable,
+                destination_id: converted.destinationId,
+                expense_date: `${month}-01`,
+                amount: rounded,
+                firm_id: null,
+                category_label: 'Media expense',
+                vendor_label: selectedChannel.label,
+              };
+            } else if (selectedSource) {
+              const converted = await retargetMarketingFinanceExpense({
+                row: editRow,
+                target: 'media',
+                amount: rounded,
+                month,
+                includeVat,
+                leadSourceId: selectedSource.id,
+                leadSourceName: selectedSource.name,
+                paid,
+                paidAt: paid ? paymentDate || paidAt || month : null,
+                paymentMethod: paid ? paymentMethod || null : null,
+              });
+              editRowForRecurrence = {
+                ...editRow,
+                id: converted.entryId,
+                kind: 'marketing',
+                destination_table: converted.destinationTable,
+                destination_id: converted.destinationId,
+                expense_date: `${month}-01`,
+                amount: rounded,
+                firm_id: null,
+                category_label: 'Source media',
+                vendor_label: selectedSource.name,
+              };
+            } else {
+              throw new Error('Choose a channel');
+            }
+          } else if (targetIsManagement) {
             if (!selectedFirm) throw new Error('Choose a firm');
             if (!marketingExpenseTypeId) throw new Error('Marketing expense type is not configured');
             await updateFinanceExpense({
@@ -1370,6 +1483,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
               expenseTypeLabel: 'Management expense',
               notes,
               includeVat,
+              paid,
+              paidAt: paid ? paymentDate || paidAt || month : null,
+              paymentMethod: paid ? paymentMethod || null : null,
             });
           } else if (selectedChannel) {
             await updateFinanceExpense({
@@ -1379,6 +1495,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
               channelId: selectedChannel.id,
               channelName: selectedChannel.label,
               includeVat,
+              paid,
+              paidAt: paid ? paymentDate || paidAt || month : null,
+              paymentMethod: paid ? paymentMethod || null : null,
             });
           } else if (selectedSource) {
             await updateFinanceExpense({
@@ -1388,6 +1507,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
               leadSourceId: selectedSource.id,
               leadSourceName: selectedSource.name,
               includeVat,
+              paid,
+              paidAt: paid ? paymentDate || paidAt || month : null,
+              paymentMethod: paid ? paymentMethod || null : null,
             });
           } else {
             throw new Error('Choose a channel');
@@ -1396,7 +1518,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
           throw new Error('Choose an expense type');
         }
         await updateFinanceExpenseRecurrenceMeta({
-          row: editRow,
+          row: editRowForRecurrence,
           dueDate: effectiveDue,
           frequency: recurrenceActive ? effectiveFrequency : null,
           mode: recurrenceActive ? recurrenceMode : null,
@@ -1838,7 +1960,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
               >
                 <button
                   type="button"
-                  disabled={saving || Boolean(editRow)}
+                  disabled={saving || editLoading}
                   onClick={() => {
                     setMarketingSubtype('media');
                     setFirmId('');
@@ -1855,7 +1977,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={saving || Boolean(editRow)}
+                  disabled={saving || editLoading}
                   onClick={() => {
                     setMarketingSubtype('management');
                     setChannelId('');
@@ -2264,7 +2386,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             </>
           ) : null}
 
-          {kind === 'loan' || kind === 'paid_by_office' ? (
+          {supportsPaid && kind !== 'office' ? (
             <>
               <FinanceOutlinedField label="Paid">
                 <div className="flex items-center justify-between gap-3 px-1 py-1.5">
@@ -2292,7 +2414,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
               </FinanceOutlinedField>
               {paid ? (
                 <>
-                  {kind === 'loan' ? (
+                  {kind === 'paid_by_office' ? null : (
                     <FinanceOutlinedField label="Paid date">
                       <input
                         type="date"
@@ -2305,7 +2427,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
                         }}
                       />
                     </FinanceOutlinedField>
-                  ) : null}
+                  )}
                   <FinanceOutlinedField label="Paid by">
                     <select
                       className={FINANCE_OUTLINED_SELECT}

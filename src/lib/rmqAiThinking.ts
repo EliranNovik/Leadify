@@ -165,6 +165,8 @@ export function labelForTool(name: string, argsRaw?: unknown): string {
   switch (name) {
     case 'get_lead_case_file':
       return 'Checking the case file';
+    case 'search_case_handling':
+      return 'Searching Case Handling';
     case 'list_calendar_day':
     case 'list_meetings':
       return 'Loading the calendar';

@@ -14,6 +14,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import * as XLSX from 'xlsx';
 /* The styled writer, used for the export so a downloaded sheet keeps its colours and alignment. */
 import * as XLSXStyle from 'xlsx-js-style';
@@ -78,11 +79,14 @@ import {
   gridFromAoa,
   gridToAoa,
   hasNamedColumns,
+  isCellInRange,
   isColumnFullySelected,
   isFormatActive,
   isRowFullySelected,
   normalizeHighlight,
   parsePastedBlock,
+  rangeBounds,
+  rangeCellCount,
   rangeCells,
   renameColumn,
   restoreCells,
@@ -940,11 +944,16 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
     };
   }, [resizing, scheduleSave, recordHistory]);
 
-  const selectedCells = useMemo(() => rangeCells(range), [range]);
-  const selectedKeys = useMemo(
-    () => new Set(selectedCells.map((cell) => `${cell.rowIndex}:${cell.colIndex}`)),
-    [selectedCells],
-  );
+  /*
+   * Toolbar format indicators only. Large row/column selects must not allocate every cell on click
+   * just to decide whether Bold looks pressed — apply actions expand the full range when clicked.
+   */
+  const selectionCount = useMemo(() => rangeCellCount(range), [range]);
+  const toolbarTargets = useMemo(() => {
+    if (!range) return [];
+    if (selectionCount > 48) return [range.anchor];
+    return rangeCells(range);
+  }, [range, selectionCount]);
 
   /**
    * Starts a drag selection.
@@ -998,22 +1007,39 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
     [range, commitPending],
   );
 
+  const pendingDragCellRef = useRef<Selection | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+
+  const rowVirtualizer = useVirtualizer({
+    count: grid?.rowCount ?? 0,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: (index) => (grid ? resolveRowHeight(grid, index) : CASE_SHEET_ROW_HEIGHT_DEFAULT),
+    overscan: 10,
+  });
+
   const extendDrag = useCallback((cell: Selection) => {
-    const anchor = dragAnchorRef.current;
-    const current = gridRef.current;
-    if (!anchor || !current) return;
+    // Coalesce mousemove storms to one range update per frame — band selects were re-rendering
+    // the whole sheet on every pixel.
+    pendingDragCellRef.current = cell;
+    if (dragRafRef.current != null) return;
+    dragRafRef.current = requestAnimationFrame(() => {
+      dragRafRef.current = null;
+      const pending = pendingDragCellRef.current;
+      const anchor = dragAnchorRef.current;
+      const current = gridRef.current;
+      if (!pending || !anchor || !current) return;
 
-    // A band drag keeps covering whole rows or columns, however far into the sheet the pointer goes.
-    if (dragModeRef.current === 'row') {
-      setRange(bandRange('row', anchor.rowIndex, cell.rowIndex, current));
-      return;
-    }
-    if (dragModeRef.current === 'column') {
-      setRange(bandRange('column', anchor.colIndex, cell.colIndex, current));
-      return;
-    }
+      if (dragModeRef.current === 'row') {
+        setRange(bandRange('row', anchor.rowIndex, pending.rowIndex, current));
+        return;
+      }
+      if (dragModeRef.current === 'column') {
+        setRange(bandRange('column', anchor.colIndex, pending.colIndex, current));
+        return;
+      }
 
-    setRange({ anchor, focus: cell });
+      setRange({ anchor, focus: pending });
+    });
   }, []);
 
   /**
@@ -1086,6 +1112,10 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
     if (!dragging) return;
 
     const endDrag = () => {
+      if (dragRafRef.current != null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
       const wasBand = dragModeRef.current !== 'cell';
       dragAnchorRef.current = null;
       dragModeRef.current = 'cell';
@@ -1120,15 +1150,18 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
   const paintBand = useCallback(
     (band: 'row' | 'column', color: string | null) => {
       const current = gridRef.current;
-      if (!current || selectedCells.length === 0) return;
+      if (!current || !range) return;
 
-      const indexes = new Set(
-        selectedCells.map((cell) => (band === 'row' ? cell.rowIndex : cell.colIndex)),
-      );
-
+      const { rowFrom, rowTo, colFrom, colTo } = rangeBounds(range);
       let next = current;
-      for (const index of indexes) {
-        next = band === 'row' ? setRowColor(next, index, color) : setColumnColor(next, index, color);
+      if (band === 'row') {
+        for (let index = rowFrom; index <= rowTo; index += 1) {
+          next = setRowColor(next, index, color);
+        }
+      } else {
+        for (let index = colFrom; index <= colTo; index += 1) {
+          next = setColumnColor(next, index, color);
+        }
       }
       if (next === current) return;
 
@@ -1137,7 +1170,7 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
       setGrid(next);
       scheduleSave();
     },
-    [selectedCells, scheduleSave, recordHistory],
+    [range, scheduleSave, recordHistory],
   );
 
   const applyBorders = useCallback(
@@ -1174,9 +1207,12 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
   const changeFormat = useCallback(
     (patch: { [K in keyof CaseSheetCellFormat]?: CaseSheetCellFormat[K] | null }) => {
       const current = gridRef.current;
-      if (!current || selectedCells.length === 0) return;
+      if (!current || !range) return;
 
-      const result = applyFormat(current, selectedCells, patch);
+      const targets = rangeCells(range);
+      if (targets.length === 0) return;
+
+      const result = applyFormat(current, targets, patch);
       if (result.changes.length === 0) return;
 
       if (result.grid.rowCount !== current.rowCount) shapeDirtyRef.current = true;
@@ -1184,7 +1220,7 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
       setGrid(result.grid);
       queueChanges(result.changes);
     },
-    [selectedCells, queueChanges, recordHistory],
+    [range, queueChanges, recordHistory],
   );
 
   const handleCellKeyDown = useCallback(
@@ -1764,12 +1800,17 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
     );
   }
 
-  const rowNumbers = Array.from({ length: grid.rowCount }, (_, i) => i);
-
   const columnSelected = (colIndex: number) => isColumnFullySelected(range, colIndex, grid);
   const editedAt = formatCaseSheetEditedAt(sheet.updatedAt);
 
   const gridScrollbarWidth = measureScrollbarWidth();
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const rowPadTop = virtualRows.length > 0 ? virtualRows[0]!.start : 0;
+  const rowPadBottom =
+    virtualRows.length > 0
+      ? rowVirtualizer.getTotalSize() - virtualRows[virtualRows.length - 1]!.end
+      : 0;
+  const tableColSpan = grid.columns.length + 2;
 
   /* Under `table-fixed` the table has to be told its own width, or it cannot be scrolled to. */
   const tableWidth =
@@ -1861,7 +1902,8 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
       {canEdit && (
         <FormatToolbar
           grid={grid}
-          targets={selectedCells}
+          targets={toolbarTargets}
+          targetCount={selectionCount}
           onChange={changeFormat}
           onPaintBand={paintBand}
           onBorders={applyBorders}
@@ -2014,13 +2056,22 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
             </tr>
           </thead>
           <tbody>
-            {rowNumbers.map((rowIndex) => {
+            {rowPadTop > 0 ? (
+              <tr aria-hidden="true">
+                <td
+                  colSpan={tableColSpan}
+                  style={{ height: rowPadTop, padding: 0, border: 'none' }}
+                />
+              </tr>
+            ) : null}
+            {virtualRows.map((virtualRow) => {
+              const rowIndex = virtualRow.index;
               // A fully selected row is marked in its gutter, the way Excel highlights the number.
               const rowSelected = isRowFullySelected(range, rowIndex, grid);
               const rowHeight = resolveRowHeight(grid, rowIndex);
 
               return (
-                <tr key={rowIndex} className="group">
+                <tr key={rowIndex} className="group" data-index={rowIndex}>
                   {/* Click or drag the numbers to select whole rows, as in Excel. */}
                   <td
                     data-cell-row={rowIndex}
@@ -2086,7 +2137,7 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
                   {grid.columns.map((_, colIndex) => {
                     const isAnchor =
                       range?.anchor.rowIndex === rowIndex && range?.anchor.colIndex === colIndex;
-                    const inRange = selectedKeys.has(`${rowIndex}:${colIndex}`);
+                    const inRange = isCellInRange(range, rowIndex, colIndex);
                     const viewer = viewersByCell.get(`${rowIndex}:${colIndex}`);
                     const value = getCell(grid, rowIndex, colIndex);
                     const format = getFormat(grid, rowIndex, colIndex);
@@ -2194,6 +2245,14 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
                 </tr>
               );
             })}
+            {rowPadBottom > 0 ? (
+              <tr aria-hidden="true">
+                <td
+                  colSpan={tableColSpan}
+                  style={{ height: rowPadBottom, padding: 0, border: 'none' }}
+                />
+              </tr>
+            ) : null}
           </tbody>
           </table>
         </div>
@@ -2534,6 +2593,8 @@ const ALIGN_LABELS: Record<CaseSheetAlign, string> = {
 const FormatToolbar: React.FC<{
   grid: CaseSheetGrid;
   targets: Selection[];
+  /** Real selection size — may be larger than `targets` when the toolbar samples for speed. */
+  targetCount?: number;
   onChange: (patch: { [K in keyof CaseSheetCellFormat]?: CaseSheetCellFormat[K] | null }) => void;
   onPaintBand: (band: 'row' | 'column', color: string | null) => void;
   onBorders: (preset: CaseSheetBorderPreset) => void;
@@ -2541,8 +2602,20 @@ const FormatToolbar: React.FC<{
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
-}> = ({ grid, targets, onChange, onPaintBand, onBorders, canUndo, canRedo, onUndo, onRedo }) => {
-  const disabled = targets.length === 0;
+}> = ({
+  grid,
+  targets,
+  targetCount,
+  onChange,
+  onPaintBand,
+  onBorders,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
+}) => {
+  const selectionSize = targetCount ?? targets.length;
+  const disabled = selectionSize === 0;
   const keepFocus = (event: React.MouseEvent) => event.preventDefault();
 
   const bold = isFormatActive(grid, targets, 'bold');
@@ -2697,7 +2770,7 @@ const FormatToolbar: React.FC<{
         disabled={disabled}
         title="Text size"
         /* A mixed selection shows no size rather than claiming one it does not have. */
-        value={fontSize ?? (targets.length > 0 ? CASE_SHEET_FONT_SIZE_DEFAULT : '')}
+        value={fontSize ?? (selectionSize > 0 ? CASE_SHEET_FONT_SIZE_DEFAULT : '')}
         onMouseDown={keepFocus}
         onChange={(event) => {
           const size = Number(event.target.value);
@@ -2714,9 +2787,9 @@ const FormatToolbar: React.FC<{
       <span className="ml-2 text-xs text-gray-400">
         {disabled
           ? 'Select a cell to format it'
-          : targets.length === 1
+          : selectionSize === 1
             ? 'Formatting 1 cell'
-            : `Formatting ${targets.length} cells`}
+            : `Formatting ${selectionSize} cells`}
       </span>
     </div>
   );

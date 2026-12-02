@@ -16,6 +16,7 @@ import {
   insertLeadExpense,
   updateLeadExpense,
   deleteLeadExpense,
+  fetchLeadExpensePlanPaidMeta,
   type LeadExpensePaidBy,
 } from './leadExpenses';
 import { getVatRateForLegacyLead } from './legacyProformaVat';
@@ -114,9 +115,44 @@ export function canEditFinanceExpenseKind(
   return true;
 }
 
-/** Kinds that expose a paid flag in create/edit and the expenses table. */
+/** Kinds that expose an editable paid flag in create/edit and the expenses table. */
 export function financeExpenseKindSupportsPaid(kind: FinanceExpenseKind): boolean {
-  return kind === 'office' || kind === 'loan' || kind === 'paid_by_office';
+  return (
+    kind === 'office' ||
+    kind === 'loan' ||
+    kind === 'paid_by_office' ||
+    kind === 'subcontractor' ||
+    kind === 'marketing'
+  );
+}
+
+/**
+ * Kinds that show Paid / Paid by on the expenses report.
+ * Client (`lead`) is included but read-only — values come from the linked payment-plan row.
+ */
+export function financeExpenseKindShowsPaid(kind: FinanceExpenseKind): boolean {
+  return financeExpenseKindSupportsPaid(kind) || kind === 'lead';
+}
+
+/** Client expenses: paid status is driven by the payment plan and cannot be edited here. */
+export function financeExpenseKindPaidIsReadOnly(kind: FinanceExpenseKind): boolean {
+  return kind === 'lead';
+}
+
+function financeExpensePaidDestinationTable(
+  row: Pick<FinanceExpenseEntryRow, 'kind' | 'destination_table'>,
+): string | null {
+  if (row.destination_table === 'lead_subcontractor_fees') return 'lead_subcontractor_fees';
+  if (row.destination_table === 'source_media_expense') return 'source_media_expense';
+  if (row.destination_table === 'firm_management_costs' && row.kind === 'marketing') {
+    return 'firm_management_costs';
+  }
+  if (row.kind === 'office') return 'office_expenses';
+  if (row.kind === 'loan') return 'loan_payment_expense';
+  if (row.kind === 'paid_by_office') return 'paid_by_office_expense';
+  if (row.kind === 'subcontractor') return 'lead_subcontractor_fees';
+  if (row.kind === 'marketing') return 'source_media_expense';
+  return null;
 }
 
 export type FinanceExpensePaymentMethod = 'credit_card' | 'bank_transfer' | 'cash';
@@ -152,23 +188,62 @@ export async function updateFinanceExpensePaid(
   if (!financeExpenseKindSupportsPaid(row.kind)) {
     throw new Error('This expense type does not support paid status');
   }
+  if (String(row.destination_id || '').startsWith('lead_column:')) {
+    throw new Error('Migrate this lead fee into a fee line before marking paid');
+  }
   const paid = Boolean(input.paid);
   const paidAt = paid ? new Date().toISOString().slice(0, 10) : null;
+  const paymentMethod = !paid
+    ? null
+    : Object.prototype.hasOwnProperty.call(input, 'paymentMethod')
+      ? normalizeFinanceExpensePaymentMethod(input.paymentMethod)
+      : undefined;
   const patch: Record<string, unknown> = { paid };
-  if (row.kind === 'office') patch.paid_at = paidAt;
-  if (!paid) {
-    patch.payment_method = null;
-  } else if (Object.prototype.hasOwnProperty.call(input, 'paymentMethod')) {
-    patch.payment_method = normalizeFinanceExpensePaymentMethod(input.paymentMethod);
+  if (
+    row.kind === 'office' ||
+    row.kind === 'subcontractor' ||
+    row.kind === 'marketing' ||
+    row.destination_table === 'source_media_expense' ||
+    row.destination_table === 'firm_management_costs'
+  ) {
+    patch.paid_at = paidAt;
   }
-  const table =
-    row.kind === 'office'
-      ? 'office_expenses'
-      : row.kind === 'loan'
-        ? 'loan_payment_expense'
-        : 'paid_by_office_expense';
+  if (paymentMethod !== undefined) {
+    patch.payment_method = paymentMethod;
+  } else if (!paid) {
+    patch.payment_method = null;
+  }
+
+  const table = financeExpensePaidDestinationTable(row);
+  if (!table) throw new Error('This expense type does not support paid status');
   const { error } = await supabase.from(table).update(patch).eq('id', row.destination_id);
   if (error) throw error;
+
+  // Keep registry in sync for Future Payments / list enrichment.
+  const registryPatch: Record<string, unknown> = {
+    paid,
+    payment_method: paymentMethod === undefined ? (paid ? undefined : null) : paymentMethod,
+    updated_at: new Date().toISOString(),
+  };
+  if (registryPatch.payment_method === undefined) delete registryPatch.payment_method;
+  if (row.id > 0) {
+    const { error: regErr } = await supabase
+      .from('finance_expense_entries')
+      .update(registryPatch)
+      .eq('id', row.id);
+    if (regErr && !/paid|payment_method|schema cache|column/i.test(regErr.message || '')) {
+      console.warn('[updateFinanceExpensePaid] registry:', regErr);
+    }
+  } else {
+    const { error: regErr } = await supabase
+      .from('finance_expense_entries')
+      .update(registryPatch)
+      .eq('destination_table', table)
+      .eq('destination_id', String(row.destination_id));
+    if (regErr && !/paid|payment_method|schema cache|column/i.test(regErr.message || '')) {
+      console.warn('[updateFinanceExpensePaid] registry:', regErr);
+    }
+  }
 }
 
 export type FinanceExpenseRecurrenceFrequency = 'weekly' | 'monthly' | 'yearly';
@@ -214,12 +289,19 @@ export type FinanceExpenseEntryRow = {
   amount: number;
   /** When true, amount already includes VAT; VAT column extracts it (does not add). */
   include_vat: boolean;
-  /** Office / loan / paid-by-office expenses — other kinds stay false. */
+  /** Office / loan / paid-by-office / subcontractor / marketing; Client from linked payment plan. */
   paid: boolean;
-  /** When the expense was marked paid (office paid_at; others may fall back). */
+  /** When the expense was marked paid (office paid_at; Client from payment plan; others may fall back). */
   paid_at: string | null;
-  /** How paid was settled; only for office / loan / paid-by-office when paid. */
+  /** How paid was settled; only for office / loan / paid-by-office / subcontractor / marketing when paid. */
   payment_method: FinanceExpensePaymentMethod | null;
+  /**
+   * Client (lead) expenses: who bears the cost (`client` | `firm`), from the expense /
+   * linked payment-plan Expense row. Read-only on the expenses report.
+   */
+  lead_paid_by: LeadExpensePaidBy | null;
+  /** User-flagged important — stored on finance_expense_entries. */
+  important: boolean;
   currency_code: string | null;
   firm_id: string | null;
   /** Firm logo when the row is tied to a firm (subcontractor / other firm / office). */
@@ -369,8 +451,12 @@ async function upsertRegistry(row: {
   recurrenceFrequency?: FinanceExpenseRecurrenceFrequency | null;
   recurrenceMode?: FinanceExpenseRecurrenceMode | null;
   recurrenceGroupId?: string | null;
+  /** Prefer fee/expense author; falls back to the signed-in user. */
+  createdBy?: string | null;
 }): Promise<number | null> {
-  const createdBy = await currentAuthUserId();
+  const createdBy =
+    (row.createdBy != null && String(row.createdBy).trim()) ||
+    (await currentAuthUserId());
   const payload: Record<string, unknown> = {
     kind: row.kind,
     destination_table: KIND_TABLE[row.kind],
@@ -384,9 +470,9 @@ async function upsertRegistry(row: {
     category_label: row.categoryLabel || null,
     vendor_label: row.vendorLabel || null,
     notes: row.notes || null,
-    created_by: createdBy,
     updated_at: new Date().toISOString(),
   };
+  if (createdBy) payload.created_by = createdBy;
   if (row.dueDate !== undefined) payload.due_date = row.dueDate || null;
   if (row.recurrenceFrequency !== undefined) {
     payload.recurrence_frequency = row.recurrenceFrequency || null;
@@ -700,6 +786,9 @@ const PAID_DESTINATION_TABLES = new Set([
   'office_expenses',
   'loan_payment_expense',
   'paid_by_office_expense',
+  'lead_subcontractor_fees',
+  'source_media_expense',
+  'firm_management_costs',
 ]);
 
 /** Load paid + payment_method from destination tables that support them. */
@@ -1149,6 +1238,8 @@ function futurePaymentDeleteStub(row: {
     paid: false,
     paid_at: null,
     payment_method: null,
+    lead_paid_by: null,
+    important: false,
     currency_code: row.currency_code || null,
     firm_id: null,
     firm_image_url: null,
@@ -1490,6 +1581,8 @@ function futurePaymentToEntryRow(
     paid: Boolean(row.paid),
     paid_at: null,
     payment_method: row.payment_method || null,
+    lead_paid_by: null,
+    important: false,
     currency_code: row.currency_code,
     firm_id: row.firm_id,
     firm_image_url: row.firm_image_url,
@@ -2067,10 +2160,16 @@ export type CreateSubcontractorFinanceExpenseInput = {
   notes?: string | null;
   expenseDate?: string | null;
   includeVat?: boolean;
+  paid?: boolean;
+  paidAt?: string | null;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
 };
 
 export async function createSubcontractorFinanceExpense(input: CreateSubcontractorFinanceExpenseInput) {
   const createdBy = await currentAuthUserId();
+  const paid = Boolean(input.paid);
+  const paidAt = paid ? input.paidAt || input.expenseDate || new Date().toISOString().slice(0, 10) : null;
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
   const row = await insertLeadSubcontractorFee({
     identity: input.identity,
     firmId: input.firmId,
@@ -2080,6 +2179,19 @@ export async function createSubcontractorFinanceExpense(input: CreateSubcontract
     includeVat: input.includeVat,
     createdBy,
   });
+  if (paid) {
+    const { error: paidErr } = await supabase
+      .from('lead_subcontractor_fees')
+      .update({
+        paid: true,
+        paid_at: paidAt,
+        payment_method: paymentMethod,
+      })
+      .eq('id', row.id);
+    if (paidErr && !/payment_method|paid_at|schema cache|column/i.test(paidErr.message || '')) {
+      throw paidErr;
+    }
+  }
   const entryId = await upsertRegistry({
     kind: 'subcontractor',
     destinationId: row.id,
@@ -2092,7 +2204,14 @@ export async function createSubcontractorFinanceExpense(input: CreateSubcontract
     categoryLabel: 'Subcontractor fee',
     vendorLabel: input.firmName,
     notes: input.notes || null,
+    createdBy,
   });
+  if (entryId && paid) {
+    await supabase
+      .from('finance_expense_entries')
+      .update({ paid: true, payment_method: paymentMethod, updated_at: new Date().toISOString() })
+      .eq('id', entryId);
+  }
   return { destinationId: String(row.id), entryId, updated: false };
 }
 
@@ -2106,12 +2225,18 @@ export type CreateOtherFirmFinanceExpenseInput = {
   expenseTypeLabel: string;
   notes?: string | null;
   includeVat?: boolean;
+  paid?: boolean;
+  paidAt?: string | null;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
 };
 
 export async function createOtherFirmFinanceExpense(input: CreateOtherFirmFinanceExpenseInput) {
   const billing_month = monthStart(input.billingMonth);
   const currency = (input.currencyCode || FIRM_MANAGEMENT_DEFAULT_CURRENCY).trim() || 'ILS';
   const createdBy = await currentAuthUserId();
+  const paid = Boolean(input.paid);
+  const paidAt = paid ? input.paidAt || billing_month : null;
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
   const payload: Record<string, unknown> = {
     firm_id: input.firmId,
     billing_month,
@@ -2121,6 +2246,9 @@ export async function createOtherFirmFinanceExpense(input: CreateOtherFirmFinanc
     expense_type_id: input.expenseTypeId,
     include_vat: Boolean(input.includeVat),
     created_by: createdBy,
+    paid,
+    paid_at: paidAt,
+    payment_method: paymentMethod,
   };
   let { data, error } = await supabase
     .from('firm_management_costs')
@@ -2129,6 +2257,16 @@ export async function createOtherFirmFinanceExpense(input: CreateOtherFirmFinanc
     .single();
   if (error && /created_by|schema cache|column/i.test(error.message || '')) {
     delete payload.created_by;
+    ({ data, error } = await supabase
+      .from('firm_management_costs')
+      .insert(payload)
+      .select('id')
+      .single());
+  }
+  if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+    delete payload.paid;
+    delete payload.paid_at;
+    delete payload.payment_method;
     ({ data, error } = await supabase
       .from('firm_management_costs')
       .insert(payload)
@@ -2147,7 +2285,14 @@ export async function createOtherFirmFinanceExpense(input: CreateOtherFirmFinanc
     categoryLabel: input.expenseTypeLabel,
     vendorLabel: input.firmName,
     notes: input.notes || null,
+    createdBy,
   });
+  if (entryId && paid) {
+    await supabase
+      .from('finance_expense_entries')
+      .update({ paid: true, payment_method: paymentMethod, updated_at: new Date().toISOString() })
+      .eq('id', entryId);
+  }
   return { destinationId: String(data.id), entryId, updated: false };
 }
 
@@ -2213,6 +2358,9 @@ export type CreateMarketingFinanceExpenseInput = {
   expenseMonth: string;
   amount: number;
   includeVat?: boolean;
+  paid?: boolean;
+  paidAt?: string | null;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
   confirmUpdate?: boolean;
 };
 
@@ -2267,6 +2415,10 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
     : await findMarketingSourceMonthExpense(leadSourceId as number, expense_month);
   const createdBy = await currentAuthUserId();
   const includeVat = Boolean(input.includeVat);
+  const paid = Boolean(input.paid);
+  const paidAt = paid ? input.paidAt || expense_month : null;
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
+  const paidFields = { paid, paid_at: paidAt, payment_method: paymentMethod };
 
   if (existing) {
     if (!input.confirmUpdate) {
@@ -2278,10 +2430,16 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
         existingAmount: existing.amount,
       };
     }
-    const { error } = await supabase
+    let { error } = await supabase
       .from('source_media_expense')
-      .update({ amount: input.amount, include_vat: includeVat })
+      .update({ amount: input.amount, include_vat: includeVat, ...paidFields })
       .eq('id', existing.id);
+    if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+      ({ error } = await supabase
+        .from('source_media_expense')
+        .update({ amount: input.amount, include_vat: includeVat })
+        .eq('id', existing.id));
+    }
     if (error) throw error;
     const entryId = await upsertRegistry({
       kind: 'marketing',
@@ -2291,22 +2449,45 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
       currencyCode: 'ILS',
       categoryLabel,
       vendorLabel,
+      createdBy,
     });
+    if (entryId) {
+      await supabase
+        .from('finance_expense_entries')
+        .update({
+          paid,
+          payment_method: paymentMethod,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', entryId);
+    }
     return { destinationId: String(existing.id), entryId, updated: true, needsConfirm: false };
   }
 
-  const { data, error } = await supabase
+  let insertPayload: Record<string, unknown> = {
+    lead_source_id: leadSourceId,
+    channel_id: channelId,
+    expense_month,
+    amount: input.amount,
+    include_vat: includeVat,
+    created_by: createdBy,
+    ...paidFields,
+  };
+  let { data, error } = await supabase
     .from('source_media_expense')
-    .insert({
-      lead_source_id: leadSourceId,
-      channel_id: channelId,
-      expense_month,
-      amount: input.amount,
-      include_vat: includeVat,
-      created_by: createdBy,
-    })
+    .insert(insertPayload)
     .select('id')
     .single();
+  if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+    delete insertPayload.paid;
+    delete insertPayload.paid_at;
+    delete insertPayload.payment_method;
+    ({ data, error } = await supabase
+      .from('source_media_expense')
+      .insert(insertPayload)
+      .select('id')
+      .single());
+  }
   if (error) throw error;
   const entryId = await upsertRegistry({
     kind: 'marketing',
@@ -2316,7 +2497,14 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
     currencyCode: 'ILS',
     categoryLabel,
     vendorLabel,
+    createdBy,
   });
+  if (entryId && paid) {
+    await supabase
+      .from('finance_expense_entries')
+      .update({ paid: true, payment_method: paymentMethod, updated_at: new Date().toISOString() })
+      .eq('id', entryId);
+  }
   return { destinationId: String(data.id), entryId, updated: false, needsConfirm: false };
 }
 
@@ -2684,6 +2872,33 @@ export async function ensureFinanceExpenseRegistry(row: FinanceExpenseEntryRow):
   return id;
 }
 
+/** Flag / unflag an expense as important (registry only; creates registry row if needed). */
+export async function updateFinanceExpenseImportant(
+  row: FinanceExpenseEntryRow,
+  important: boolean,
+): Promise<{ entryId: number }> {
+  if (String(row.destination_id || '').startsWith('lead_column:')) {
+    throw new Error('Migrate this lead fee into a fee line before marking important');
+  }
+  const entryId = await ensureFinanceExpenseRegistry(row);
+  const { error } = await supabase
+    .from('finance_expense_entries')
+    .update({
+      important: Boolean(important),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', entryId);
+  if (error) {
+    if (/important|schema cache|column/i.test(error.message || '')) {
+      throw new Error(
+        'Run sql/2026-12-02_finance_expense_entries_important.sql to enable important flags',
+      );
+    }
+    throw error;
+  }
+  return { entryId };
+}
+
 export async function ensureRegistryForKindDestination(input: {
   kind: 'lead' | 'subcontractor';
   destinationId: string | number;
@@ -2696,6 +2911,7 @@ export async function ensureRegistryForKindDestination(input: {
   categoryLabel?: string | null;
   vendorLabel?: string | null;
   notes?: string | null;
+  createdBy?: string | null;
 }): Promise<number> {
   const id = await upsertRegistry({
     kind: input.kind,
@@ -2706,9 +2922,12 @@ export async function ensureRegistryForKindDestination(input: {
     firmId: input.firmId,
     newLeadId: input.newLeadId,
     legacyLeadId: input.legacyLeadId,
-    categoryLabel: input.categoryLabel,
+    categoryLabel:
+      input.categoryLabel ||
+      (input.kind === 'subcontractor' ? 'Subcontractor fee' : null),
     vendorLabel: input.vendorLabel,
     notes: input.notes,
+    createdBy: input.createdBy,
   });
   if (!id) throw new Error('Could not attach documents. Run the finance expense SQL.');
   return id;
@@ -2828,11 +3047,22 @@ export async function fetchFinanceExpenseEditDetails(
       base.leadType = base.legacyLeadId != null ? 'legacy' : 'new';
     }
   } else if (row.kind === 'subcontractor') {
-    const { data, error } = await supabase
+    const selectWithPaid =
+      'amount, notes, firm_id, currency_id, include_vat, paid, paid_at, payment_method, lead_number, new_lead_id, legacy_lead_id';
+    const selectBase =
+      'amount, notes, firm_id, currency_id, include_vat, lead_number, new_lead_id, legacy_lead_id';
+    let { data, error } = await supabase
       .from('lead_subcontractor_fees')
-      .select('amount, notes, firm_id, currency_id, include_vat, lead_number, new_lead_id, legacy_lead_id')
+      .select(selectWithPaid)
       .eq('id', row.destination_id)
       .maybeSingle();
+    if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+      ({ data, error } = await supabase
+        .from('lead_subcontractor_fees')
+        .select(selectBase)
+        .eq('id', row.destination_id)
+        .maybeSingle());
+    }
     if (error) throw error;
     if (data) {
       base.amount = Number(data.amount) || 0;
@@ -2840,17 +3070,31 @@ export async function fetchFinanceExpenseEditDetails(
       base.firmId = data.firm_id != null ? String(data.firm_id) : row.firm_id;
       base.currencyId = data.currency_id != null ? Number(data.currency_id) : null;
       base.includeVat = Boolean(data.include_vat);
+      base.paid = Boolean((data as any).paid);
+      base.paidAt = (data as any).paid_at ? String((data as any).paid_at).slice(0, 10) : null;
+      base.paymentMethod = normalizeFinanceExpensePaymentMethod((data as any).payment_method);
       base.newLeadId = data.new_lead_id != null ? String(data.new_lead_id) : row.new_lead_id;
       base.legacyLeadId = data.legacy_lead_id != null ? Number(data.legacy_lead_id) : row.legacy_lead_id;
       base.leadNumber = data.lead_number != null ? String(data.lead_number) : row.lead_number;
       base.leadType = base.legacyLeadId != null ? 'legacy' : 'new';
     }
   } else if (row.kind === 'other_firm' || isMarketingManagementFinanceRow(row)) {
-    const { data, error } = await supabase
+    const selectWithPaid =
+      'amount, notes, firm_id, currency, billing_month, expense_type_id, include_vat, paid, paid_at, payment_method';
+    const selectBase =
+      'amount, notes, firm_id, currency, billing_month, expense_type_id, include_vat';
+    let { data, error } = await supabase
       .from('firm_management_costs')
-      .select('amount, notes, firm_id, currency, billing_month, expense_type_id, include_vat')
+      .select(selectWithPaid)
       .eq('id', row.destination_id)
       .maybeSingle();
+    if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+      ({ data, error } = await supabase
+        .from('firm_management_costs')
+        .select(selectBase)
+        .eq('id', row.destination_id)
+        .maybeSingle());
+    }
     if (error) throw error;
     if (data) {
       base.amount = Number(data.amount) || 0;
@@ -2860,6 +3104,11 @@ export async function fetchFinanceExpenseEditDetails(
       base.month = data.billing_month ? String(data.billing_month).slice(0, 7) : base.month;
       base.expenseTypeId = data.expense_type_id != null ? String(data.expense_type_id) : null;
       base.includeVat = Boolean(data.include_vat);
+      if (isMarketingManagementFinanceRow(row)) {
+        base.paid = Boolean((data as any).paid);
+        base.paidAt = (data as any).paid_at ? String((data as any).paid_at).slice(0, 10) : null;
+        base.paymentMethod = normalizeFinanceExpensePaymentMethod((data as any).payment_method);
+      }
     }
   } else if (row.kind === 'office') {
     const { data, error } = await supabase
@@ -2882,11 +3131,21 @@ export async function fetchFinanceExpenseEditDetails(
       base.includeVat = Boolean(data.include_vat);
     }
   } else if (row.kind === 'marketing') {
-    const { data, error } = await supabase
+    const selectWithPaid =
+      'amount, expense_month, lead_source_id, channel_id, include_vat, paid, paid_at, payment_method';
+    const selectBase = 'amount, expense_month, lead_source_id, channel_id, include_vat';
+    let { data, error } = await supabase
       .from('source_media_expense')
-      .select('amount, expense_month, lead_source_id, channel_id, include_vat')
+      .select(selectWithPaid)
       .eq('id', row.destination_id)
       .maybeSingle();
+    if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+      ({ data, error } = await supabase
+        .from('source_media_expense')
+        .select(selectBase)
+        .eq('id', row.destination_id)
+        .maybeSingle());
+    }
     if (error) throw error;
     if (data) {
       base.amount = Number(data.amount) || 0;
@@ -2894,6 +3153,9 @@ export async function fetchFinanceExpenseEditDetails(
       base.leadSourceId = data.lead_source_id != null ? Number(data.lead_source_id) : null;
       base.channelId = data.channel_id != null ? String(data.channel_id) : null;
       base.includeVat = Boolean(data.include_vat);
+      base.paid = Boolean((data as any).paid);
+      base.paidAt = (data as any).paid_at ? String((data as any).paid_at).slice(0, 10) : null;
+      base.paymentMethod = normalizeFinanceExpensePaymentMethod((data as any).payment_method);
     }
   } else if (row.kind === 'rent') {
     const { data, error } = await supabase
@@ -3044,6 +3306,20 @@ export async function updateFinanceExpense(input: {
       includeVat: input.includeVat,
       updatedBy,
     });
+    const paid = Boolean(input.paid);
+    const paidAt = paid ? input.paidAt || input.expenseDate || null : null;
+    const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
+    const { error: paidErr } = await supabase
+      .from('lead_subcontractor_fees')
+      .update({
+        paid,
+        paid_at: paidAt,
+        payment_method: paymentMethod,
+      })
+      .eq('id', row.destination_id);
+    if (paidErr && !/payment_method|paid_at|schema cache|column/i.test(paidErr.message || '')) {
+      throw paidErr;
+    }
     await upsertRegistry({
       kind: 'subcontractor',
       destinationId: row.destination_id,
@@ -3056,7 +3332,18 @@ export async function updateFinanceExpense(input: {
       categoryLabel: 'Subcontractor fee',
       vendorLabel: input.firmName,
       notes: input.notes,
+      createdBy: updatedBy,
     });
+    if (row.id > 0) {
+      await supabase
+        .from('finance_expense_entries')
+        .update({
+          paid,
+          payment_method: paymentMethod,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id);
+    }
     return;
   }
   if (row.kind === 'other_firm' || isMarketingManagementFinanceRow(row)) {
@@ -3066,18 +3353,40 @@ export async function updateFinanceExpense(input: {
     const categoryLabel = isMarketingManagementFinanceRow(row)
       ? 'Management expense'
       : input.expenseTypeLabel;
-    const { error } = await supabase
+    const paid = isMarketingManagementFinanceRow(row) ? Boolean(input.paid) : false;
+    const paidAt = paid ? input.paidAt || billing_month : null;
+    const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
+    const updatePayload: Record<string, unknown> = {
+      firm_id: input.firmId,
+      billing_month,
+      amount: input.amount,
+      currency,
+      notes: input.notes?.trim() || null,
+      expense_type_id: input.expenseTypeId,
+      include_vat: Boolean(input.includeVat),
+    };
+    if (isMarketingManagementFinanceRow(row)) {
+      updatePayload.paid = paid;
+      updatePayload.paid_at = paidAt;
+      updatePayload.payment_method = paymentMethod;
+    }
+    let { error } = await supabase
       .from('firm_management_costs')
-      .update({
-        firm_id: input.firmId,
-        billing_month,
-        amount: input.amount,
-        currency,
-        notes: input.notes?.trim() || null,
-        expense_type_id: input.expenseTypeId,
-        include_vat: Boolean(input.includeVat),
-      })
+      .update(updatePayload)
       .eq('id', row.destination_id);
+    if (
+      error &&
+      isMarketingManagementFinanceRow(row) &&
+      /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')
+    ) {
+      delete updatePayload.paid;
+      delete updatePayload.paid_at;
+      delete updatePayload.payment_method;
+      ({ error } = await supabase
+        .from('firm_management_costs')
+        .update(updatePayload)
+        .eq('id', row.destination_id));
+    }
     if (error) throw error;
     await upsertRegistry({
       kind: 'other_firm',
@@ -3089,7 +3398,18 @@ export async function updateFinanceExpense(input: {
       categoryLabel,
       vendorLabel: input.firmName,
       notes: input.notes,
+      createdBy: updatedBy,
     });
+    if (row.id > 0 && isMarketingManagementFinanceRow(row)) {
+      await supabase
+        .from('finance_expense_entries')
+        .update({
+          paid,
+          payment_method: paymentMethod,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id);
+    }
     return;
   }
   if (row.kind === 'office') {
@@ -3264,16 +3584,32 @@ export async function updateFinanceExpense(input: {
     ? (input.channelName || '').trim() || 'Channel'
     : (input.leadSourceName || '').trim() || 'Lead source';
   const categoryLabel = channelId ? 'Media expense' : 'Source media';
-  const { error } = await supabase
+  const paid = Boolean(input.paid);
+  const paidAt = paid ? input.paidAt || expense_month : null;
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
+  const updatePayload: Record<string, unknown> = {
+    lead_source_id: leadSourceId,
+    channel_id: channelId,
+    expense_month,
+    amount: input.amount,
+    include_vat: Boolean(input.includeVat),
+    paid,
+    paid_at: paidAt,
+    payment_method: paymentMethod,
+  };
+  let { error } = await supabase
     .from('source_media_expense')
-    .update({
-      lead_source_id: leadSourceId,
-      channel_id: channelId,
-      expense_month,
-      amount: input.amount,
-      include_vat: Boolean(input.includeVat),
-    })
+    .update(updatePayload)
     .eq('id', row.destination_id);
+  if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+    delete updatePayload.paid;
+    delete updatePayload.paid_at;
+    delete updatePayload.payment_method;
+    ({ error } = await supabase
+      .from('source_media_expense')
+      .update(updatePayload)
+      .eq('id', row.destination_id));
+  }
   if (error) throw error;
   await upsertRegistry({
     kind: 'marketing',
@@ -3283,7 +3619,227 @@ export async function updateFinanceExpense(input: {
     currencyCode: 'ILS',
     categoryLabel,
     vendorLabel,
+    createdBy: updatedBy,
   });
+  if (row.id > 0) {
+    await supabase
+      .from('finance_expense_entries')
+      .update({
+        paid,
+        payment_method: paymentMethod,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', row.id);
+  }
+}
+
+/**
+ * Switch a marketing expense between media (`source_media_expense`) and
+ * management (`firm_management_costs`). Keeps the same registry entry (and documents).
+ */
+export async function retargetMarketingFinanceExpense(input: {
+  row: FinanceExpenseEntryRow;
+  target: 'media' | 'management';
+  amount: number;
+  month: string;
+  includeVat?: boolean;
+  paid?: boolean;
+  paidAt?: string | null;
+  paymentMethod?: FinanceExpensePaymentMethod | null;
+  notes?: string | null;
+  /** Required when target === 'management' */
+  firmId?: string | null;
+  firmName?: string | null;
+  expenseTypeId?: string | null;
+  expenseTypeLabel?: string | null;
+  currencyCode?: string | null;
+  /** Required when target === 'media' (channel or source) */
+  channelId?: string | null;
+  channelName?: string | null;
+  leadSourceId?: number | null;
+  leadSourceName?: string | null;
+}): Promise<{
+  entryId: number;
+  destinationId: string;
+  destinationTable: string;
+}> {
+  const row = input.row;
+  if (row.kind !== 'marketing' && !isMarketingManagementFinanceRow(row)) {
+    throw new Error('Only marketing expenses can switch between media and management');
+  }
+  const currentIsManagement =
+    row.destination_table === 'firm_management_costs' || isMarketingManagementFinanceRow(row);
+  const targetIsManagement = input.target === 'management';
+  if (currentIsManagement === targetIsManagement) {
+    throw new Error('Expense is already this marketing type');
+  }
+
+  const expense_month = monthStart(input.month || row.expense_date || '');
+  const createdBy = await currentAuthUserId();
+  const paid = Boolean(input.paid);
+  const paidAt = paid ? input.paidAt || expense_month : null;
+  const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
+  const includeVat = Boolean(input.includeVat);
+
+  let newDestinationTable: string;
+  let newDestinationId: string;
+  let categoryLabel: string;
+  let vendorLabel: string;
+  let currencyCode: string;
+  let firmId: string | null = null;
+
+  if (targetIsManagement) {
+    if (!input.firmId?.trim()) throw new Error('Choose a firm');
+    if (!input.expenseTypeId) throw new Error('Marketing expense type is not configured');
+    const currency = (input.currencyCode || FIRM_MANAGEMENT_DEFAULT_CURRENCY).trim() || 'ILS';
+    const payload: Record<string, unknown> = {
+      firm_id: input.firmId,
+      billing_month: expense_month,
+      amount: input.amount,
+      currency,
+      notes: input.notes?.trim() || null,
+      expense_type_id: input.expenseTypeId,
+      include_vat: includeVat,
+      created_by: createdBy,
+      paid,
+      paid_at: paidAt,
+      payment_method: paymentMethod,
+    };
+    let { data, error } = await supabase
+      .from('firm_management_costs')
+      .insert(payload)
+      .select('id')
+      .single();
+    if (error && /created_by|schema cache|column/i.test(error.message || '')) {
+      delete payload.created_by;
+      ({ data, error } = await supabase
+        .from('firm_management_costs')
+        .insert(payload)
+        .select('id')
+        .single());
+    }
+    if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+      delete payload.paid;
+      delete payload.paid_at;
+      delete payload.payment_method;
+      ({ data, error } = await supabase
+        .from('firm_management_costs')
+        .insert(payload)
+        .select('id')
+        .single());
+    }
+    if (error) throw error;
+    if (!data) throw new Error('Failed to create management expense');
+    newDestinationTable = 'firm_management_costs';
+    newDestinationId = String(data.id);
+    categoryLabel = input.expenseTypeLabel || 'Management expense';
+    vendorLabel = (input.firmName || '').trim() || 'Firm';
+    currencyCode = currency;
+    firmId = input.firmId;
+  } else {
+    const channelId = input.channelId?.trim() || null;
+    const leadSourceId =
+      input.leadSourceId != null && Number.isFinite(Number(input.leadSourceId))
+        ? Number(input.leadSourceId)
+        : null;
+    if (!channelId && leadSourceId == null) throw new Error('Choose a channel');
+    if (channelId && leadSourceId != null) {
+      throw new Error('Choose either a channel or a lead source, not both');
+    }
+    // Avoid unique month collisions when converting into an existing media slot.
+    if (channelId) {
+      const existing = await findMarketingChannelMonthExpense(channelId, expense_month);
+      if (existing) {
+        throw new Error('This channel already has a media expense for that month');
+      }
+    } else if (leadSourceId != null) {
+      const existing = await findMarketingSourceMonthExpense(leadSourceId, expense_month);
+      if (existing) {
+        throw new Error('This source already has a media expense for that month');
+      }
+    }
+    let insertPayload: Record<string, unknown> = {
+      lead_source_id: leadSourceId,
+      channel_id: channelId,
+      expense_month,
+      amount: input.amount,
+      include_vat: includeVat,
+      created_by: createdBy,
+      paid,
+      paid_at: paidAt,
+      payment_method: paymentMethod,
+    };
+    let { data, error } = await supabase
+      .from('source_media_expense')
+      .insert(insertPayload)
+      .select('id')
+      .single();
+    if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+      delete insertPayload.paid;
+      delete insertPayload.paid_at;
+      delete insertPayload.payment_method;
+      ({ data, error } = await supabase
+        .from('source_media_expense')
+        .insert(insertPayload)
+        .select('id')
+        .single());
+    }
+    if (error) throw error;
+    if (!data) throw new Error('Failed to create media expense');
+    newDestinationTable = 'source_media_expense';
+    newDestinationId = String(data.id);
+    categoryLabel = channelId ? 'Media expense' : 'Source media';
+    vendorLabel = channelId
+      ? (input.channelName || '').trim() || 'Channel'
+      : (input.leadSourceName || '').trim() || 'Lead source';
+    currencyCode = 'ILS';
+  }
+
+  const entryId = await ensureFinanceExpenseRegistry({
+    ...row,
+    kind: 'marketing',
+  });
+
+  const { error: regErr } = await supabase
+    .from('finance_expense_entries')
+    .update({
+      kind: 'marketing',
+      destination_table: newDestinationTable,
+      destination_id: newDestinationId,
+      expense_date: expense_month,
+      amount: input.amount,
+      currency_code: currencyCode,
+      firm_id: firmId,
+      category_label: categoryLabel,
+      vendor_label: vendorLabel,
+      notes: input.notes?.trim() || null,
+      paid,
+      payment_method: paymentMethod,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', entryId);
+  if (regErr) throw regErr;
+
+  // Remove the previous destination row (registry + docs stay on entryId).
+  if (currentIsManagement) {
+    const { error } = await supabase
+      .from('firm_management_costs')
+      .delete()
+      .eq('id', row.destination_id);
+    if (error) throw error;
+  } else {
+    const { error } = await supabase
+      .from('source_media_expense')
+      .delete()
+      .eq('id', row.destination_id);
+    if (error) throw error;
+  }
+
+  return {
+    entryId,
+    destinationId: newDestinationId,
+    destinationTable: newDestinationTable,
+  };
 }
 
 export async function deleteFinanceExpense(row: FinanceExpenseEntryRow): Promise<void> {
@@ -3402,6 +3958,13 @@ function rowInDateRange(
     const toMonth = monthKeyFromIso(to || from);
     return Boolean((!fromMonth || month >= fromMonth) && (!toMonth || month <= toMonth));
   }
+  // Subcontractor fees: expense_date (registry / stamp) is the From–To source of truth.
+  // Do not OR created_at — that made rows appear outside the selected range.
+  if (row.destination_table === 'lead_subcontractor_fees') {
+    const day =
+      localYmdFromTimestamp(row.expense_date) || localYmdFromTimestamp(row.created_at);
+    return dayInRange(day, from, to);
+  }
   const days = [localYmdFromTimestamp(row.expense_date), localYmdFromTimestamp(row.created_at)];
   return days.some((day) => dayInRange(day, from, to));
 }
@@ -3436,7 +3999,7 @@ function normalizeRecurrenceMode(value: unknown): FinanceExpenseRecurrenceMode |
   return null;
 }
 
-function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey' | 'created_by_name' | 'created_by_photo' | 'lead_number' | 'include_vat' | 'paid' | 'paid_at' | 'payment_method' | 'firm_image_url' | 'due_date' | 'recurrence_frequency' | 'recurrence_mode' | 'recurrence_group_id'> & {
+function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey' | 'created_by_name' | 'created_by_photo' | 'lead_number' | 'include_vat' | 'paid' | 'paid_at' | 'payment_method' | 'lead_paid_by' | 'important' | 'firm_image_url' | 'due_date' | 'recurrence_frequency' | 'recurrence_mode' | 'recurrence_group_id'> & {
   listKey?: string;
   created_by_name?: string | null;
   created_by_photo?: string | null;
@@ -3446,6 +4009,8 @@ function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey
   paid?: boolean;
   paid_at?: string | null;
   payment_method?: FinanceExpensePaymentMethod | null;
+  lead_paid_by?: LeadExpensePaidBy | null;
+  important?: boolean;
   firm_image_url?: string | null;
   due_date?: string | null;
   recurrence_frequency?: FinanceExpenseRecurrenceFrequency | null;
@@ -3457,6 +4022,10 @@ function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey
   const firmImage = partial.firm_image_url != null ? String(partial.firm_image_url).trim() : '';
   const due = partial.due_date != null ? String(partial.due_date).trim().slice(0, 10) : '';
   const paidAtRaw = partial.paid_at != null ? String(partial.paid_at).trim().slice(0, 10) : '';
+  const leadPaidBy =
+    partial.lead_paid_by === 'firm' || partial.lead_paid_by === 'client'
+      ? partial.lead_paid_by
+      : null;
   return {
     ...partial,
     listKey:
@@ -3467,6 +4036,8 @@ function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey
     paid,
     paid_at: paid ? paidAtRaw || null : null,
     payment_method: paid ? normalizeFinanceExpensePaymentMethod(partial.payment_method) : null,
+    lead_paid_by: leadPaidBy,
+    important: Boolean(partial.important),
     due_date: due || null,
     recurrence_frequency: normalizeRecurrenceFrequency(partial.recurrence_frequency),
     recurrence_mode: normalizeRecurrenceMode(partial.recurrence_mode),
@@ -3532,11 +4103,157 @@ function matchesSearch(row: FinanceExpenseEntryRow, search: string): boolean {
     .some((v) => String(v).toLowerCase().includes(q));
 }
 
+/** Align registry / destination kind + category for subcontractor fee rows. */
+function normalizeSubcontractorEntryFields(
+  row: FinanceExpenseEntryRow,
+): FinanceExpenseEntryRow {
+  if (row.destination_table !== 'lead_subcontractor_fees') return row;
+  return {
+    ...row,
+    kind: 'subcontractor',
+    category_label: row.category_label?.trim() || 'Subcontractor fee',
+  };
+}
+
+/**
+ * Scalar `leads` / `leads_lead.subcontractor_fee` with no fee-table lines —
+ * same coverage as subcontractorFeesReport (`source: 'lead_column'`).
+ */
+async function fetchScalarOnlySubcontractorFeeEntries(input: {
+  from: string;
+  to: string;
+  coveredNew: Set<string>;
+  coveredLegacy: Set<number>;
+}): Promise<FinanceExpenseEntryRow[]> {
+  const out: FinanceExpenseEntryRow[] = [];
+  const PAGE = 1000;
+
+  const applyCreatedWindow = (q: any, col: string) => {
+    if (input.from) q = q.gte(col, input.from);
+    if (input.to) q = q.lte(col, `${input.to}T23:59:59.999`);
+    return q;
+  };
+
+  try {
+    for (let fromIdx = 0; ; fromIdx += PAGE) {
+      let q = supabase
+        .from('leads')
+        .select(
+          'id, name, lead_number, created_at, subcontractor_fee, currency_id, external_firm_id, firms!leads_external_firm_id_fkey ( name, profile_image_url ), accounting_currencies!leads_currency_id_fkey ( name, iso_code )',
+        )
+        .gt('subcontractor_fee', 0)
+        .order('created_at', { ascending: false })
+        .range(fromIdx, fromIdx + PAGE - 1);
+      q = applyCreatedWindow(q, 'created_at');
+      const { data, error } = await q;
+      if (error) {
+        if (!/schema cache|does not exist|column/i.test(error.message || '')) {
+          console.warn('[fetchFinanceExpenseEntries] scalar new leads:', error);
+        }
+        break;
+      }
+      const chunk = data || [];
+      for (const row of chunk) {
+        const id = String(row.id);
+        if (input.coveredNew.has(id)) continue;
+        const amount = Number(row.subcontractor_fee) || 0;
+        if (!(amount > 0)) continue;
+        const createdAt = String(row.created_at || '');
+        out.push(
+          emptyEntry({
+            id: 0,
+            listKey: `lead_column:new:${id}`,
+            created_at: createdAt,
+            kind: 'subcontractor',
+            destination_table: 'lead_subcontractor_fees',
+            destination_id: `lead_column:new:${id}`,
+            expense_date: localYmdFromTimestamp(createdAt),
+            amount,
+            include_vat: false,
+            currency_code: isoFromCurrencyJoin(row.accounting_currencies),
+            firm_id: row.external_firm_id != null ? String(row.external_firm_id) : null,
+            firm_image_url: joinLabel(row.firms, 'profile_image_url'),
+            new_lead_id: id,
+            legacy_lead_id: null,
+            category_label: 'Subcontractor fee',
+            vendor_label: joinLabel(row.firms, 'name') || (row.name != null ? String(row.name) : null),
+            lead_number: row.lead_number != null ? String(row.lead_number) : null,
+            notes: 'Lead record fee',
+            created_by: null,
+          }),
+        );
+      }
+      if (chunk.length < PAGE) break;
+    }
+  } catch (err) {
+    console.warn('[fetchFinanceExpenseEntries] scalar new leads:', err);
+  }
+
+  try {
+    for (let fromIdx = 0; ; fromIdx += PAGE) {
+      let q = supabase
+        .from('leads_lead')
+        .select(
+          'id, name, manual_id, cdate, subcontractor_fee, currency_id, external_firm_id, firms!leads_lead_external_firm_id_fkey ( name, profile_image_url ), accounting_currencies!leads_lead_currency_id_fkey ( name, iso_code )',
+        )
+        .gt('subcontractor_fee', 0)
+        .order('cdate', { ascending: false })
+        .range(fromIdx, fromIdx + PAGE - 1);
+      q = applyCreatedWindow(q, 'cdate');
+      const { data, error } = await q;
+      if (error) {
+        if (!/schema cache|does not exist|column/i.test(error.message || '')) {
+          console.warn('[fetchFinanceExpenseEntries] scalar legacy leads:', error);
+        }
+        break;
+      }
+      const chunk = data || [];
+      for (const row of chunk) {
+        const id = Number(row.id);
+        if (!Number.isFinite(id) || input.coveredLegacy.has(id)) continue;
+        const amount = Number(row.subcontractor_fee) || 0;
+        if (!(amount > 0)) continue;
+        const createdAt = String(row.cdate || '');
+        out.push(
+          emptyEntry({
+            id: 0,
+            listKey: `lead_column:legacy:${id}`,
+            created_at: createdAt,
+            kind: 'subcontractor',
+            destination_table: 'lead_subcontractor_fees',
+            destination_id: `lead_column:legacy:${id}`,
+            expense_date: localYmdFromTimestamp(createdAt) || String(createdAt).slice(0, 10),
+            amount,
+            include_vat: false,
+            currency_code: isoFromCurrencyJoin(row.accounting_currencies),
+            firm_id: row.external_firm_id != null ? String(row.external_firm_id) : null,
+            firm_image_url: joinLabel(row.firms, 'profile_image_url'),
+            new_lead_id: null,
+            legacy_lead_id: id,
+            category_label: 'Subcontractor fee',
+            vendor_label:
+              joinLabel(row.firms, 'name') || (row.name != null ? String(row.name) : null),
+            lead_number: row.manual_id != null ? String(row.manual_id) : null,
+            notes: 'Lead record fee',
+            created_by: null,
+          }),
+        );
+      }
+      if (chunk.length < PAGE) break;
+    }
+  } catch (err) {
+    console.warn('[fetchFinanceExpenseEntries] scalar legacy leads:', err);
+  }
+
+  return out;
+}
+
 export async function fetchFinanceExpenseEntries(
   filters: FinanceExpenseListFilters = {},
 ): Promise<FinanceExpenseEntryRow[]> {
   const from = filters.dateFrom?.trim() || '';
-  const to = filters.dateTo?.trim() || from;
+  // Empty To = open-ended (do not fall back to From), so clearing dates shows full records.
+  const to = filters.dateTo?.trim() || '';
   const dateBasis: FinanceExpenseDateBasis =
     filters.dateBasis === 'due' || filters.dateBasis === 'payment'
       ? filters.dateBasis
@@ -3610,7 +4327,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('lead_expenses')
           .select(
-            'id, created_at, created_by, amount, include_vat, expense_date, notes, lead_number, new_lead_id, legacy_lead_id, lead_expense_types:expense_type_id ( label ), accounting_currencies:currency_id ( name, iso_code ), leads_contact:contact_id ( name )',
+            'id, created_at, created_by, amount, include_vat, expense_date, notes, lead_number, new_lead_id, legacy_lead_id, paid_by, payment_plan_id, legacy_payment_plan_row_id, lead_expense_types:expense_type_id ( label ), accounting_currencies:currency_id ( name, iso_code ), leads_contact:contact_id ( name )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -3618,8 +4335,31 @@ export async function fetchFinanceExpenseEntries(
         if (orExpr) q = q.or(orExpr);
         const { data, error } = await q;
         if (error) throw error;
-        return (data || []).map((row: any) =>
-          emptyEntry({
+        const rawRows = data || [];
+        const { byPlanId, byLegacyId } = await fetchLeadExpensePlanPaidMeta(
+          rawRows.map((row: any) => ({
+            payment_plan_id:
+              row.payment_plan_id != null ? Number(row.payment_plan_id) : null,
+            legacy_payment_plan_row_id:
+              row.legacy_payment_plan_row_id != null
+                ? Number(row.legacy_payment_plan_row_id)
+                : null,
+          })),
+        );
+        return rawRows.map((row: any) => {
+          const planId = row.payment_plan_id != null ? Number(row.payment_plan_id) : null;
+          const legacyId =
+            row.legacy_payment_plan_row_id != null
+              ? Number(row.legacy_payment_plan_row_id)
+              : null;
+          const planMeta =
+            (planId != null ? byPlanId.get(planId) : undefined) ||
+            (legacyId != null ? byLegacyId.get(legacyId) : undefined);
+          const expensePaidBy =
+            row.paid_by === 'firm' || row.paid_by === 'client'
+              ? (row.paid_by as LeadExpensePaidBy)
+              : planMeta?.expensePaidBy || null;
+          return emptyEntry({
             id: Number(row.id),
             created_at: String(row.created_at),
             kind: 'lead',
@@ -3630,6 +4370,9 @@ export async function fetchFinanceExpenseEntries(
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
             include_vat: Boolean(row.include_vat),
+            paid: Boolean(planMeta?.paid),
+            paid_at: planMeta?.paidAt || null,
+            lead_paid_by: expensePaidBy,
             currency_code: isoFromCurrencyJoin(row.accounting_currencies),
             firm_id: null,
             new_lead_id: row.new_lead_id != null ? String(row.new_lead_id) : null,
@@ -3639,8 +4382,8 @@ export async function fetchFinanceExpenseEntries(
             lead_number: row.lead_number != null ? String(row.lead_number) : null,
             notes: row.notes != null ? String(row.notes) : null,
             created_by: row.created_by != null ? String(row.created_by) : null,
-          }),
-        );
+          });
+        });
       }),
     );
   }
@@ -3648,26 +4391,158 @@ export async function fetchFinanceExpenseEntries(
   if (include('subcontractor')) {
     tasks.push(
       safeTable('lead_subcontractor_fees', async () => {
-        let q = supabase
-          .from('lead_subcontractor_fees')
-          .select(
-            'id, created_at, created_by, amount, include_vat, notes, lead_number, new_lead_id, legacy_lead_id, firm_id, firms:firm_id ( name, profile_image_url ), accounting_currencies:currency_id ( name, iso_code )',
-          )
-          .order('created_at', { ascending: false })
-          .limit(300);
-        q = applyCreatedAt(q);
-        const { data, error } = await q;
-        if (error) throw error;
-        return (data || []).map((row: any) =>
-          emptyEntry({
+        const selectWithPaid =
+          'id, created_at, created_by, amount, include_vat, paid, paid_at, payment_method, notes, lead_number, new_lead_id, legacy_lead_id, firm_id, firms:firm_id ( name, profile_image_url ), accounting_currencies:currency_id ( name, iso_code )';
+        const selectWithVat =
+          'id, created_at, created_by, amount, include_vat, notes, lead_number, new_lead_id, legacy_lead_id, firm_id, firms:firm_id ( name, profile_image_url ), accounting_currencies:currency_id ( name, iso_code )';
+        const selectBase =
+          'id, created_at, created_by, amount, notes, lead_number, new_lead_id, legacy_lead_id, firm_id, firms:firm_id ( name, profile_image_url ), accounting_currencies:currency_id ( name, iso_code )';
+        const PAGE = 1000;
+
+        // Registry expense_date / due_date drive From–To for subcontractors (fee table has no expense_date).
+        const registryMetaByDest = new Map<
+          string,
+          { expense_date: string | null; due_date: string | null }
+        >();
+        const registryIdsInWindow = new Set<string>();
+        if (from || to) {
+          try {
+            let regQ = supabase
+              .from('finance_expense_entries')
+              .select('destination_id, expense_date, due_date')
+              .eq('destination_table', 'lead_subcontractor_fees')
+              .limit(2000);
+            if (dateBasis === 'due') {
+              if (from) regQ = regQ.gte('due_date', from);
+              if (to) regQ = regQ.lte('due_date', to);
+            } else if (dateBasis === 'payment') {
+              regQ = regQ.eq('paid', true);
+              // Fall back to expense_date window when paid_at is only on the fee row.
+              if (from) regQ = regQ.gte('expense_date', from);
+              if (to) regQ = regQ.lte('expense_date', to);
+            } else {
+              if (from) regQ = regQ.gte('expense_date', from);
+              if (to) regQ = regQ.lte('expense_date', to);
+            }
+            const { data: regData, error: regErr } = await regQ;
+            if (!regErr) {
+              (regData || []).forEach((row: any) => {
+                const destId = String(row.destination_id || '').trim();
+                if (!destId || destId.startsWith('lead_column:')) return;
+                registryIdsInWindow.add(destId);
+                registryMetaByDest.set(destId, {
+                  expense_date: row.expense_date
+                    ? String(row.expense_date).slice(0, 10)
+                    : null,
+                  due_date: row.due_date ? String(row.due_date).slice(0, 10) : null,
+                });
+              });
+            }
+          } catch (err) {
+            console.warn('[fetchFinanceExpenseEntries] subcontractor registry dates:', err);
+          }
+        }
+
+        const fetchPaged = async (select: string) => {
+          const byId = new Map<string, any>();
+          // 1) Fees whose created_at falls in the (widened) window.
+          for (let fromIdx = 0; ; fromIdx += PAGE) {
+            let q = supabase
+              .from('lead_subcontractor_fees')
+              .select(select)
+              .order('created_at', { ascending: false })
+              .range(fromIdx, fromIdx + PAGE - 1);
+            if (from || to) q = applyCreatedAt(q);
+            const { data, error } = await q;
+            if (error) throw error;
+            const chunk = data || [];
+            chunk.forEach((row: any) => {
+              byId.set(String(row.id), row);
+            });
+            if (chunk.length < PAGE) break;
+          }
+          // 2) Fees linked to registry rows whose expense_date/due_date match From–To
+          //    (created earlier, but dated/due in the selected range).
+          const missingIds = [...registryIdsInWindow].filter((id) => !byId.has(id));
+          for (let i = 0; i < missingIds.length; i += 200) {
+            const slice = missingIds.slice(i, i + 200);
+            const { data, error } = await supabase
+              .from('lead_subcontractor_fees')
+              .select(select)
+              .in('id', slice);
+            if (error) throw error;
+            (data || []).forEach((row: any) => {
+              byId.set(String(row.id), row);
+            });
+          }
+          return [...byId.values()];
+        };
+        let rows: any[] = [];
+        try {
+          rows = await fetchPaged(selectWithPaid);
+        } catch (err: any) {
+          const msg = err?.message || '';
+          if (/paid|payment_method|paid_at|schema cache|column|does not exist/i.test(msg)) {
+            try {
+              rows = await fetchPaged(selectWithVat);
+            } catch (err2: any) {
+              if (!/include_vat|schema cache|column|does not exist/i.test(err2?.message || '')) {
+                throw err2;
+              }
+              rows = await fetchPaged(selectBase);
+            }
+          } else if (/include_vat|schema cache|column|does not exist/i.test(msg)) {
+            rows = await fetchPaged(selectBase);
+          } else {
+            throw err;
+          }
+        }
+
+        // Also load registry dates for fees fetched only via created_at.
+        const needMetaIds = rows
+          .map((row: any) => String(row.id))
+          .filter((id) => id && !registryMetaByDest.has(id));
+        if (needMetaIds.length) {
+          for (let i = 0; i < needMetaIds.length; i += 200) {
+            const slice = needMetaIds.slice(i, i + 200);
+            const { data, error } = await supabase
+              .from('finance_expense_entries')
+              .select('destination_id, expense_date, due_date')
+              .eq('destination_table', 'lead_subcontractor_fees')
+              .in('destination_id', slice);
+            if (error) break;
+            (data || []).forEach((row: any) => {
+              const destId = String(row.destination_id || '').trim();
+              if (!destId) return;
+              registryMetaByDest.set(destId, {
+                expense_date: row.expense_date
+                  ? String(row.expense_date).slice(0, 10)
+                  : null,
+                due_date: row.due_date ? String(row.due_date).slice(0, 10) : null,
+              });
+            });
+          }
+        }
+
+        const feeEntries = rows.map((row: any) => {
+          const paid = Boolean(row.paid);
+          const paidAt = row.paid_at ? String(row.paid_at).slice(0, 10) : null;
+          const destId = String(row.id);
+          const meta = registryMetaByDest.get(destId);
+          const createdDay = localYmdFromTimestamp(row.created_at);
+          return emptyEntry({
             id: Number(row.id),
             created_at: String(row.created_at),
             kind: 'subcontractor',
             destination_table: 'lead_subcontractor_fees',
-            destination_id: String(row.id),
-            expense_date: localYmdFromTimestamp(row.created_at),
+            destination_id: destId,
+            expense_date: meta?.expense_date || createdDay,
+            due_date: meta?.due_date || null,
             amount: Number(row.amount) || 0,
             include_vat: Boolean(row.include_vat),
+            paid,
+            paid_at: paid ? paidAt : null,
+            payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: isoFromCurrencyJoin(row.accounting_currencies),
             firm_id: row.firm_id != null ? String(row.firm_id) : null,
             firm_image_url: joinLabel(row.firms, 'profile_image_url'),
@@ -3678,8 +4553,25 @@ export async function fetchFinanceExpenseEntries(
             lead_number: row.lead_number != null ? String(row.lead_number) : null,
             notes: row.notes != null ? String(row.notes) : null,
             created_by: row.created_by != null ? String(row.created_by) : null,
-          }),
+          });
+        });
+
+        // Report parity: include scalar-only lead.subcontractor_fee when no fee-table lines exist.
+        const coveredNew = new Set(
+          feeEntries.map((r) => r.new_lead_id).filter(Boolean) as string[],
         );
+        const coveredLegacy = new Set(
+          feeEntries
+            .map((r) => r.legacy_lead_id)
+            .filter((id): id is number => id != null && Number.isFinite(id)),
+        );
+        const scalarEntries = await fetchScalarOnlySubcontractorFeeEntries({
+          from,
+          to,
+          coveredNew,
+          coveredLegacy,
+        });
+        return [...feeEntries, ...scalarEntries];
       }),
     );
   }
@@ -3687,6 +4579,8 @@ export async function fetchFinanceExpenseEntries(
   if (include('other_firm') || include('marketing')) {
     tasks.push(
       safeTable('firm_management_costs', async () => {
+        const firmCostSelectWithPaid =
+          'id, created_at, created_by, amount, currency, notes, billing_month, include_vat, paid, paid_at, payment_method, firm_id, firms:firm_id ( name, profile_image_url ), expense_types:expense_type_id ( code, label )';
         const firmCostSelectWithCreator =
           'id, created_at, created_by, amount, currency, notes, billing_month, include_vat, firm_id, firms:firm_id ( name, profile_image_url ), expense_types:expense_type_id ( code, label )';
         const firmCostSelect =
@@ -3700,7 +4594,10 @@ export async function fetchFinanceExpenseEntries(
           q = applyMonthAnchored(q, 'billing_month');
           return q;
         };
-        let { data, error } = await runQuery(firmCostSelectWithCreator);
+        let { data, error } = await runQuery(firmCostSelectWithPaid);
+        if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+          ({ data, error } = await runQuery(firmCostSelectWithCreator));
+        }
         if (error && /created_by|schema cache|column/i.test(error.message || '')) {
           ({ data, error } = await runQuery(firmCostSelect));
         }
@@ -3711,6 +4608,8 @@ export async function fetchFinanceExpenseEntries(
             const isMarketing = typeCode === EXPENSE_TYPE_CODE_MARKETING;
             const kind: FinanceExpenseKind = isMarketing ? 'marketing' : 'other_firm';
             if (!include(kind)) return null;
+            const paid = isMarketing ? Boolean(row.paid) : false;
+            const paidAt = paid && row.paid_at ? String(row.paid_at).slice(0, 10) : null;
             return emptyEntry({
               id: Number(row.id) || 0,
               created_at: String(row.created_at),
@@ -3722,6 +4621,11 @@ export async function fetchFinanceExpenseEntries(
                 : localYmdFromTimestamp(row.created_at),
               amount: Number(row.amount) || 0,
               include_vat: Boolean(row.include_vat),
+              paid,
+              paid_at: paidAt,
+              payment_method: paid
+                ? normalizeFinanceExpensePaymentMethod(row.payment_method)
+                : null,
               currency_code: row.currency != null ? String(row.currency) : 'ILS',
               firm_id: row.firm_id != null ? String(row.firm_id) : null,
               firm_image_url: joinLabel(row.firms, 'profile_image_url'),
@@ -3792,20 +4696,30 @@ export async function fetchFinanceExpenseEntries(
   if (include('marketing')) {
     tasks.push(
       safeTable('source_media_expense', async () => {
-        let q = supabase
-          .from('source_media_expense')
-          .select(
-            'id, created_at, created_by, amount, include_vat, expense_month, lead_source_id, channel_id, misc_leadsource:lead_source_id ( name ), channels:channel_id ( label )',
-          )
-          .order('created_at', { ascending: false })
-          .limit(300);
-        q = applyMonthAnchored(q, 'expense_month');
-        const { data, error } = await q;
+        const selectWithPaid =
+          'id, created_at, created_by, amount, include_vat, paid, paid_at, payment_method, expense_month, lead_source_id, channel_id, misc_leadsource:lead_source_id ( name ), channels:channel_id ( label )';
+        const selectBase =
+          'id, created_at, created_by, amount, include_vat, expense_month, lead_source_id, channel_id, misc_leadsource:lead_source_id ( name ), channels:channel_id ( label )';
+        const runQuery = async (select: string) => {
+          let q = supabase
+            .from('source_media_expense')
+            .select(select)
+            .order('created_at', { ascending: false })
+            .limit(300);
+          q = applyMonthAnchored(q, 'expense_month');
+          return q;
+        };
+        let { data, error } = await runQuery(selectWithPaid);
+        if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+          ({ data, error } = await runQuery(selectBase));
+        }
         if (error) throw error;
         return (data || []).map((row: any) => {
           const channelLabel = joinLabel(row.channels, 'label');
           const sourceLabel = joinLabel(row.misc_leadsource, 'name');
           const isChannel = row.channel_id != null;
+          const paid = Boolean(row.paid);
+          const paidAt = row.paid_at ? String(row.paid_at).slice(0, 10) : null;
           return emptyEntry({
             id: Number(row.id),
             created_at: String(row.created_at),
@@ -3817,6 +4731,9 @@ export async function fetchFinanceExpenseEntries(
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
             include_vat: Boolean(row.include_vat),
+            paid,
+            paid_at: paid ? paidAt || (row.expense_month ? String(row.expense_month).slice(0, 10) : null) : null,
+            payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: 'ILS',
             firm_id: null,
             new_lead_id: null,
@@ -4008,7 +4925,8 @@ export async function fetchFinanceExpenseEntries(
 
   const registrySelectBase =
     'id, created_at, kind, destination_table, destination_id, expense_date, amount, currency_code, firm_id, new_lead_id, legacy_lead_id, category_label, vendor_label, notes, created_by';
-  const registrySelectWithRecurrence = `${registrySelectBase}, due_date, recurrence_frequency, recurrence_mode, recurrence_group_id`;
+  const registrySelectWithPaid = `${registrySelectBase}, paid, payment_method, important`;
+  const registrySelectWithRecurrence = `${registrySelectWithPaid}, due_date, recurrence_frequency, recurrence_mode, recurrence_group_id`;
   let registryRows: any[] = [];
   let registrySelect = registrySelectWithRecurrence;
   try {
@@ -4027,6 +4945,22 @@ export async function fetchFinanceExpenseEntries(
     if (kindFilter) registryQuery = registryQuery.eq('kind', kindFilter);
     if (filters.hidePartnerDraws) registryQuery = registryQuery.neq('kind', 'partner_draws');
     let { data, error } = await registryQuery;
+    if (error && /important|schema cache|column/i.test(error.message || '')) {
+      registrySelect = `${registrySelectBase}, paid, payment_method, due_date, recurrence_frequency, recurrence_mode, recurrence_group_id`;
+      registryQuery = supabase.from('finance_expense_entries').select(registrySelect).limit(400);
+      registryQuery = applyRegistryDateFilter(registryQuery);
+      if (kindFilter) registryQuery = registryQuery.eq('kind', kindFilter);
+      if (filters.hidePartnerDraws) registryQuery = registryQuery.neq('kind', 'partner_draws');
+      ({ data, error } = await registryQuery);
+    }
+    if (error && /paid|payment_method|schema cache|column/i.test(error.message || '')) {
+      registrySelect = `${registrySelectBase}, due_date, recurrence_frequency, recurrence_mode, recurrence_group_id`;
+      registryQuery = supabase.from('finance_expense_entries').select(registrySelect).limit(400);
+      registryQuery = applyRegistryDateFilter(registryQuery);
+      if (kindFilter) registryQuery = registryQuery.eq('kind', kindFilter);
+      if (filters.hidePartnerDraws) registryQuery = registryQuery.neq('kind', 'partner_draws');
+      ({ data, error } = await registryQuery);
+    }
     if (error && /due_date|recurrence_/i.test(error.message || '')) {
       registrySelect = registrySelectBase;
       registryQuery = supabase.from('finance_expense_entries').select(registrySelect).limit(400);
@@ -4062,69 +4996,148 @@ export async function fetchFinanceExpenseEntries(
   }
 
   (registryRows || []).forEach((row: any) => {
-    const listKey = `${row.destination_table}:${row.destination_id}`;
+    const destTable = String(row.destination_table || '');
+    const listKey = `${destTable}:${row.destination_id}`;
     const existing = merged.get(listKey);
     const dueDate = row.due_date != null ? String(row.due_date).slice(0, 10) : null;
     const recurrenceFrequency = normalizeRecurrenceFrequency(row.recurrence_frequency);
     const recurrenceMode = normalizeRecurrenceMode(row.recurrence_mode);
     const recurrenceGroupId =
       row.recurrence_group_id != null ? String(row.recurrence_group_id) : null;
+    const isSubcontractorDest = destTable === 'lead_subcontractor_fees';
+    const kind: FinanceExpenseKind = isSubcontractorDest
+      ? 'subcontractor'
+      : (row.kind as FinanceExpenseKind);
+    const categoryLabel = isSubcontractorDest
+      ? (row.category_label != null && String(row.category_label).trim()) ||
+        'Subcontractor fee'
+      : row.category_label != null
+        ? String(row.category_label)
+        : null;
     if (existing) {
-      merged.set(listKey, {
-        ...existing,
-        id: Number(row.id) || existing.id,
-        created_by: existing.created_by || (row.created_by != null ? String(row.created_by) : null),
-        vendor_label: existing.vendor_label || (row.vendor_label != null ? String(row.vendor_label) : null),
-        lead_number: existing.lead_number,
-        category_label: existing.category_label || (row.category_label != null ? String(row.category_label) : null),
-        due_date: dueDate ?? existing.due_date,
-        recurrence_frequency: recurrenceFrequency ?? existing.recurrence_frequency,
-        recurrence_mode: recurrenceMode ?? existing.recurrence_mode,
-        recurrence_group_id: recurrenceGroupId ?? existing.recurrence_group_id,
-      });
+      const registryPaid = Object.prototype.hasOwnProperty.call(row, 'paid')
+        ? Boolean(row.paid)
+        : null;
+      const paid = existing.paid || Boolean(registryPaid);
+      const paymentMethod = paid
+        ? normalizeFinanceExpensePaymentMethod(
+            existing.payment_method ?? row.payment_method,
+          )
+        : null;
+      const important = Object.prototype.hasOwnProperty.call(row, 'important')
+        ? Boolean(row.important)
+        : existing.important;
+      const registryExpenseDate =
+        row.expense_date != null ? String(row.expense_date).slice(0, 10) : null;
+      merged.set(
+        listKey,
+        normalizeSubcontractorEntryFields({
+          ...existing,
+          id: Number(row.id) || existing.id,
+          kind: isSubcontractorDest ? 'subcontractor' : existing.kind,
+          created_by:
+            existing.created_by || (row.created_by != null ? String(row.created_by) : null),
+          vendor_label:
+            existing.vendor_label ||
+            (row.vendor_label != null ? String(row.vendor_label) : null),
+          lead_number: existing.lead_number,
+          category_label:
+            existing.category_label?.trim() ||
+            categoryLabel ||
+            existing.category_label,
+          // Prefer registry expense_date for subcontractors so From–To matches the Date column.
+          expense_date: isSubcontractorDest
+            ? registryExpenseDate || existing.expense_date
+            : existing.expense_date,
+          due_date: dueDate ?? existing.due_date,
+          recurrence_frequency: recurrenceFrequency ?? existing.recurrence_frequency,
+          recurrence_mode: recurrenceMode ?? existing.recurrence_mode,
+          recurrence_group_id: recurrenceGroupId ?? existing.recurrence_group_id,
+          paid,
+          payment_method: paymentMethod,
+          paid_at: paid ? existing.paid_at : null,
+          important,
+        }),
+      );
       return;
     }
+    // Skip registry-only ghosts for scalar lead-column placeholders.
+    if (String(row.destination_id || '').startsWith('lead_column:')) return;
     merged.set(
       listKey,
-      emptyEntry({
-        id: Number(row.id),
-        created_at: String(row.created_at),
-        kind: row.kind as FinanceExpenseKind,
-        destination_table: String(row.destination_table),
-        destination_id: String(row.destination_id),
-        expense_date:
-          row.expense_date != null
-            ? String(row.expense_date).slice(0, 10)
-            : localYmdFromTimestamp(row.created_at),
-        amount: Number(row.amount) || 0,
-        currency_code: row.currency_code != null ? String(row.currency_code) : null,
-        firm_id: row.firm_id != null ? String(row.firm_id) : null,
-        new_lead_id: row.new_lead_id != null ? String(row.new_lead_id) : null,
-        legacy_lead_id: row.legacy_lead_id != null ? Number(row.legacy_lead_id) : null,
-        category_label: row.category_label != null ? String(row.category_label) : null,
-        vendor_label: row.vendor_label != null ? String(row.vendor_label) : null,
-        lead_number: null,
-        notes: row.notes != null ? String(row.notes) : null,
-        due_date: dueDate,
-        recurrence_frequency: recurrenceFrequency,
-        recurrence_mode: recurrenceMode,
-        recurrence_group_id: recurrenceGroupId,
-        created_by: row.created_by != null ? String(row.created_by) : null,
-      }),
+      normalizeSubcontractorEntryFields(
+        emptyEntry({
+          id: Number(row.id),
+          created_at: String(row.created_at),
+          kind,
+          destination_table: destTable,
+          destination_id: String(row.destination_id),
+          expense_date:
+            row.expense_date != null
+              ? String(row.expense_date).slice(0, 10)
+              : localYmdFromTimestamp(row.created_at),
+          amount: Number(row.amount) || 0,
+          currency_code: row.currency_code != null ? String(row.currency_code) : null,
+          firm_id: row.firm_id != null ? String(row.firm_id) : null,
+          new_lead_id: row.new_lead_id != null ? String(row.new_lead_id) : null,
+          legacy_lead_id: row.legacy_lead_id != null ? Number(row.legacy_lead_id) : null,
+          category_label: categoryLabel,
+          vendor_label: row.vendor_label != null ? String(row.vendor_label) : null,
+          lead_number: null,
+          notes: row.notes != null ? String(row.notes) : null,
+          due_date: dueDate,
+          recurrence_frequency: recurrenceFrequency,
+          recurrence_mode: recurrenceMode,
+          recurrence_group_id: recurrenceGroupId,
+          important: Boolean(row.important),
+          created_by: row.created_by != null ? String(row.created_by) : null,
+        }),
+      ),
     );
   });
 
-  const rows = [...merged.values()];
+  const rows = [...merged.values()].map(normalizeSubcontractorEntryFields);
   const creators = await resolveCreators(rows.map((r) => r.created_by || '').filter(Boolean));
   const registryIds = rows.map((r) => r.id).filter((id) => Number.isFinite(id) && id > 0);
   const docsByEntry = await fetchFinanceExpenseDocumentsForEntries(registryIds);
+
+  // Fill firm logos for any row with firm_id (joins can miss; registry-only rows have none).
+  const firmIdsNeedingImage = [
+    ...new Set(
+      rows
+        .filter((row) => row.firm_id && !String(row.firm_image_url || '').trim())
+        .map((row) => String(row.firm_id)),
+    ),
+  ];
+  const firmImageById = new Map<string, string>();
+  if (firmIdsNeedingImage.length) {
+    for (let i = 0; i < firmIdsNeedingImage.length; i += 200) {
+      const slice = firmIdsNeedingImage.slice(i, i + 200);
+      const { data: firms, error: firmsError } = await supabase
+        .from('firms')
+        .select('id, profile_image_url')
+        .in('id', slice);
+      if (firmsError) {
+        console.warn('[fetchFinanceExpenseEntries] firm images:', firmsError.message || firmsError);
+        break;
+      }
+      (firms || []).forEach((firm: any) => {
+        const url = String(firm.profile_image_url || '').trim();
+        if (url) firmImageById.set(String(firm.id), url);
+      });
+    }
+  }
 
   const search = filters.search?.trim() || '';
   return rows
     .map((row) => {
       const creator = row.created_by ? creators.get(row.created_by) : null;
+      const firmImage =
+        String(row.firm_image_url || '').trim() ||
+        (row.firm_id ? firmImageById.get(String(row.firm_id)) || '' : '');
       return {
         ...row,
+        firm_image_url: firmImage || null,
         created_by_name: creator?.name || (row.created_by ? '—' : '—'),
         created_by_photo: creator?.photoUrl || null,
         documents: docsByEntry.get(row.id) || [],
@@ -4134,6 +5147,7 @@ export async function fetchFinanceExpenseEntries(
     .filter((row) => matchesSearch(row, search))
     .filter((row) => !(filters.hidePartnerDraws && row.kind === 'partner_draws'))
     .sort((a, b) => {
+      if (a.important !== b.important) return a.important ? -1 : 1;
       const sortDay = (row: FinanceExpenseEntryRow) => {
         if (dateBasis === 'due') return row.due_date || '';
         if (dateBasis === 'payment') {

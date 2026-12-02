@@ -17,6 +17,7 @@ export function validateToolResult(name: string, result: string): { ok: true } |
     name === 'prepare_payment_reminders' ||
     name === 'list_missed_client_comms' ||
     name === 'list_expenses' ||
+    name === 'search_case_handling' ||
     name === 'list_employee_presence' ||
     name === 'web_search'
   ) {

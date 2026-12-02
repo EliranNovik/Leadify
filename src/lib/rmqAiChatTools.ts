@@ -21,6 +21,7 @@ import {
 import { createRmqExcelFile, type ExcelSheetInput } from './rmqAiExcel';
 import { findCrmAppPlaces } from './crmAppMap';
 import { resolveLeadShareClientRoute } from './calendarClientRoute';
+import { searchCaseHandlingForAi } from './caseSheetApi';
 import {
   fetchFinanceExpenseEntries,
   formatFinanceExpenseAmount,
@@ -352,7 +353,7 @@ export const RMQ_AI_TOOLS = [
     function: {
       name: 'get_lead_case_file',
       description:
-        'Load a full CRM snapshot for one lead (new or legacy): ASSIGNED ROLES (Handler, Expert, Manager, Closer, Scheduler), EXPERT ELIGIBILITY, EXPERT OPINION, handler notes, identity, stage, proposal, facts, meetings, WhatsApp, email, calls, manuals, and CASE HANDLING SHEETS (the case manager\'s spreadsheet tabs of documents ordered and received, in Hebrew and English). Do NOT use this to list unpaid invoices or send payment reminders — use list_due_payments / prepare_payment_reminders (UI tables). ALWAYS use this for who the expert / handler / manager / closer / scheduler is — then answer from the matching ASSIGNED ROLES line only. Manager is Roles tab Manager, not the case handler. ALWAYS use this for eligibility, expert opinion, what was said, a communication summary, a lead overview / summary, or what should be done next on THIS lead / this client / this case. For a lead overview or general summary, start with CASE ABOUT: what the case is, what the client is inquiring about, and important points from communications — then status bullets, then Risks:. Uses the open client page when query is omitted. Identify another lead only when they named a different number. Do not use list_my_sales_day for a single open lead.',
+        'Load a full CRM snapshot for one lead (new or legacy): ASSIGNED ROLES (Handler, Expert, Manager, Closer, Scheduler), EXPERT ELIGIBILITY, EXPERT OPINION, handler notes, identity, stage, proposal, facts, meetings, WhatsApp, email, calls, manuals, and CASE HANDLING SHEETS (the case manager\'s spreadsheet tabs of documents ordered and received, in Hebrew and English). Do NOT use this to list unpaid invoices or send payment reminders — use list_due_payments / prepare_payment_reminders (UI tables). ALWAYS use this for who the expert / handler / manager / closer / scheduler is — then answer from the matching ASSIGNED ROLES line only. Manager is Roles tab Manager, not the case handler. ALWAYS use this for eligibility, expert opinion, what was said, a communication summary, a lead overview / summary, or what should be done next on THIS lead / this client / this case. For a lead overview or general summary, start with CASE ABOUT: what the case is, what the client is inquiring about, and important points from communications — then status bullets, then Risks:. Uses the open client page when query is omitted. Identify another lead only when they named a different number. Do not use list_my_sales_day for a single open lead. When they name a Case Handling applicant / family member and do not know the lead, call search_case_handling first instead of this.',
       parameters: {
         type: 'object',
         properties: {
@@ -367,6 +368,32 @@ export const RMQ_AI_TOOLS = [
           is_legacy: {
             type: 'boolean',
             description: 'True when lead_id is a legacy numeric id',
+          },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_case_handling',
+      description:
+        'Search Case Handling Excel sheets across ALL leads by applicant / family-member name (or document text). Typos and close spellings are fuzzy-matched (ISAC→ISAAC). Use when they ask which lead a person belongs to, that person\'s document status, what is still outstanding for them, or anything about a name from the Case Handling tab without a lead number. Returns JSON for a UI TABLE (document, status, detail). Reply with ONE short sentence only — the UI shows the table. Do NOT list documents in prose. Do NOT use query_crm for this. Do NOT say you cannot look outside the open lead. After finding the lead you may call get_lead_case_file for the full case.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            description:
+              'Applicant or family-member name as typed (Hebrew or English). Partial names and misspellings are fine — the tool fuzzy-matches close spellings.',
+          },
+          document: {
+            type: 'string',
+            description: 'Optional document label to focus on (e.g. passport, birth certificate, תעודת לידה).',
+          },
+          limit: {
+            type: 'number',
+            description: 'Max matches to return (default 12).',
           },
         },
       },
@@ -801,7 +828,7 @@ export const RMQ_AI_TOOLS = [
     function: {
       name: 'query_crm',
       description:
-        'Run a safe read-only query against CRM tables for counts, lists, or aggregates. Use for questions like how many leads are in a stage or average proposal. Do not use this for signed-contract stats by date — use list_signed_contracts. Do not use this for payments that went through, done payments, or paid today — use list_paid_payments. Do not use this for due payments, overdue, invoice sent but unpaid, unpaid invoice lists, or collection outstanding — use list_due_payments. Do not use this for payment reminders / WhatsApp chase on unpaid invoices — use prepare_payment_reminders. Do not use this for missed WhatsApp, unread emails, or missed calls from my clients — use list_missed_client_comms. Do not use this for who is in the office, clocked in/out, or available employees — use list_employee_presence. Do not use this for where a page is in the app — use find_app_page. Do not use this for a single-lead narrative — use get_lead_case_file instead. Do not use this for office expenses, salaries, external firms, rent, marketing, or income/P&L — use list_expenses or get_firm_financials.',
+        'Run a safe read-only query against CRM tables for counts, lists, or aggregates. Use for questions like how many leads are in a stage or average proposal. Do not use this for signed-contract stats by date — use list_signed_contracts. Do not use this for payments that went through, done payments, or paid today — use list_paid_payments. Do not use this for due payments, overdue, invoice sent but unpaid, unpaid invoice lists, or collection outstanding — use list_due_payments. Do not use this for payment reminders / WhatsApp chase on unpaid invoices — use prepare_payment_reminders. Do not use this for missed WhatsApp, unread emails, or missed calls from my clients — use list_missed_client_comms. Do not use this for who is in the office, clocked in/out, or available employees — use list_employee_presence. Do not use this for where a page is in the app — use find_app_page. Do not use this for a single-lead narrative — use get_lead_case_file instead. Do not use this for Case Handling applicants, family members on sheets, or document status from those Excel tabs — use search_case_handling. Do not use this for office expenses, salaries, external firms, rent, marketing, or income/P&L — use list_expenses or get_firm_financials.',
       parameters: {
         type: 'object',
         properties: {
@@ -1621,6 +1648,7 @@ export const RMQ_AI_SYSTEM_PROMPT =
   'Always write money with currency icons (₪ $ € £), never the words USD, EUR, NIS, ILS, or GBP. Total value is after subtracting the subcontractor fee. ' +
   'Write CRM stage names as the exact stage label from the tool, with no quotation marks. Do not write "Meeting Scheduled" or \'Price offer\' — write Meeting Scheduled. The UI shows stages as badges. ' +
   'CASE HANDLING SHEETS in get_lead_case_file are the case manager\'s own spreadsheet tabs, written by hand in Hebrew and English, and they come with their own HOW TO READ THEM notes — follow those notes. They are mostly one row per document per contact: which document was ordered for which person, when, and whether it has arrived. A V (also v, ✓, ✔, וי) means YES, received or done; an empty cell means not yet done. ' +
+  'When they name an applicant or family member from a Case Handling sheet and ask which lead they belong to, their document status, or what is still missing — especially without a lead number or outside the open client — ALWAYS call search_case_handling with that name as typed. The tool fuzzy-matches close spellings (e.g. ISAC→ISAAC). Do not say you cannot search Case Handling outside a lead. Do not use query_crm for this. Reply with ONE short sentence only (e.g. RONA TRON is on L216733 — document status below). If the tool note says the sheet spelling differed, briefly use the sheet spelling. The UI renders the document table. Do NOT list documents, statuses, or Hebrew notes in prose. Never invent empty letter columns as documents. If they then want the full case, call get_lead_case_file with that lead. ' +
   'Treat the sheets as the record of what has actually been done on the case: use them to say which documents are outstanding, which are already in, and what the next step is, and include them in a lead overview and in any follow-up email or WhatsApp. Read the Hebrew as it stands; do not translate it into the summary unless the client language is Hebrew. Name a row by its tab and row number (Documents, row 7). Where a row or cell is unclear, say it is unclear rather than guessing. Never invent a row, a date or a status, and never say the case has no documents when a tab lists them. ' +
   'When they ask what was said, discussed, talked about, or a summary of communication / emails / WhatsApp / notes, use the EMAIL, WHATSAPP, CALLS, and MANUAL NOTES blocks from get_lead_case_file. Quote or paraphrase that actual text. Manual notes often record WhatsApp or phone conversations. Do not say there were no emails or WhatsApp if those blocks contain text. Do not tell them to look in the CRM for content that is already in the case file. ' +
   'When the user shares images, analyze them when relevant.';
@@ -1923,6 +1951,99 @@ async function loadLeadTeamRoles(
   } catch (error) {
     console.warn('[rmq-ai] loadLeadTeamRoles', error);
     return empty;
+  }
+}
+
+function isCaseHandlingMetaColumn(column: string): boolean {
+  const text = String(column || '').trim();
+  if (!text) return true;
+  if (/^[A-Z]{1,2}$/.test(text)) return true;
+  return (
+    /^(שם|name|מצב|status|תאריך|date|dob|birth|id\b|ת\.?\s*ז|קשר|relation|הערות|notes?|age|גיל)/i.test(
+      text,
+    ) || /בלועזית|latin|english name|full name|passport name/i.test(text)
+  );
+}
+
+function caseHandlingStatusLabel(
+  status: 'received' | 'outstanding' | 'not_relevant' | 'in_progress',
+): string {
+  if (status === 'received') return 'Received';
+  if (status === 'outstanding') return 'Outstanding';
+  if (status === 'not_relevant') return 'Not relevant';
+  return 'In progress';
+}
+
+async function executeSearchCaseHandling(args: {
+  name?: string;
+  document?: string;
+  limit?: number;
+}): Promise<string> {
+  const name = String(args.name || '').replace(/\s+/g, ' ').trim();
+  const document = String(args.document || '').replace(/\s+/g, ' ').trim();
+  if (!name && !document) {
+    return 'Pass name= (applicant / family member) or document= to search Case Handling sheets.';
+  }
+
+  try {
+    const result = await searchCaseHandlingForAi(supabase, {
+      name: name || document,
+      document: name && document ? document : undefined,
+      limit: args.limit,
+    });
+
+    if (result.hits.length === 0) {
+      return JSON.stringify({
+        kind: 'case_handling_docs',
+        query: result.query,
+        matches: [],
+        note: result.note || 'No matches.',
+        guidance:
+          'Say you could not find that person in Case Handling sheets. Ask for a fuller name or a lead number. Do not invent a lead.',
+      });
+    }
+
+    const matches = result.hits.map((hit) => {
+      const rows = hit.documents
+        .filter((doc) => !isCaseHandlingMetaColumn(doc.column))
+        .map((doc) => ({
+          document: doc.column,
+          status: caseHandlingStatusLabel(doc.status),
+          statusKey: doc.status,
+          detail:
+            doc.status === 'outstanding'
+              ? ''
+              : String(doc.value || '')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 220),
+        }));
+      return {
+        leadNumber: hit.leadNumber,
+        leadName: hit.leadName,
+        leadId: hit.leadId,
+        isLegacy: hit.isLegacy,
+        person: hit.matchedValue,
+        sheetName: hit.sheetName,
+        rowNumber: hit.rowNumber,
+        receivedCount: rows.filter((row) => row.statusKey === 'received').length,
+        outstandingCount: rows.filter((row) => row.statusKey === 'outstanding').length,
+        rows,
+      };
+    });
+
+    return JSON.stringify({
+      kind: 'case_handling_docs',
+      query: result.query,
+      count: matches.length,
+      matches,
+      note: result.note || undefined,
+      guidance:
+        'Reply with ONE short sentence naming the person and lead number. The UI shows the document status table. Do not list documents in prose.',
+    });
+  } catch (error: any) {
+    console.warn('[RMQ AI] search_case_handling failed', error);
+    return `Could not search Case Handling sheets: ${error?.message || String(error)}`;
   }
 }
 
@@ -6366,6 +6487,11 @@ export async function executeRmqAiTool(toolCall: {
     const result = await (async () => {
     if (name === 'get_lead_case_file') {
       return await executeGetLeadCaseFile(args as { query?: string; lead_id?: string; is_legacy?: boolean });
+    }
+    if (name === 'search_case_handling') {
+      return await executeSearchCaseHandling(
+        args as { name?: string; document?: string; limit?: number },
+      );
     }
     if (name === 'list_client_meetings') {
       return await executeListClientMeetings(

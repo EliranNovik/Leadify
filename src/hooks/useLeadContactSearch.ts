@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { searchLeads, type CombinedLead } from '../lib/legacyLeadsApi';
+import { unifiedHeaderLeadSearch } from '../lib/headerMultiSourceSearch';
+import type { CombinedLead } from '../lib/legacyLeadsApi';
 import { dedupeLeadContactSearchResults } from '../lib/leadContactSearchUi';
 import { getRecentLeads } from '../lib/recentSearchStorage';
 import {
@@ -70,6 +71,7 @@ function filterLeadsForQuery(rows: CombinedLead[], query: string): CombinedLead[
       lead.manual_id,
       lead.phone,
       lead.mobile,
+      lead.searchMatchHint,
     ]
       .filter(Boolean)
       .join(' ')
@@ -305,10 +307,9 @@ export function useLeadContactSearch(query: string, options: Options = {}) {
         if (resultsRef.current.length === 0) setLoading(true);
 
         try {
-          const data = await searchLeads(q, {
+          const data = await unifiedHeaderLeadSearch(q, {
             limit: q.length <= 2 ? Math.min(limit, 12) : limit,
             signal: controller?.signal,
-            timeoutMs: isEmailLikeQuery(q) ? 2800 : q.length <= 2 ? 900 : 1500,
           });
           if (controller?.signal.aborted) {
             if (pendingQueryRef.current !== q) continue;

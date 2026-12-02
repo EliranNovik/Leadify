@@ -16,6 +16,7 @@ import {
   type CaseSheetGrid,
   type CaseSheetStoredCell,
   bandMapToRecord,
+  columnLabel,
   formatFromStoredCell,
   sizeMapToRecord,
   gridFromStoredCells,
@@ -432,6 +433,934 @@ export async function fetchCaseSheetsTextForAi(
   }
 }
 
+/** Marks handlers type for "received / done" in Case Handling grids. */
+export function isCaseSheetReceivedMark(value: unknown): boolean {
+  const text = String(value ?? '').trim();
+  if (!text) return false;
+  if (/^(v|✓|✔|וי)$/i.test(text)) return true;
+  // Hebrew handler shorthand: התקבל / התקבלה, alone or with a short source note.
+  if (/^התקבל(ה)?(\s|$)/.test(text)) return true;
+  if (/received\b/i.test(text) && text.length <= 40) return true;
+  return false;
+}
+
+export function isCaseSheetNotRelevantMark(value: unknown): boolean {
+  const text = String(value ?? '').trim();
+  if (!text) return false;
+  return /^(לא\s*רלוונטי|לא שייך|n\/?a|n\.a\.?|not\s*relevant|—|-)$/i.test(text);
+}
+
+export type CaseHandlingCellStatus = 'received' | 'outstanding' | 'not_relevant' | 'in_progress';
+
+export function classifyCaseSheetCellStatus(value: unknown): CaseHandlingCellStatus {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return 'outstanding';
+  if (isCaseSheetNotRelevantMark(text)) return 'not_relevant';
+  if (isCaseSheetReceivedMark(text)) return 'received';
+  // Long dated notes often end with התקבל / הסתיים — still a status write-up, not "empty".
+  if (/הסתיים|סיים\s*טיפול|completed|done\b/i.test(text)) return 'received';
+  return 'in_progress';
+}
+
+function escapeIlikePattern(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+function isLetterColumnTitle(title: string, colIndex: number): boolean {
+  return String(title || '').trim() === columnLabel(colIndex);
+}
+
+/**
+ * Uploaded workbooks often keep A/B/C in `case_sheets.columns` and put the real Hebrew/English
+ * labels in row 0. Prefer that header row so chat does not report "column P" as a missing document.
+ */
+export function resolveCaseSheetColumnsForAi(
+  storedColumns: string[],
+  headerCells: Array<{ colIndex: number; value: string }>,
+): string[] {
+  const fromHeader = new Map<number, string>();
+  let widest = Math.max(0, storedColumns.length);
+  for (const cell of headerCells) {
+    const col = Number(cell.colIndex);
+    if (!Number.isInteger(col) || col < 0) continue;
+    const text = String(cell.value ?? '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    fromHeader.set(col, text);
+    widest = Math.max(widest, col + 1);
+  }
+
+  return Array.from({ length: widest }, (_, col) => {
+    const header = fromHeader.get(col);
+    if (header) return header;
+    const stored = String(storedColumns[col] ?? '').trim();
+    if (stored && stored !== columnLabel(col)) return stored;
+    return columnLabel(col);
+  });
+}
+
+function sheetColumnTitle(columns: string[], colIndex: number): string {
+  const named = String(columns[colIndex] ?? '').trim();
+  return named || columnLabel(colIndex) || `col ${colIndex + 1}`;
+}
+
+export type CaseHandlingDocumentCell = {
+  column: string;
+  colIndex: number;
+  value: string;
+  status: CaseHandlingCellStatus;
+};
+
+/**
+ * One matched Case Handling row for the AI: lead link + that applicant's document cells.
+ *
+ * Sheets are freeform, so this keeps the matched cell and every other filled (or empty named)
+ * column on the same row rather than inventing a rigid applicant schema.
+ */
+export function summarizeMatchedCaseSheetRow(args: {
+  columns: string[];
+  cells: Array<{ colIndex: number; value: string }>;
+  matchedColIndex: number;
+  documentFilter?: string;
+}): {
+  matchedColumn: string;
+  matchedValue: string;
+  documents: CaseHandlingDocumentCell[];
+  received: string[];
+  outstanding: string[];
+  notRelevant: string[];
+} {
+  const byCol = new Map<number, string>();
+  let widest = 0;
+  for (const cell of args.cells) {
+    const col = Number(cell.colIndex);
+    if (!Number.isInteger(col) || col < 0) continue;
+    byCol.set(col, String(cell.value ?? '').replace(/\s+/g, ' ').trim());
+    widest = Math.max(widest, col + 1);
+  }
+  // Only stretch to stored/header width when those labels are real document names — not A…Z padding.
+  for (let col = 0; col < args.columns.length; col += 1) {
+    if (!isLetterColumnTitle(sheetColumnTitle(args.columns, col), col)) {
+      widest = Math.max(widest, col + 1);
+    }
+  }
+
+  const matchedValue = byCol.get(args.matchedColIndex) ?? '';
+  const matchedColumn = sheetColumnTitle(args.columns, args.matchedColIndex);
+  const filter = String(args.documentFilter ?? '')
+    .trim()
+    .toLowerCase();
+
+  const documents: CaseHandlingDocumentCell[] = [];
+  for (let col = 0; col < widest; col += 1) {
+    if (col === args.matchedColIndex) continue;
+    const column = sheetColumnTitle(args.columns, col);
+    const value = byCol.get(col) ?? '';
+    const letterOnly = isLetterColumnTitle(column, col);
+    // Empty A/B/C… columns are spreadsheet padding, not outstanding documents.
+    if (!value && letterOnly) continue;
+    // Empty cells only count when the column has a real header (e.g. תעודת לידה).
+    if (!value && !letterOnly) {
+      // keep — outstanding
+    } else if (!value) {
+      continue;
+    }
+    if (filter) {
+      const hay = `${column} ${value}`.toLowerCase();
+      if (!hay.includes(filter)) continue;
+    }
+    documents.push({
+      column,
+      colIndex: col,
+      value,
+      status: classifyCaseSheetCellStatus(value),
+    });
+  }
+
+  return {
+    matchedColumn,
+    matchedValue,
+    documents,
+    received: documents.filter((d) => d.status === 'received').map((d) => d.column),
+    outstanding: documents.filter((d) => d.status === 'outstanding').map((d) => d.column),
+    notRelevant: documents.filter((d) => d.status === 'not_relevant').map((d) => d.column),
+  };
+}
+
+export type CaseHandlingSearchHit = {
+  leadId: string;
+  leadNumber: string;
+  leadName: string;
+  isLegacy: boolean;
+  stage: string;
+  sheetId: string;
+  sheetName: string;
+  rowNumber: number;
+  matchedColumn: string;
+  matchedValue: string;
+  documents: CaseHandlingDocumentCell[];
+  received: string[];
+  outstanding: string[];
+  notRelevant: string[];
+  /** True when the sheet value was a close spelling, not an exact substring. */
+  fuzzy?: boolean;
+  matchScore?: number;
+};
+
+const CASE_HANDLING_SEARCH_CELL_LIMIT = 120;
+const CASE_HANDLING_SEARCH_HIT_LIMIT = 12;
+const CASE_HANDLING_FUZZY_CANDIDATE_LIMIT = 240;
+const CASE_HANDLING_FUZZY_MIN_SCORE = 58;
+/** Shared with the full-case AI read — enough cells to rebuild matched rows. */
+const AI_CELL_LIMIT = 6000;
+
+export type CaseHandlingCellHit = {
+  sheetId: string;
+  rowIndex: number;
+  colIndex: number;
+  value: string;
+  fuzzy: boolean;
+  score: number;
+};
+
+/** Compact applicant→lead hit for Header typeahead (no full document summary). */
+export type HeaderCaseHandlingApplicantHit = {
+  leadId: string;
+  leadNumber: string;
+  leadName: string;
+  leadType: 'legacy' | 'new';
+  matchedApplicant: string;
+  matchKind: 'case_handling_applicant';
+  fuzzy: boolean;
+  stage: string;
+  email: string;
+  phone: string;
+  mobile: string;
+  status: string | number | null;
+};
+
+function normalizeCaseHandlingName(value: string): string {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[?؟!.,;:!'"()[\]{}]/g, ' ')
+    .replace(/[^a-z0-9\u0590-\u05ff]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function caseHandlingNameTokens(value: string): string[] {
+  return normalizeCaseHandlingName(value)
+    .split(' ')
+    .filter((token) => token.length >= 2);
+}
+
+function caseHandlingLevenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const row = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    let prev = i - 1;
+    row[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const current = row[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + cost);
+      prev = current;
+    }
+  }
+  return row[b.length];
+}
+
+function caseHandlingTokenSimilarity(queryToken: string, nameToken: string): number {
+  if (!queryToken || !nameToken) return 0;
+  if (queryToken === nameToken) return 1;
+  if (nameToken.startsWith(queryToken) || queryToken.startsWith(nameToken)) {
+    const shorter = Math.min(queryToken.length, nameToken.length);
+    const longer = Math.max(queryToken.length, nameToken.length);
+    return shorter / longer >= 0.7 ? 0.92 : 0.78;
+  }
+  const maxLen = Math.max(queryToken.length, nameToken.length);
+  if (maxLen < 3) return 0;
+  const distance = caseHandlingLevenshtein(queryToken, nameToken);
+  const allowed = maxLen <= 5 ? 1 : maxLen <= 8 ? 2 : 3;
+  if (distance > allowed) return 0;
+  return Math.max(0, 1 - distance / maxLen);
+}
+
+/**
+ * Score a sheet cell against a typed applicant name (typos / missing letters allowed).
+ *
+ * 0–100. Used when an exact `ilike` miss would otherwise say the person is not in Case Handling.
+ */
+export function scoreCaseHandlingNameMatch(query: string, candidate: string): number {
+  const q = normalizeCaseHandlingName(query);
+  const name = normalizeCaseHandlingName(candidate);
+  if (!q || !name) return 0;
+  if (name === q) return 100;
+  if (name.includes(q) || q.includes(name)) {
+    const shorter = Math.min(q.length, name.length);
+    const longer = Math.max(q.length, name.length);
+    return Math.round(88 + (12 * shorter) / longer);
+  }
+
+  const queryTokens = caseHandlingNameTokens(q);
+  const nameTokens = caseHandlingNameTokens(name);
+  if (queryTokens.length === 0 || nameTokens.length === 0) return 0;
+
+  let tokenScore = 0;
+  let matchedTokens = 0;
+  for (const queryToken of queryTokens) {
+    let best = 0;
+    for (const nameToken of nameTokens) {
+      best = Math.max(best, caseHandlingTokenSimilarity(queryToken, nameToken));
+    }
+    if (best >= 0.78) matchedTokens += 1;
+    tokenScore += best;
+  }
+  tokenScore = (tokenScore / queryTokens.length) * 70;
+
+  const maxLen = Math.max(q.length, name.length);
+  const fullDistance = caseHandlingLevenshtein(q, name);
+  const fullScore = Math.max(0, 1 - fullDistance / maxLen) * 30;
+  const coverageBonus = matchedTokens >= Math.min(2, queryTokens.length) ? 8 : 0;
+  const score = Math.min(100, Math.round(tokenScore + fullScore + coverageBonus));
+  if (matchedTokens < Math.min(2, queryTokens.length) && score < 85) return 0;
+  return score;
+}
+
+async function fetchCaseHandlingCellsByIlike(
+  supabase: SupabaseClient,
+  pattern: string,
+  limit: number,
+): Promise<Array<{ sheet_id: string; row_index: number; col_index: number; value: string }>> {
+  const { data, error } = await supabase
+    .from('case_sheet_cells')
+    .select('sheet_id, row_index, col_index, value')
+    .ilike('value', pattern)
+    .neq('value', '')
+    .order('updated_at', { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  return (data ?? []) as Array<{
+    sheet_id: string;
+    row_index: number;
+    col_index: number;
+    value: string;
+  }>;
+}
+
+/**
+ * Expand a typed token so PostgREST `ilike` can still pull close spellings
+ * (e.g. schatiel → shatiel via single-letter deletion).
+ */
+function caseHandlingFuzzyIlikeVariants(token: string): string[] {
+  const normalized = normalizeCaseHandlingName(token).replace(/\s+/g, '');
+  if (normalized.length < 3) return [];
+
+  const variants = new Set<string>([normalized]);
+
+  // Single-character deletions catch extra typed letters (schatiel → shatiel).
+  if (normalized.length >= 4) {
+    for (let i = 0; i < normalized.length; i += 1) {
+      variants.add(normalized.slice(0, i) + normalized.slice(i + 1));
+    }
+  }
+
+  // Adjacent swaps catch common typos (shtail ↔ shatil).
+  if (normalized.length >= 4) {
+    for (let i = 0; i < normalized.length - 1; i += 1) {
+      const chars = normalized.split('');
+      const tmp = chars[i];
+      chars[i] = chars[i + 1];
+      chars[i + 1] = tmp;
+      variants.add(chars.join(''));
+    }
+  }
+
+  // Solid prefix so a half-typed surname still reaches the sheet cell.
+  if (normalized.length >= 5) {
+    variants.add(normalized.slice(0, Math.max(4, normalized.length - 2)));
+  }
+
+  return [...variants].filter((value) => value.length >= 3).slice(0, 10);
+}
+
+/**
+ * When the full typed name misses, pull candidates by the strongest tokens and keep close spellings.
+ */
+async function fetchCaseHandlingFuzzyNameCells(
+  supabase: SupabaseClient,
+  query: string,
+  limit: number,
+): Promise<CaseHandlingCellHit[]> {
+  const tokens = caseHandlingNameTokens(query)
+    .filter((token) => token.length >= 3)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 3);
+  if (tokens.length === 0) return [];
+
+  const ilikeTerms = new Set<string>();
+  for (const token of tokens) {
+    for (const variant of caseHandlingFuzzyIlikeVariants(token)) {
+      ilikeTerms.add(`value.ilike.%${escapeIlikePattern(variant)}%`);
+    }
+  }
+  // Cap OR clauses — PostgREST URL length / planner cost.
+  const orFilter = [...ilikeTerms].slice(0, 24).join(',');
+  if (!orFilter) return [];
+
+  const { data, error } = await supabase
+    .from('case_sheet_cells')
+    .select('sheet_id, row_index, col_index, value')
+    .or(orFilter)
+    .neq('value', '')
+    .order('updated_at', { ascending: false })
+    .limit(CASE_HANDLING_FUZZY_CANDIDATE_LIMIT);
+  if (error) throw error;
+
+  const bestByRow = new Map<string, CaseHandlingCellHit>();
+  for (const row of data ?? []) {
+    const sheetId = String((row as any).sheet_id ?? '');
+    const rowIndex = Number((row as any).row_index);
+    if (!sheetId || !Number.isInteger(rowIndex) || rowIndex <= 0) continue;
+    const value = String((row as any).value ?? '');
+    const score = scoreCaseHandlingNameMatch(query, value);
+    if (score < CASE_HANDLING_FUZZY_MIN_SCORE) continue;
+    const key = `${sheetId}:${rowIndex}`;
+    const prev = bestByRow.get(key);
+    if (prev && prev.score >= score) continue;
+    bestByRow.set(key, {
+      sheetId,
+      rowIndex,
+      colIndex: Number((row as any).col_index),
+      value,
+      // Always a fuzzy path hit — exact substring search already missed.
+      fuzzy: true,
+      score,
+    });
+  }
+
+  return [...bestByRow.values()]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+}
+
+/**
+ * Shared exact → fuzzy cell lookup used by chat (`search_case_handling`) and Header typeahead.
+ * Skips row 0 (header / document titles). One hit per sheet+row.
+ */
+export async function findCaseHandlingNameCellHits(
+  supabase: SupabaseClient,
+  query: string,
+  options: {
+    limit?: number;
+    cellLimit?: number;
+    /** Fuzzy token path — for applicant names, not document-text searches. */
+    allowFuzzy?: boolean;
+  } = {},
+): Promise<{ hits: CaseHandlingCellHit[]; fuzzy: boolean }> {
+  const trimmed = String(query || '').replace(/\s+/g, ' ').trim();
+  const hitLimit = Math.min(
+    CASE_HANDLING_SEARCH_HIT_LIMIT,
+    Math.max(1, Number(options.limit) || CASE_HANDLING_SEARCH_HIT_LIMIT),
+  );
+  const cellLimit = Math.min(
+    CASE_HANDLING_SEARCH_CELL_LIMIT,
+    Math.max(hitLimit, Number(options.cellLimit) || CASE_HANDLING_SEARCH_CELL_LIMIT),
+  );
+  const allowFuzzy = options.allowFuzzy !== false;
+
+  if (trimmed.length < 2) return { hits: [], fuzzy: false };
+
+  const hits: CaseHandlingCellHit[] = [];
+  const seen = new Set<string>();
+  const pushMatch = (hit: CaseHandlingCellHit) => {
+    const key = `${hit.sheetId}:${hit.rowIndex}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push(hit);
+  };
+
+  // Run exact + fuzzy together when fuzzy is allowed — Header soft-timeouts are tight,
+  // and misspelled surnames never hit the exact `ilike` path (schatiel vs shatiel).
+  if (allowFuzzy) {
+    const [matchedCells, fuzzyHits] = await Promise.all([
+      fetchCaseHandlingCellsByIlike(
+        supabase,
+        `%${escapeIlikePattern(trimmed)}%`,
+        cellLimit,
+      ),
+      fetchCaseHandlingFuzzyNameCells(supabase, trimmed, hitLimit),
+    ]);
+
+    for (const row of matchedCells) {
+      const sheetId = String(row.sheet_id ?? '');
+      const rowIndex = Number(row.row_index);
+      if (!sheetId || !Number.isInteger(rowIndex) || rowIndex <= 0) continue;
+      pushMatch({
+        sheetId,
+        rowIndex,
+        colIndex: Number(row.col_index),
+        value: String(row.value ?? ''),
+        fuzzy: false,
+        score: 100,
+      });
+      if (hits.length >= hitLimit) break;
+    }
+
+    let usedFuzzy = false;
+    if (hits.length < hitLimit) {
+      for (const hit of fuzzyHits) {
+        const before = hits.length;
+        pushMatch(hit);
+        if (hits.length > before) usedFuzzy = true;
+        if (hits.length >= hitLimit) break;
+      }
+    }
+
+    return { hits, fuzzy: usedFuzzy || (hits.length === 0 && fuzzyHits.length === 0) };
+  }
+
+  const matchedCells = await fetchCaseHandlingCellsByIlike(
+    supabase,
+    `%${escapeIlikePattern(trimmed)}%`,
+    cellLimit,
+  );
+  for (const row of matchedCells) {
+    const sheetId = String(row.sheet_id ?? '');
+    const rowIndex = Number(row.row_index);
+    if (!sheetId || !Number.isInteger(rowIndex) || rowIndex <= 0) continue;
+    pushMatch({
+      sheetId,
+      rowIndex,
+      colIndex: Number(row.col_index),
+      value: String(row.value ?? ''),
+      fuzzy: false,
+      score: 100,
+    });
+    if (hits.length >= hitLimit) break;
+  }
+
+  return { hits, fuzzy: false };
+}
+
+const HEADER_CASE_HANDLING_HIT_LIMIT = 5;
+const HEADER_CASE_HANDLING_CELL_LIMIT = 40;
+/** Fuzzy needs exact miss + variant ilike + sheet/lead resolve — 400ms was cutting this off. */
+const HEADER_CASE_HANDLING_TIMEOUT_MS = 1200;
+
+function withSoftTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    }),
+  ]);
+}
+
+/**
+ * Fast Case Handling applicant → lead lookup for Header typeahead.
+ * Caps results and soft-times out so typing stays snappy.
+ */
+export async function searchCaseHandlingApplicantsForHeader(
+  supabase: SupabaseClient,
+  query: string,
+  options: { limit?: number; timeoutMs?: number } = {},
+): Promise<HeaderCaseHandlingApplicantHit[]> {
+  const trimmed = String(query || '')
+    .replace(/[?؟!]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (trimmed.length < 2) return [];
+
+  const hitLimit = Math.min(
+    HEADER_CASE_HANDLING_HIT_LIMIT,
+    Math.max(1, Number(options.limit) || HEADER_CASE_HANDLING_HIT_LIMIT),
+  );
+  const timeoutMs = Math.max(
+    100,
+    Number(options.timeoutMs) || HEADER_CASE_HANDLING_TIMEOUT_MS,
+  );
+
+  const run = async (): Promise<HeaderCaseHandlingApplicantHit[]> => {
+    const { hits: cellHits } = await findCaseHandlingNameCellHits(supabase, trimmed, {
+      limit: hitLimit,
+      cellLimit: HEADER_CASE_HANDLING_CELL_LIMIT,
+      allowFuzzy: true,
+    });
+    if (cellHits.length === 0) return [];
+
+    const sheetIds = [...new Set(cellHits.map((hit) => hit.sheetId))];
+    const { data: sheets, error: sheetError } = await supabase
+      .from('case_sheets')
+      .select('id, new_lead_id, legacy_lead_id')
+      .in('id', sheetIds);
+    if (sheetError) throw sheetError;
+
+    const sheetById = new Map(
+      (sheets ?? []).map((sheet: any) => [
+        String(sheet.id),
+        {
+          newLeadId: sheet.new_lead_id ? String(sheet.new_lead_id) : null,
+          legacyLeadId: sheet.legacy_lead_id != null ? Number(sheet.legacy_lead_id) : null,
+        },
+      ]),
+    );
+
+    const newLeadIds = [
+      ...new Set(
+        [...sheetById.values()]
+          .map((s) => s.newLeadId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const legacyLeadIds = [
+      ...new Set(
+        [...sheetById.values()]
+          .map((s) => s.legacyLeadId)
+          .filter((id): id is number => id != null && Number.isFinite(id)),
+      ),
+    ];
+
+    const leadByKey = new Map<
+      string,
+      {
+        leadId: string;
+        leadNumber: string;
+        leadName: string;
+        leadType: 'legacy' | 'new';
+        stage: string;
+        email: string;
+        phone: string;
+        mobile: string;
+        status: string | number | null;
+      }
+    >();
+
+    if (newLeadIds.length > 0) {
+      const { data, error } = await supabase
+        .from('leads')
+        .select('id, name, lead_number, stage, email, phone, mobile, status')
+        .in('id', newLeadIds);
+      if (error) throw error;
+      for (const row of data ?? []) {
+        const id = String((row as any).id);
+        leadByKey.set(`new:${id}`, {
+          leadId: id,
+          leadNumber: String((row as any).lead_number || '').trim() || id,
+          leadName: String((row as any).name || '').trim() || '—',
+          leadType: 'new',
+          stage: String((row as any).stage || '').trim(),
+          email: String((row as any).email || '').trim(),
+          phone: String((row as any).phone || '').trim(),
+          mobile: String((row as any).mobile || '').trim(),
+          status: (row as any).status ?? null,
+        });
+      }
+    }
+
+    if (legacyLeadIds.length > 0) {
+      const { data, error } = await supabase
+        .from('leads_lead')
+        .select('id, name, lead_number, stage, email, phone, mobile, status')
+        .in('id', legacyLeadIds);
+      if (error) throw error;
+      for (const row of data ?? []) {
+        const id = String((row as any).id);
+        leadByKey.set(`legacy:${id}`, {
+          leadId: id,
+          leadNumber: String((row as any).lead_number || '').trim() || id,
+          leadName: String((row as any).name || '').trim() || '—',
+          leadType: 'legacy',
+          stage: String((row as any).stage || '').trim(),
+          email: String((row as any).email || '').trim(),
+          phone: String((row as any).phone || '').trim(),
+          mobile: String((row as any).mobile || '').trim(),
+          status: (row as any).status ?? null,
+        });
+      }
+    }
+
+    const out: HeaderCaseHandlingApplicantHit[] = [];
+    const seenLeads = new Set<string>();
+    for (const cell of cellHits) {
+      const sheet = sheetById.get(cell.sheetId);
+      if (!sheet) continue;
+      const lead =
+        (sheet.newLeadId && leadByKey.get(`new:${sheet.newLeadId}`)) ||
+        (sheet.legacyLeadId != null && leadByKey.get(`legacy:${sheet.legacyLeadId}`)) ||
+        null;
+      if (!lead) continue;
+      const leadKey = `${lead.leadType}:${lead.leadId}`;
+      if (seenLeads.has(leadKey)) continue;
+      seenLeads.add(leadKey);
+      out.push({
+        leadId: lead.leadId,
+        leadNumber: lead.leadNumber,
+        leadName: lead.leadName,
+        leadType: lead.leadType,
+        matchedApplicant: cell.value,
+        matchKind: 'case_handling_applicant',
+        fuzzy: cell.fuzzy,
+        stage: lead.stage,
+        email: lead.email,
+        phone: lead.phone,
+        mobile: lead.mobile,
+        status: lead.status,
+      });
+      if (out.length >= hitLimit) break;
+    }
+    return out;
+  };
+
+  try {
+    return await withSoftTimeout(run(), timeoutMs, []);
+  } catch (error) {
+    console.warn('[Header search] case handling applicants failed', error);
+    return [];
+  }
+}
+
+/**
+ * Find Case Handling sheet rows that mention a person (or document text) across every lead.
+ *
+ * Chat needs this when someone names an applicant from an uploaded workbook without knowing the
+ * lead number — `get_lead_case_file` only works once the lead is already known.
+ */
+export async function searchCaseHandlingForAi(
+  supabase: SupabaseClient,
+  args: { name?: string; document?: string; limit?: number },
+): Promise<{ query: string; hits: CaseHandlingSearchHit[]; note?: string; fuzzy?: boolean }> {
+  const name = String(args.name ?? '')
+    .replace(/[?؟!]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const document = String(args.document ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const query = name || document;
+  if (query.length < 2) {
+    return { query, hits: [], note: 'Need at least 2 characters to search Case Handling sheets.' };
+  }
+
+  const hitLimit = Math.min(
+    CASE_HANDLING_SEARCH_HIT_LIMIT,
+    Math.max(1, Number(args.limit) || CASE_HANDLING_SEARCH_HIT_LIMIT),
+  );
+
+  const { hits: cellHits, fuzzy: fuzzySearch } = await findCaseHandlingNameCellHits(
+    supabase,
+    query,
+    {
+      limit: hitLimit,
+      cellLimit: CASE_HANDLING_SEARCH_CELL_LIMIT,
+      // Document-text searches stay exact; applicant names may fuzzy-match.
+      allowFuzzy: Boolean(name),
+    },
+  );
+
+  const rowKeys: string[] = [];
+  const firstMatchByRow = new Map<string, CaseHandlingCellHit>();
+  for (const hit of cellHits) {
+    const key = `${hit.sheetId}:${hit.rowIndex}`;
+    if (firstMatchByRow.has(key)) continue;
+    firstMatchByRow.set(key, hit);
+    rowKeys.push(key);
+  }
+
+  if (firstMatchByRow.size === 0) {
+    return {
+      query,
+      hits: [],
+      fuzzy: fuzzySearch,
+      note: fuzzySearch
+        ? 'No close Case Handling name matches. Try another spelling or a lead number.'
+        : 'No Case Handling cells matched that name.',
+    };
+  }
+
+  const sheetIds = [...new Set([...firstMatchByRow.values()].map((m) => m.sheetId))];
+  const { data: sheets, error: sheetError } = await supabase
+    .from('case_sheets')
+    .select('id, name, columns, new_lead_id, legacy_lead_id')
+    .in('id', sheetIds);
+  if (sheetError) throw sheetError;
+
+  const sheetById = new Map(
+    (sheets ?? []).map((sheet: any) => [
+      String(sheet.id),
+      {
+        id: String(sheet.id),
+        name: String(sheet.name ?? 'Case Handling'),
+        columns: Array.isArray(sheet.columns) ? sheet.columns.map((c: unknown) => String(c ?? '')) : [],
+        newLeadId: sheet.new_lead_id ? String(sheet.new_lead_id) : null,
+        legacyLeadId: sheet.legacy_lead_id != null ? Number(sheet.legacy_lead_id) : null,
+      },
+    ]),
+  );
+
+  const matchedRowIndexes = new Set(
+    [...firstMatchByRow.values()].map((m) => `${m.sheetId}:${m.rowIndex}`),
+  );
+  const rowIndexList = [
+    ...new Set([0, ...[...firstMatchByRow.values()].map((m) => m.rowIndex)]),
+  ];
+  const { data: rowCells, error: rowError } = await supabase
+    .from('case_sheet_cells')
+    .select('sheet_id, row_index, col_index, value')
+    .in('sheet_id', sheetIds)
+    .in('row_index', rowIndexList)
+    .limit(AI_CELL_LIMIT);
+  if (rowError) throw rowError;
+
+  const cellsByRow = new Map<string, Array<{ colIndex: number; value: string }>>();
+  const headerCellsBySheet = new Map<string, Array<{ colIndex: number; value: string }>>();
+  for (const cell of rowCells ?? []) {
+    const sheetId = String((cell as any).sheet_id ?? '');
+    const rowIndex = Number((cell as any).row_index);
+    const entry = {
+      colIndex: Number((cell as any).col_index),
+      value: String((cell as any).value ?? ''),
+    };
+    if (rowIndex === 0) {
+      const headers = headerCellsBySheet.get(sheetId) ?? [];
+      headers.push(entry);
+      headerCellsBySheet.set(sheetId, headers);
+      continue;
+    }
+    const key = `${sheetId}:${rowIndex}`;
+    if (!matchedRowIndexes.has(key)) continue;
+    const list = cellsByRow.get(key) ?? [];
+    list.push(entry);
+    cellsByRow.set(key, list);
+  }
+
+  for (const [sheetId, sheet] of sheetById) {
+    sheet.columns = resolveCaseSheetColumnsForAi(
+      sheet.columns,
+      headerCellsBySheet.get(sheetId) ?? [],
+    );
+  }
+
+  const newLeadIds = [
+    ...new Set(
+      [...sheetById.values()]
+        .map((s) => s.newLeadId)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  ];
+  const legacyLeadIds = [
+    ...new Set(
+      [...sheetById.values()]
+        .map((s) => s.legacyLeadId)
+        .filter((id): id is number => id != null && Number.isFinite(id)),
+    ),
+  ];
+
+  const leadByKey = new Map<
+    string,
+    { leadId: string; leadNumber: string; leadName: string; isLegacy: boolean; stage: string }
+  >();
+
+  if (newLeadIds.length > 0) {
+    const { data, error } = await supabase
+      .from('leads')
+      .select('id, name, lead_number, stage')
+      .in('id', newLeadIds);
+    if (error) throw error;
+    for (const row of data ?? []) {
+      const id = String((row as any).id);
+      leadByKey.set(`new:${id}`, {
+        leadId: id,
+        leadNumber: String((row as any).lead_number || '').trim() || id,
+        leadName: String((row as any).name || '').trim() || '—',
+        isLegacy: false,
+        stage: String((row as any).stage || '').trim(),
+      });
+    }
+  }
+
+  if (legacyLeadIds.length > 0) {
+    const { data, error } = await supabase
+      .from('leads_lead')
+      .select('id, name, lead_number, stage')
+      .in('id', legacyLeadIds);
+    if (error) throw error;
+    for (const row of data ?? []) {
+      const id = String((row as any).id);
+      leadByKey.set(`legacy:${id}`, {
+        leadId: `legacy_${id}`,
+        leadNumber: String((row as any).lead_number || '').trim() || id,
+        leadName: String((row as any).name || '').trim() || '—',
+        isLegacy: true,
+        stage: String((row as any).stage || '').trim(),
+      });
+    }
+  }
+
+  const hits: CaseHandlingSearchHit[] = [];
+  for (const key of rowKeys) {
+    const match = firstMatchByRow.get(key);
+    if (!match) continue;
+    const sheet = sheetById.get(match.sheetId);
+    if (!sheet) continue;
+
+    const lead =
+      (sheet.newLeadId && leadByKey.get(`new:${sheet.newLeadId}`)) ||
+      (sheet.legacyLeadId != null && leadByKey.get(`legacy:${sheet.legacyLeadId}`)) ||
+      null;
+    if (!lead) continue;
+
+    const summary = summarizeMatchedCaseSheetRow({
+      columns: sheet.columns,
+      cells: cellsByRow.get(key) ?? [{ colIndex: match.colIndex, value: match.value }],
+      matchedColIndex: match.colIndex,
+      documentFilter: document && name ? document : undefined,
+    });
+
+    hits.push({
+      leadId: lead.leadId,
+      leadNumber: lead.leadNumber,
+      leadName: lead.leadName,
+      isLegacy: lead.isLegacy,
+      stage: lead.stage,
+      sheetId: sheet.id,
+      sheetName: sheet.name,
+      rowNumber: match.rowIndex + 1,
+      matchedColumn: summary.matchedColumn,
+      matchedValue: summary.matchedValue || match.value,
+      documents: summary.documents,
+      received: summary.received,
+      outstanding: summary.outstanding,
+      notRelevant: summary.notRelevant,
+      fuzzy: match.fuzzy,
+      matchScore: match.score,
+    });
+  }
+
+  const fuzzyHits = hits.filter((hit) => hit.fuzzy);
+  return {
+    query,
+    hits,
+    fuzzy: fuzzySearch || fuzzyHits.length > 0,
+    note:
+      hits.length === 0
+        ? 'Matched cells were found but no linked lead could be resolved.'
+        : fuzzyHits.length > 0
+          ? `Close name match (spelling differed). Sheet has: ${fuzzyHits
+              .map((hit) => hit.matchedValue)
+              .filter(Boolean)
+              .slice(0, 3)
+              .join('; ')}. Mention the sheet spelling in one short sentence.`
+          : hits.length >= hitLimit
+            ? `Showing the first ${hits.length} matches. Narrow the name if needed.`
+            : undefined,
+  };
+}
+
 /**
  * Every cell for a sheet, paged.
  *
@@ -439,14 +1368,6 @@ export async function fetchCaseSheetsTextForAi(
  * 25 rows — without paging a handler would silently lose the bottom of their own spreadsheet.
  */
 const CELL_PAGE_SIZE = 1000;
-
-/**
- * The most cells the AI reading will pull across all of a case's tabs.
- *
- * Unpaged on purpose: past this much spreadsheet the renderer is going to drop rows to stay inside
- * its prompt budget anyway, so fetching more would only cost the handler time while they wait.
- */
-const AI_CELL_LIMIT = 6000;
 
 export async function fetchCaseSheetGrid(
   supabase: SupabaseClient,

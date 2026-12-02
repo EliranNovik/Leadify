@@ -13,6 +13,7 @@ import { toast } from 'react-hot-toast';
 import { usePushNotifications } from '../hooks/usePushNotifications';
 import { useLeadContactSearch } from '../hooks/useLeadContactSearch';
 import { warmHeaderLeadSearch } from '../lib/legacyLeadsApi';
+import { containsHebrew } from '../lib/transliteration';
 import LeadContactSearchResults from './search/LeadContactSearchResults';
 import Siriwave from 'react-siriwave';
 import {
@@ -311,6 +312,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
   const [languageOptions, setLanguageOptions] = useState<string[]>([]);
   const [hasAppliedFilters, setHasAppliedFilters] = useState(false);
   const trimmedHeaderSearch = searchValue.trim();
+  const headerSearchRtl = containsHebrew(searchValue);
   const headerSearchMinLength = /^\d+$/.test(trimmedHeaderSearch) ? 4 : 2;
   const headerSearchReady = trimmedHeaderSearch.length >= headerSearchMinLength;
   const { results: textSearchResults, loading: textSearchLoading } = useLeadContactSearch(searchValue, {
@@ -5223,16 +5225,23 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                     : 'overflow-hidden md:bg-gray-50 dark:md:bg-gray-800'
               }`}
             >
-              {/* Search icon left — mobile: always; desktop active: Siriwave; desktop idle: icon */}
+              {/* Search icon — start side (left LTR / right RTL) */}
               {isMobile ? (
                 <span
-                  className="absolute left-2 top-1/2 -translate-y-1/2 flex items-center justify-center z-10 w-9 h-9 pointer-events-none text-gray-500 dark:text-gray-400"
+                  className={`absolute top-1/2 -translate-y-1/2 flex items-center justify-center z-10 w-9 h-9 pointer-events-none text-gray-500 dark:text-gray-400 ${
+                    headerSearchRtl ? 'right-2' : 'left-2'
+                  }`}
                   aria-hidden
                 >
                   <MagnifyingGlassIcon className="w-4 h-4 flex-shrink-0" />
                 </span>
               ) : !isMobile && isSearchActive ? (
-                <span className="absolute left-2 top-1/2 -translate-y-1/2 flex items-center justify-center z-10 w-9 h-9 flex-shrink-0 pointer-events-none" aria-hidden>
+                <span
+                  className={`absolute top-1/2 -translate-y-1/2 flex items-center justify-center z-10 w-9 h-9 flex-shrink-0 pointer-events-none ${
+                    headerSearchRtl ? 'right-2' : 'left-2'
+                  }`}
+                  aria-hidden
+                >
                   <div
                     className="w-9 h-9 rounded-full flex items-center justify-center overflow-hidden flex-shrink-0 ring-1 ring-base-content/10"
                     style={{
@@ -5256,7 +5265,12 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                   </div>
                 </span>
               ) : (
-                <span className="absolute left-2 top-1/2 -translate-y-1/2 flex items-center justify-center z-10 w-9 h-9 flex-shrink-0 pointer-events-none text-gray-500 dark:text-gray-400" aria-hidden>
+                <span
+                  className={`absolute top-1/2 -translate-y-1/2 flex items-center justify-center z-10 w-9 h-9 flex-shrink-0 pointer-events-none text-gray-500 dark:text-gray-400 ${
+                    headerSearchRtl ? 'right-2' : 'left-2'
+                  }`}
+                  aria-hidden
+                >
                   <MagnifyingGlassIcon className="w-5 h-5 flex-shrink-0" />
                 </span>
               )}
@@ -5264,7 +5278,8 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                 id={HEADER_SEARCH_INPUT_ID}
                 ref={searchInputRef}
                 type="text"
-                placeholder="Search..."
+                dir={headerSearchRtl ? 'rtl' : 'ltr'}
+                placeholder="Search"
                 value={searchValue}
                 onChange={handleSearchChange}
                 onFocus={handleSearchFocus}
@@ -5274,8 +5289,32 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                 aria-disabled={!isSearchActive}
                 className={`
                   w-full bg-transparent border-0 outline-none ring-0 rounded-full text-gray-800 dark:text-gray-200 placeholder-gray-500 dark:placeholder-gray-400 focus:outline-none focus:ring-0 focus:border-0 transition-all duration-300 search-input-placeholder
-                  ${isSearchActive ? 'opacity-100 visible pl-12 caret-current' : isMobile ? 'opacity-100 visible pl-9 pr-2 text-sm caret-transparent cursor-default' : 'opacity-100 visible pl-12 caret-transparent cursor-default'}
-                  ${searchValue.trim() || activeSearchResults.length > 0 ? 'pr-12' : isMobile && !isSearchActive ? 'pr-2' : 'pr-4'}
+                  ${
+                    headerSearchRtl
+                      ? isSearchActive
+                        ? 'opacity-100 visible pr-12 caret-current'
+                        : isMobile
+                          ? 'opacity-100 visible pr-9 pl-2 text-sm caret-transparent cursor-default'
+                          : 'opacity-100 visible pr-12 caret-transparent cursor-default'
+                      : isSearchActive
+                        ? 'opacity-100 visible pl-12 caret-current'
+                        : isMobile
+                          ? 'opacity-100 visible pl-9 pr-2 text-sm caret-transparent cursor-default'
+                          : 'opacity-100 visible pl-12 caret-transparent cursor-default'
+                  }
+                  ${
+                    searchValue.trim() || activeSearchResults.length > 0
+                      ? headerSearchRtl
+                        ? 'pl-12'
+                        : 'pr-12'
+                      : isMobile && !isSearchActive
+                        ? headerSearchRtl
+                          ? 'pl-2'
+                          : 'pr-2'
+                        : headerSearchRtl
+                          ? 'pl-4'
+                          : 'pr-4'
+                  }
                 `}
                 style={{
                   height: isMobile ? (isSearchActive ? 48 : 36) : 44,
@@ -5290,9 +5329,9 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
               {(searchValue.trim() || activeSearchResults.length > 0) && (
                 <button
                   onClick={handleClearSearch}
-                  className={`absolute right-1 top-1/2 -translate-y-1/2 btn btn-ghost btn-sm btn-circle transition-all duration-300 ease-out text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 flex ${
-                    isMobile ? 'h-7 w-7 min-h-7' : ''
-                  }`}
+                  className={`absolute top-1/2 -translate-y-1/2 btn btn-ghost btn-sm btn-circle transition-all duration-300 ease-out text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 flex ${
+                    headerSearchRtl ? 'left-1' : 'right-1'
+                  } ${isMobile ? 'h-7 w-7 min-h-7' : ''}`}
                   title="Clear search"
                 >
                   <XMarkIcon className="w-5 h-5" />
@@ -5302,7 +5341,9 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
               {isSearchActive && isSearchAnimationDone && (
                 <button
                   type="button"
-                  className="absolute right-8 top-1/2 -translate-y-1/2 btn btn-ghost btn-circle btn-sm hidden md:block text-gray-600 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200"
+                  className={`absolute top-1/2 -translate-y-1/2 btn btn-ghost btn-circle btn-sm hidden md:block text-gray-600 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 ${
+                    headerSearchRtl ? 'left-8' : 'right-8'
+                  }`}
                   onClick={() => {
                     setShowFilterDropdown(v => !v);
                     // Ensure search stays active when opening filter
@@ -5389,6 +5430,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
             {(searchValue.trim() || isAdvancedSearching || hasAppliedFilters) ? (
               <div
                 ref={searchDropdownRef}
+                dir="ltr"
                 className="search-dropdown scrollbar-hide bg-base-100 rounded-xl shadow-xl border border-base-300 max-h-[min(36rem,72vh)] overflow-y-auto min-w-0"
                 style={{
                   width: searchDropdownStyle.width,

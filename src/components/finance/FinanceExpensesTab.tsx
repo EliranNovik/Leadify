@@ -11,12 +11,14 @@ import {
   DocumentTextIcon,
   EllipsisVerticalIcon,
   ExclamationTriangleIcon,
+  FlagIcon,
   MagnifyingGlassIcon,
   PencilSquareIcon,
   PlusIcon,
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { FlagIcon as FlagIconSolid } from '@heroicons/react/24/solid';
 import toast from 'react-hot-toast';
 import AddExpenseDrawer from './AddExpenseDrawer';
 import CashBoxPage from './CashBoxPage';
@@ -42,11 +44,14 @@ import {
   countRecurrenceOccurrencesInRange,
   fetchRecurringFinanceExpenseTemplates,
   financeExpenseAmountInclVat,
+  financeExpenseKindPaidIsReadOnly,
+  financeExpenseKindShowsPaid,
   financeExpenseKindSupportsPaid,
   financeExpenseVatAmount,
   formatFinanceExpenseAmount,
   nextCalendarMonthRange,
   normalizeFinanceExpensePaymentMethod,
+  updateFinanceExpenseImportant,
   updateFinanceExpensePaid,
   type FinanceExpenseDateBasis,
   type FinanceExpenseEntryRow,
@@ -73,6 +78,8 @@ import {
 
 const TABLE_COLGROUP = (
   <colgroup>
+    <col className="w-10" />
+    <col className="w-10" />
     <col className="w-[10%]" />
     <col className="w-[7%]" />
     <col className="w-[8%]" />
@@ -555,15 +562,33 @@ function buildExpenseFirmPath(firmId: string | null): string | null {
 function VendorFirmImage({ url, name }: { url: string | null; name: string }) {
   const [failed, setFailed] = useState(false);
   const src = (url || '').trim();
-  if (!src || failed) return null;
+  if (src && !failed) {
+    return (
+      <img
+        src={src}
+        alt=""
+        title={name}
+        className="h-7 w-7 shrink-0 rounded-full border border-slate-200 bg-white object-cover"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  const initials =
+    name
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0])
+      .join('')
+      .toUpperCase() || '?';
   return (
-    <img
-      src={src}
-      alt=""
+    <span
       title={name}
-      className="h-7 w-7 shrink-0 rounded-full border border-slate-200 bg-white object-cover"
-      onError={() => setFailed(true)}
-    />
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-slate-200 bg-slate-100 text-[10px] font-bold text-slate-600"
+    >
+      {initials}
+    </span>
   );
 }
 
@@ -784,15 +809,20 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const [viewerDocs, setViewerDocs] = useState<DocumentViewerItem[]>([]);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [paidMethodModal, setPaidMethodModal] = useState<{
-    row: FinanceExpenseEntryRow;
+    rows: FinanceExpenseEntryRow[];
     method: FinanceExpensePaymentMethod | '';
+    /** When true, rows are already paid — only update payment method. */
+    methodOnly?: boolean;
   } | null>(null);
   const [paidMethodSaving, setPaidMethodSaving] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [search, setSearch] = useState('');
   const [filterKinds, setFilterKinds] = useState<FinanceExpenseKind[]>([]);
   const [filterCategories, setFilterCategories] = useState<string[]>([]);
   const [filterVendors, setFilterVendors] = useState<string[]>([]);
   const [filterPaid, setFilterPaid] = useState<'' | 'paid' | 'unpaid'>('');
+  const [filterImportant, setFilterImportant] = useState<'' | 'important' | 'normal'>('');
   const [filterRecurring, setFilterRecurring] = useState<'' | 'recurring' | 'one_time'>('');
   const [filterDocumentType, setFilterDocumentType] = useState<FinanceExpenseDocumentType | ''>('');
   const [dateFrom, setDateFrom] = useState(localDateIso);
@@ -1141,7 +1171,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     if (!financeExpenseKindSupportsPaid(row.kind)) return;
     if (paid) {
       setPaidMethodModal({
-        row,
+        rows: [row],
         method: row.payment_method || '',
       });
       return;
@@ -1184,36 +1214,95 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
       toast.error('Choose a payment method');
       return;
     }
-    const { row } = paidMethodModal;
-    const previousPaid = row.paid;
-    const previousMethod = row.payment_method;
-    const previousPaidAt = row.paid_at;
+    const targets = paidMethodModal.rows.filter((row) =>
+      financeExpenseKindSupportsPaid(row.kind),
+    );
+    if (!targets.length) {
+      toast.error('No editable expenses selected');
+      return;
+    }
+    const previousByKey = new Map(
+      targets.map((row) => [
+        row.listKey,
+        { paid: row.paid, payment_method: row.payment_method, paid_at: row.paid_at },
+      ]),
+    );
     const paidAt = localDateIso();
+    const methodOnly = Boolean(paidMethodModal.methodOnly);
+    const targetKeys = new Set(targets.map((row) => row.listKey));
     setPaidMethodSaving(true);
     setRows((prev) =>
       prev.map((r) =>
-        r.listKey === row.listKey
-          ? { ...r, paid: true, paid_at: paidAt, payment_method: method }
+        targetKeys.has(r.listKey)
+          ? {
+              ...r,
+              paid: true,
+              paid_at: methodOnly && r.paid_at ? r.paid_at : paidAt,
+              payment_method: method,
+            }
           : r,
       ),
     );
     try {
-      await updateFinanceExpensePaid(row, { paid: true, paymentMethod: method });
+      const results = await Promise.allSettled(
+        targets.map((row) =>
+          updateFinanceExpensePaid(row, { paid: true, paymentMethod: method }),
+        ),
+      );
+      const failed = results.filter((r) => r.status === 'rejected');
+      if (failed.length) {
+        const failedKeys = new Set(
+          results
+            .map((result, index) =>
+              result.status === 'rejected' ? targets[index].listKey : null,
+            )
+            .filter(Boolean) as string[],
+        );
+        setRows((prev) =>
+          prev.map((r) => {
+            if (!failedKeys.has(r.listKey)) return r;
+            const prevState = previousByKey.get(r.listKey);
+            if (!prevState) return r;
+            return {
+              ...r,
+              paid: prevState.paid,
+              paid_at: prevState.paid_at,
+              payment_method: prevState.payment_method,
+            };
+          }),
+        );
+        toast.error(
+          failed.length === targets.length
+            ? 'Failed to update paid status'
+            : `Updated ${targets.length - failed.length}; ${failed.length} failed`,
+        );
+      } else {
+        toast.success(
+          targets.length === 1
+            ? methodOnly
+              ? 'Payment method updated'
+              : 'Marked as paid'
+            : methodOnly
+              ? `Updated paid by on ${targets.length} expenses`
+              : `Marked ${targets.length} expenses as paid`,
+        );
+        setPaidMethodModal(null);
+        setSelected(new Set());
+      }
       financeExpensesViewCache.clear();
-      setPaidMethodModal(null);
     } catch (err: any) {
       console.error('[FinanceExpensesTab] paid method modal:', err);
       setRows((prev) =>
-        prev.map((r) =>
-          r.listKey === row.listKey
-            ? {
-                ...r,
-                paid: previousPaid,
-                paid_at: previousPaidAt,
-                payment_method: previousMethod,
-              }
-            : r,
-        ),
+        prev.map((r) => {
+          const prevState = previousByKey.get(r.listKey);
+          if (!prevState) return r;
+          return {
+            ...r,
+            paid: prevState.paid,
+            paid_at: prevState.paid_at,
+            payment_method: prevState.payment_method,
+          };
+        }),
       );
       toast.error(err?.message || 'Failed to mark as paid');
     } finally {
@@ -1243,6 +1332,111 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
         ),
       );
       toast.error(err?.message || 'Failed to update payment method');
+    }
+  };
+
+  const handleImportantToggle = async (row: FinanceExpenseEntryRow, important: boolean) => {
+    const previous = row.important;
+    setRows((prev) =>
+      [...prev]
+        .map((r) => (r.listKey === row.listKey ? { ...r, important } : r))
+        .sort((a, b) => {
+          if (a.important !== b.important) return a.important ? -1 : 1;
+          return 0;
+        }),
+    );
+    try {
+      const { entryId } = await updateFinanceExpenseImportant(row, important);
+      setRows((prev) =>
+        prev.map((r) =>
+          r.listKey === row.listKey
+            ? { ...r, id: entryId > 0 ? entryId : r.id, important }
+            : r,
+        ),
+      );
+      financeExpensesViewCache.clear();
+    } catch (err: any) {
+      console.error('[FinanceExpensesTab] important toggle:', err);
+      setRows((prev) =>
+        prev.map((r) => (r.listKey === row.listKey ? { ...r, important: previous } : r)),
+      );
+      toast.error(err?.message || 'Failed to update important flag');
+    }
+  };
+
+  const runBulkImportant = async (important: boolean) => {
+    if (!selectedRows.length) {
+      toast.error('Select expenses first');
+      return;
+    }
+    const targets = selectedRows.filter((row) => row.important !== important);
+    if (!targets.length) {
+      toast.success(important ? 'Already marked important' : 'None are marked important');
+      return;
+    }
+    const previousByKey = new Map(targets.map((row) => [row.listKey, row.important]));
+    const targetKeys = new Set(targets.map((row) => row.listKey));
+    setBulkBusy(true);
+    setRows((prev) =>
+      prev.map((r) => (targetKeys.has(r.listKey) ? { ...r, important } : r)),
+    );
+    try {
+      const results = await Promise.allSettled(
+        targets.map((row) => updateFinanceExpenseImportant(row, important)),
+      );
+      const failed = results.filter((r) => r.status === 'rejected');
+      const entryIdByKey = new Map<string, number>();
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          entryIdByKey.set(targets[index].listKey, result.value.entryId);
+        }
+      });
+      setRows((prev) =>
+        prev.map((r) => {
+          if (entryIdByKey.has(r.listKey)) {
+            const entryId = entryIdByKey.get(r.listKey)!;
+            return { ...r, id: entryId > 0 ? entryId : r.id, important };
+          }
+          if (failed.length && previousByKey.has(r.listKey)) {
+            const idx = targets.findIndex((t) => t.listKey === r.listKey);
+            if (idx >= 0 && results[idx]?.status === 'rejected') {
+              return { ...r, important: previousByKey.get(r.listKey) || false };
+            }
+          }
+          return r;
+        }),
+      );
+      if (failed.length) {
+        toast.error(
+          failed.length === targets.length
+            ? 'Failed to update important'
+            : `Updated ${targets.length - failed.length}; ${failed.length} failed`,
+        );
+      } else {
+        toast.success(
+          important
+            ? targets.length === 1
+              ? 'Marked important'
+              : `Marked ${targets.length} important`
+            : targets.length === 1
+              ? 'Removed important'
+              : `Cleared important on ${targets.length}`,
+        );
+        setSelected(new Set());
+      }
+      financeExpensesViewCache.clear();
+    } catch (err: any) {
+      console.error('[FinanceExpensesTab] bulk important:', err);
+      setRows((prev) =>
+        prev.map((r) =>
+          previousByKey.has(r.listKey)
+            ? { ...r, important: previousByKey.get(r.listKey) || false }
+            : r,
+        ),
+      );
+      toast.error(err?.message || 'Failed to update important');
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -1332,10 +1526,12 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
         if (!matched) return false;
       }
       if (filterPaid) {
-        if (!financeExpenseKindSupportsPaid(row.kind)) return false;
+        if (!financeExpenseKindShowsPaid(row.kind)) return false;
         if (filterPaid === 'paid' && !row.paid) return false;
         if (filterPaid === 'unpaid' && row.paid) return false;
       }
+      if (filterImportant === 'important' && !row.important) return false;
+      if (filterImportant === 'normal' && row.important) return false;
       if (filterRecurring) {
         const isRecurring = Boolean(row.recurrence_frequency);
         if (filterRecurring === 'recurring' && !isRecurring) return false;
@@ -1355,9 +1551,178 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     filterCategories,
     filterVendors,
     filterPaid,
+    filterImportant,
     filterRecurring,
     filterDocumentType,
   ]);
+
+  const selectedRows = useMemo(
+    () => filteredRows.filter((row) => selected.has(row.listKey)),
+    [filteredRows, selected],
+  );
+
+  const selectedEditablePaidRows = useMemo(
+    () => selectedRows.filter((row) => financeExpenseKindSupportsPaid(row.kind)),
+    [selectedRows],
+  );
+
+  const allFilteredSelected =
+    filteredRows.length > 0 && filteredRows.every((row) => selected.has(row.listKey));
+
+  const someFilteredSelected =
+    filteredRows.length > 0 && filteredRows.some((row) => selected.has(row.listKey));
+
+  useEffect(() => {
+    const visibleKeys = new Set(filteredRows.map((row) => row.listKey));
+    setSelected((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((key) => {
+        if (visibleKeys.has(key)) next.add(key);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [filteredRows]);
+
+  const toggleAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelected(new Set());
+      return;
+    }
+    setSelected(new Set(filteredRows.map((row) => row.listKey)));
+  };
+
+  const toggleOneSelected = (key: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const openBulkMarkPaid = () => {
+    if (!selectedEditablePaidRows.length) {
+      toast.error('Select expenses that support paid status (Client rows are read-only)');
+      return;
+    }
+    const sharedMethod = selectedEditablePaidRows.every(
+      (row) => row.payment_method && row.payment_method === selectedEditablePaidRows[0].payment_method,
+    )
+      ? selectedEditablePaidRows[0].payment_method || ''
+      : '';
+    setPaidMethodModal({
+      rows: selectedEditablePaidRows,
+      method: sharedMethod,
+      methodOnly: false,
+    });
+  };
+
+  const openBulkSetPaidBy = () => {
+    const paidTargets = selectedEditablePaidRows.filter((row) => row.paid);
+    if (!paidTargets.length) {
+      toast.error('Select paid expenses to update Paid by');
+      return;
+    }
+    const sharedMethod = paidTargets.every(
+      (row) => row.payment_method && row.payment_method === paidTargets[0].payment_method,
+    )
+      ? paidTargets[0].payment_method || ''
+      : '';
+    setPaidMethodModal({
+      rows: paidTargets,
+      method: sharedMethod,
+      methodOnly: true,
+    });
+  };
+
+  const runBulkMarkUnpaid = async () => {
+    const targets = selectedEditablePaidRows.filter((row) => row.paid);
+    if (!targets.length) {
+      toast.error('Select paid expenses to mark unpaid');
+      return;
+    }
+    const ok = window.confirm(
+      `Mark ${targets.length} expense${targets.length === 1 ? '' : 's'} as unpaid?`,
+    );
+    if (!ok) return;
+    const previousByKey = new Map(
+      targets.map((row) => [
+        row.listKey,
+        { paid: row.paid, payment_method: row.payment_method, paid_at: row.paid_at },
+      ]),
+    );
+    const targetKeys = new Set(targets.map((row) => row.listKey));
+    setBulkBusy(true);
+    setRows((prev) =>
+      prev.map((r) =>
+        targetKeys.has(r.listKey)
+          ? { ...r, paid: false, paid_at: null, payment_method: null }
+          : r,
+      ),
+    );
+    try {
+      const results = await Promise.allSettled(
+        targets.map((row) =>
+          updateFinanceExpensePaid(row, { paid: false, paymentMethod: null }),
+        ),
+      );
+      const failed = results.filter((r) => r.status === 'rejected');
+      if (failed.length) {
+        const failedKeys = new Set(
+          results
+            .map((result, index) =>
+              result.status === 'rejected' ? targets[index].listKey : null,
+            )
+            .filter(Boolean) as string[],
+        );
+        setRows((prev) =>
+          prev.map((r) => {
+            if (!failedKeys.has(r.listKey)) return r;
+            const prevState = previousByKey.get(r.listKey);
+            if (!prevState) return r;
+            return {
+              ...r,
+              paid: prevState.paid,
+              paid_at: prevState.paid_at,
+              payment_method: prevState.payment_method,
+            };
+          }),
+        );
+        toast.error(
+          failed.length === targets.length
+            ? 'Failed to mark unpaid'
+            : `Updated ${targets.length - failed.length}; ${failed.length} failed`,
+        );
+      } else {
+        toast.success(
+          targets.length === 1
+            ? 'Marked as unpaid'
+            : `Marked ${targets.length} expenses as unpaid`,
+        );
+        setSelected(new Set());
+      }
+      financeExpensesViewCache.clear();
+    } catch (err: any) {
+      console.error('[FinanceExpensesTab] bulk unpaid:', err);
+      setRows((prev) =>
+        prev.map((r) => {
+          const prevState = previousByKey.get(r.listKey);
+          if (!prevState) return r;
+          return {
+            ...r,
+            paid: prevState.paid,
+            paid_at: prevState.paid_at,
+            payment_method: prevState.payment_method,
+          };
+        }),
+      );
+      toast.error(err?.message || 'Failed to mark unpaid');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   const tableTotals = useMemo(() => {
     let amountNis = 0;
@@ -1474,9 +1839,18 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                             }}
                           >
                             <div className="min-w-0">
-                              <p className="truncate text-sm font-semibold text-slate-800">
-                                {row.vendor_label || FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
-                              </p>
+                              <div className="flex min-w-0 items-center gap-2">
+                                <p className="truncate text-sm font-semibold text-slate-800">
+                                  {row.vendor_label ||
+                                    FINANCE_EXPENSE_KIND_LABEL[row.kind] ||
+                                    row.kind}
+                                </p>
+                                {row.paid ? (
+                                  <span className="shrink-0 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
+                                    Paid
+                                  </span>
+                                ) : null}
+                              </div>
                               <p className="truncate text-xs text-slate-500">
                                 {FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
                                 {row.category_label ? ` · ${row.category_label}` : ''}
@@ -1485,7 +1859,11 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                                   : ''}
                               </p>
                             </div>
-                            <span className="shrink-0 text-sm font-semibold tabular-nums text-slate-800">
+                            <span
+                              className={`shrink-0 text-sm font-semibold tabular-nums ${
+                                row.paid ? 'text-emerald-700' : 'text-slate-800'
+                              }`}
+                            >
                               {formatFinanceExpenseAmount(
                                 nisAmountByRow.get(row.listKey) ?? row.amount,
                                 nisAmountByRow.has(row.listKey) ? 'ILS' : row.currency_code,
@@ -1711,6 +2089,20 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
             </select>
           </FinanceOutlinedField>
 
+          <FinanceOutlinedField label="Important" className="w-full sm:w-40">
+            <select
+              className={FINANCE_OUTLINED_SELECT}
+              value={filterImportant}
+              onChange={(e) =>
+                setFilterImportant((e.target.value || '') as '' | 'important' | 'normal')
+              }
+            >
+              <option value="">All</option>
+              <option value="important">Important</option>
+              <option value="normal">Not important</option>
+            </select>
+          </FinanceOutlinedField>
+
           <FinanceOutlinedField label="Recurring" className="w-full sm:w-40">
             <select
               className={FINANCE_OUTLINED_SELECT}
@@ -1792,32 +2184,154 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
               ) : null}
             </div>
 
-            <FinanceOutlinedField label="From" className="min-w-0 flex-1 sm:w-40 sm:flex-none">
-              <input
-                type="date"
-                className={FINANCE_OUTLINED_CONTROL}
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-              />
+            <FinanceOutlinedField label="From" className="min-w-0 flex-1 sm:w-48 sm:flex-none">
+              <div className="flex items-center gap-0.5">
+                <input
+                  type="date"
+                  className={`${FINANCE_OUTLINED_CONTROL} min-w-0 flex-1`}
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  aria-label="From date"
+                />
+                {dateFrom ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                    aria-label="Clear from date"
+                    title="Clear from date"
+                    onClick={() => setDateFrom('')}
+                  >
+                    <XMarkIcon className="h-4 w-4" />
+                  </button>
+                ) : null}
+              </div>
             </FinanceOutlinedField>
 
-            <FinanceOutlinedField label="To" className="min-w-0 flex-1 sm:w-40 sm:flex-none">
-              <input
-                type="date"
-                className={FINANCE_OUTLINED_CONTROL}
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-              />
+            <FinanceOutlinedField label="To" className="min-w-0 flex-1 sm:w-48 sm:flex-none">
+              <div className="flex items-center gap-0.5">
+                <input
+                  type="date"
+                  className={`${FINANCE_OUTLINED_CONTROL} min-w-0 flex-1`}
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  aria-label="To date"
+                />
+                {dateTo ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                    aria-label="Clear to date"
+                    title="Clear to date"
+                    onClick={() => setDateTo('')}
+                  >
+                    <XMarkIcon className="h-4 w-4" />
+                  </button>
+                ) : null}
+              </div>
             </FinanceOutlinedField>
           </div>
         </div>
       </div>
+
+      {selectedRows.length > 0 ? (
+        <div className="mb-3 flex flex-col gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="text-sm text-slate-600">
+            <span className="font-semibold text-slate-900">{selectedRows.length}</span> selected
+            {selectedEditablePaidRows.length !== selectedRows.length ? (
+              <span className="text-slate-400">
+                {' '}
+                · {selectedEditablePaidRows.length} can update paid
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-outline btn-sm h-9 rounded-full px-4"
+              disabled={bulkBusy || paidMethodSaving || !selectedEditablePaidRows.length}
+              onClick={openBulkMarkPaid}
+            >
+              Mark paid
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm h-9 rounded-full px-4"
+              disabled={
+                bulkBusy ||
+                paidMethodSaving ||
+                !selectedEditablePaidRows.some((row) => row.paid)
+              }
+              onClick={openBulkSetPaidBy}
+            >
+              Set paid by
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm h-9 rounded-full px-4"
+              disabled={
+                bulkBusy ||
+                paidMethodSaving ||
+                !selectedEditablePaidRows.some((row) => row.paid)
+              }
+              onClick={() => void runBulkMarkUnpaid()}
+            >
+              Mark unpaid
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm h-9 rounded-full px-4 gap-1"
+              disabled={bulkBusy || paidMethodSaving || !selectedRows.length}
+              onClick={() => void runBulkImportant(true)}
+            >
+              <FlagIconSolid className="h-4 w-4 text-amber-500" />
+              Mark important
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm h-9 rounded-full px-4"
+              disabled={
+                bulkBusy ||
+                paidMethodSaving ||
+                !selectedRows.some((row) => row.important)
+              }
+              onClick={() => void runBulkImportant(false)}
+            >
+              Clear important
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm h-9 rounded-full px-3 text-slate-500"
+              disabled={bulkBusy || paidMethodSaving}
+              onClick={() => setSelected(new Set())}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="overflow-x-auto">
         <table className="w-full min-w-[72rem] table-fixed border-separate border-spacing-0 text-sm">
           {TABLE_COLGROUP}
           <thead>
             <tr>
+              <th className="w-10 px-2 pb-2 pt-0 text-center">
+                <input
+                  type="checkbox"
+                  className="checkbox checkbox-sm"
+                  checked={allFilteredSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = someFilteredSelected && !allFilteredSelected;
+                  }}
+                  onChange={toggleAllFiltered}
+                  aria-label="Select all rows"
+                  disabled={loading || filteredRows.length === 0}
+                />
+              </th>
+              <th className="w-10 px-1 pb-2 pt-0 text-center text-xs font-semibold uppercase tracking-wide text-gray-500">
+                <span className="sr-only">Important</span>
+                <FlagIcon className="mx-auto h-3.5 w-3.5 text-slate-400" aria-hidden />
+              </th>
               <th className="px-4 pb-2 pt-0 text-left text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Created by
               </th>
@@ -1860,7 +2374,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
             {loading ? (
               <tr>
                 <td
-                  colSpan={12}
+                  colSpan={14}
                   className="rounded-2xl bg-white py-10 text-center shadow-sm"
                 >
                   <span className="loading loading-spinner loading-md text-blue-600" />
@@ -1869,7 +2383,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
             ) : filteredRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={12}
+                  colSpan={14}
                   className="rounded-2xl bg-white py-10 text-center text-sm text-gray-500 shadow-sm"
                 >
                   {visibleRows.length === 0
@@ -1885,10 +2399,45 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                   const vatAmount = financeExpenseVatAmount(row);
                   const rowTotalNis = nisAmountByRow.get(row.listKey);
                   const supportsPaid = financeExpenseKindSupportsPaid(row.kind);
+                  const showsPaid = financeExpenseKindShowsPaid(row.kind);
+                  const paidReadOnly = financeExpenseKindPaidIsReadOnly(row.kind);
+                  const isSelected = selected.has(row.listKey);
                   return (
-                    <tr key={row.listKey}>
+                    <tr key={row.listKey} className={isSelected ? 'bg-slate-50/80' : undefined}>
                       <td
-                        className={`bg-white px-4 py-3 whitespace-nowrap text-gray-700 ${rowLine} ${first ? 'rounded-tl-2xl' : ''}`}
+                        className={`bg-white px-2 py-3 text-center ${rowLine} ${first ? 'rounded-tl-2xl' : ''}`}
+                      >
+                        <input
+                          type="checkbox"
+                          className="checkbox checkbox-sm"
+                          checked={isSelected}
+                          onChange={() => toggleOneSelected(row.listKey)}
+                          aria-label={`Select ${row.vendor_label || row.category_label || 'expense'}`}
+                        />
+                      </td>
+                      <td className={`bg-white px-1 py-3 text-center ${rowLine}`}>
+                        <button
+                          type="button"
+                          className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition ${
+                            row.important
+                              ? 'text-amber-500 hover:bg-amber-50'
+                              : 'text-slate-300 hover:bg-slate-100 hover:text-amber-500'
+                          }`}
+                          title={row.important ? 'Important — click to clear' : 'Mark important'}
+                          aria-label={row.important ? 'Clear important' : 'Mark important'}
+                          aria-pressed={row.important}
+                          disabled={bulkBusy || paidMethodSaving}
+                          onClick={() => void handleImportantToggle(row, !row.important)}
+                        >
+                          {row.important ? (
+                            <FlagIconSolid className="h-5 w-5" />
+                          ) : (
+                            <FlagIcon className="h-5 w-5" />
+                          )}
+                        </button>
+                      </td>
+                      <td
+                        className={`bg-white px-4 py-3 whitespace-nowrap text-gray-700 ${rowLine}`}
                       >
                         <CreatedByCell name={row.created_by_name} photoUrl={row.created_by_photo} />
                       </td>
@@ -1954,21 +2503,58 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                         </button>
                       </td>
                       <td className={`w-16 bg-white px-1 py-3 text-center ${rowLine}`}>
-                        {supportsPaid ? (
+                        {showsPaid ? (
                           <input
                             type="checkbox"
-                            className={PAID_TOGGLE_CLASS}
+                            className={`${PAID_TOGGLE_CLASS}${
+                              paidReadOnly ? ' cursor-default opacity-80' : ''
+                            }`}
                             checked={row.paid}
-                            aria-label={row.paid ? 'Paid' : 'Unpaid'}
-                            title={row.paid ? 'Paid' : 'Unpaid'}
-                            onChange={(e) => void handlePaidToggle(row, e.target.checked)}
+                            disabled={paidReadOnly || bulkBusy || paidMethodSaving}
+                            readOnly={paidReadOnly}
+                            aria-label={
+                              paidReadOnly
+                                ? row.paid
+                                  ? 'Paid (from payment plan)'
+                                  : 'Unpaid (from payment plan)'
+                                : row.paid
+                                  ? 'Paid'
+                                  : 'Unpaid'
+                            }
+                            title={
+                              paidReadOnly
+                                ? row.paid
+                                  ? 'Paid on payment plan — change it on the client Finances tab'
+                                  : 'Unpaid on payment plan — change it on the client Finances tab'
+                                : row.paid
+                                  ? 'Paid'
+                                  : 'Unpaid'
+                            }
+                            onChange={
+                              paidReadOnly
+                                ? undefined
+                                : (e) => void handlePaidToggle(row, e.target.checked)
+                            }
                           />
                         ) : (
                           <span className="text-gray-300">—</span>
                         )}
                       </td>
                       <td className={`w-36 bg-white px-2 py-3 ${rowLine}`}>
-                        {supportsPaid && row.paid ? (
+                        {paidReadOnly ? (
+                          row.lead_paid_by ? (
+                            <span
+                              className={`text-sm font-medium ${
+                                row.lead_paid_by === 'firm' ? 'text-slate-700' : 'text-sky-600'
+                              }`}
+                              title="From payment plan / expense — not editable here"
+                            >
+                              {row.lead_paid_by === 'firm' ? 'Firm' : 'Client'}
+                            </span>
+                          ) : (
+                            <span className="text-gray-300">—</span>
+                          )
+                        ) : supportsPaid && row.paid ? (
                           <select
                             className={
                               row.payment_method
@@ -1978,6 +2564,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                             style={{ backgroundImage: PAID_BY_CHEVRON }}
                             value={row.payment_method || ''}
                             aria-label="Paid by"
+                            disabled={bulkBusy || paidMethodSaving}
                             onChange={(e) =>
                               void handlePaymentMethodChange(
                                 row,
@@ -2011,7 +2598,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                 })}
                 <tr>
                   <td
-                    colSpan={5}
+                    colSpan={7}
                     className="rounded-bl-2xl bg-slate-50 px-4 py-3 text-sm font-semibold uppercase tracking-wide text-slate-600"
                   >
                     Total
@@ -2079,10 +2666,20 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                       id="paid-method-modal-title"
                       className="text-lg font-bold text-slate-900"
                     >
-                      Mark as paid
+                      {paidMethodModal.methodOnly
+                        ? 'Set paid by'
+                        : paidMethodModal.rows.length > 1
+                          ? `Mark ${paidMethodModal.rows.length} as paid`
+                          : 'Mark as paid'}
                     </h3>
                     <p className="mt-0.5 text-sm text-slate-500">
-                      Choose how this expense was paid.
+                      {paidMethodModal.methodOnly
+                        ? paidMethodModal.rows.length > 1
+                          ? `Choose how these ${paidMethodModal.rows.length} expenses were paid.`
+                          : 'Choose how this expense was paid.'
+                        : paidMethodModal.rows.length > 1
+                          ? 'Choose one payment method for all selected expenses.'
+                          : 'Choose how this expense was paid.'}
                     </p>
                   </div>
                   <button
@@ -2149,6 +2746,14 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                   >
                     {paidMethodSaving ? (
                       <span className="loading loading-spinner loading-sm" />
+                    ) : paidMethodModal.methodOnly ? (
+                      paidMethodModal.rows.length > 1 ? (
+                        `Update ${paidMethodModal.rows.length}`
+                      ) : (
+                        'Save'
+                      )
+                    ) : paidMethodModal.rows.length > 1 ? (
+                      `Mark ${paidMethodModal.rows.length} paid`
                     ) : (
                       'Save'
                     )}

@@ -24,8 +24,10 @@ import {
   appendRows,
   normalizeAlign,
   bandRange,
+  isCellInRange,
   isColumnFullySelected,
   isRowFullySelected,
+  rangeCellCount,
   rangeCells,
   CASE_SHEET_FONT_SIZE_DEFAULT,
   bandMapToRecord,
@@ -995,8 +997,20 @@ test('nothing is marked when there is no selection', () => {
   const grid = createEmptyGrid();
 
   assert.deepEqual(rangeCells(null), []);
+  assert.equal(rangeCellCount(null), 0);
+  assert.equal(isCellInRange(null, 0, 0), false);
   assert.equal(isRowFullySelected(null, 0, grid), false);
   assert.equal(isColumnFullySelected(null, 0, grid), false);
+});
+
+test('isCellInRange matches the rectangle without allocating every cell', () => {
+  const grid = createEmptyGrid();
+  const range = bandRange('column', 1, 2, grid);
+
+  assert.equal(rangeCellCount(range), grid.rowCount * 2);
+  assert.equal(isCellInRange(range, 0, 1), true);
+  assert.equal(isCellInRange(range, 0, 0), false);
+  assert.equal(isCellInRange(range, grid.rowCount - 1, 2), true);
 });
 
 test('a row band covers rows beyond the sheet only up to the columns it has', () => {

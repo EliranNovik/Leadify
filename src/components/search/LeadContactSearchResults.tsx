@@ -73,7 +73,7 @@ const LeadContactSearchResults: React.FC<Props> = ({
   loading,
   query,
   onSelect,
-  emptyMessage = 'No matches for lead number, name, phone, mobile, email, or contact details.',
+  emptyMessage = 'No matches for lead, contact, phone, email, Case Handling applicant, or document name.',
   minLength = 2,
   className = '',
   showTypeFilter = true,
@@ -133,7 +133,7 @@ const LeadContactSearchResults: React.FC<Props> = ({
         : emptyMessage;
 
   return (
-    <div className={className}>
+    <div className={className} dir="ltr">
       {showFilterBar ? (
         <LeadContactSearchTypeFilter
           value={typeFilter}
@@ -239,6 +239,15 @@ const LeadContactSearchResults: React.FC<Props> = ({
                               lead.category || '—'
                             )}
                           </p>
+                          {lead.searchMatchHint ? (
+                            <p
+                              className={`mt-1 truncate text-xs leading-snug ${
+                                inactive ? 'text-gray-400' : 'text-base-content/55'
+                              }`}
+                            >
+                              {highlightQuery(lead.searchMatchHint, trimmed)}
+                            </p>
+                          ) : null}
                         </>
                       )}
                     </div>

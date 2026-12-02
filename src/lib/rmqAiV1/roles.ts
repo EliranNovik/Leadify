@@ -36,7 +36,14 @@ export const ROLE_PACKS: Record<RmqAiRolePackId, RolePack> = {
   caseHandler: {
     id: 'caseHandler',
     label: 'Case handler',
-    suggestedActions: ['missing documents', 'application stage', 'recent correspondence', 'deadline', 'next required action'],
+    suggestedActions: [
+      'missing documents',
+      'applicant document status',
+      'application stage',
+      'recent correspondence',
+      'deadline',
+      'next required action',
+    ],
     relevantMetrics: ['open cases', 'overdue documents'],
     deniedTools: ['get_firm_financials'],
     maxSensitivity: 'highly_sensitive',
