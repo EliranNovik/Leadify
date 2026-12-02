@@ -14,6 +14,7 @@ import { supabase } from '../../lib/supabase';
 import ExpenseSplitTargetPicker from '../client-tabs/ExpenseSplitTargetPicker';
 import SavedDocumentPickerModal from './SavedDocumentPickerModal';
 import {
+  createLeadExpenseType,
   fetchLeadExpenseContacts,
   fetchLeadExpenseTypes,
   insertSplitLeadExpenses,
@@ -30,10 +31,22 @@ import FinanceOutlinedField, {
   FINANCE_OUTLINED_SELECT,
   FINANCE_OUTLINED_TEXTAREA,
 } from './FinanceOutlinedField';
-import { fetchActiveExpenseTypes, type ExpenseTypeRow } from '../../lib/expenseTypes';
+import {
+  EXPENSE_TYPE_CODE_MARKETING,
+  expenseTypeIdByCode,
+  expenseTypeLabelByCode,
+  fetchActiveExpenseTypes,
+  type ExpenseTypeRow,
+} from '../../lib/expenseTypes';
+import {
+  EXPENSE_MONTH_OPTIONS,
+  buildExpenseYearOptions,
+} from '../admin/expenseManagerShared';
 import { createExternalFirm, firmIsExactMatch, firmMatchesSearch } from '../../lib/externalFirms';
 import { FIRM_MANAGEMENT_DEFAULT_CURRENCY } from '../../lib/firmManagementCosts';
 import {
+  buildFinanceExpenseRecurrenceDates,
+  shiftFinanceExpenseDueDate,
   createLeadFinanceExpense,
   createLoanFinanceExpense,
   createMarketingFinanceExpense,
@@ -46,7 +59,12 @@ import {
   ensureFinanceExpenseRegistry,
   fetchActiveLoans,
   fetchFinanceExpenseEditDetails,
+  financeExpenseKindSupportsWeeklyRecurrence,
+  FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL,
+  FINANCE_EXPENSE_RECURRENCE_HORIZON,
+  stampFinanceExpenseRecurrence,
   updateFinanceExpense,
+  updateFinanceExpenseRecurrenceMeta,
   type LoanOption,
   canAddFinanceExpenseKind,
   canEditFinanceExpenseKind,
@@ -57,6 +75,9 @@ import {
   type FinanceExpenseEntryRow,
   type FinanceExpenseKind,
   type FinanceExpensePaymentMethod,
+  type FinanceExpenseRecurrenceFrequency,
+  type FinanceExpenseRecurrenceMode,
+  type CreateFinanceExpenseResult,
 } from '../../lib/financeExpenseCreate';
 import { fetchActiveStaffEmployees, type ActiveStaffEmployee } from '../../lib/employeeSalaries';
 import type { LeadFeeIdentity } from '../../lib/leadSubcontractorFees';
@@ -78,6 +99,10 @@ export type ExpenseDrawerLeadPick = {
 };
 
 type FirmOption = { id: string; name: string; legalName: string; profileImageUrl: string };
+
+type MarketingExpenseSubtype = 'media' | 'management';
+
+type ChannelOption = { id: string; label: string };
 
 /**
  * A firm's logo, falling back to its initials — most firms have no image.
@@ -248,9 +273,15 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const [firmTypes, setFirmTypes] = useState<ExpenseTypeRow[]>([]);
   const [firmTypeId, setFirmTypeId] = useState('');
   const [officeTypeId, setOfficeTypeId] = useState('');
+  const [addingOfficeCategory, setAddingOfficeCategory] = useState(false);
+  const [newOfficeCategoryLabel, setNewOfficeCategoryLabel] = useState('');
+  const [creatingOfficeCategory, setCreatingOfficeCategory] = useState(false);
   const [sources, setSources] = useState<SourceOption[]>([]);
   const [sourceId, setSourceId] = useState('');
   const [sourceSearch, setSourceSearch] = useState('');
+  const [channels, setChannels] = useState<ChannelOption[]>([]);
+  const [channelId, setChannelId] = useState('');
+  const [marketingSubtype, setMarketingSubtype] = useState<MarketingExpenseSubtype>('media');
   const [rentOffices, setRentOffices] = useState<RentOfficeOption[]>([]);
   const [rentOfficeId, setRentOfficeId] = useState('');
   const [employees, setEmployees] = useState<ActiveStaffEmployee[]>([]);
@@ -259,6 +290,11 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const [loans, setLoans] = useState<LoanOption[]>([]);
   const [loanId, setLoanId] = useState('');
   const [dueDate, setDueDate] = useState('');
+  const [recurring, setRecurring] = useState(false);
+  const [recurrenceFrequency, setRecurrenceFrequency] =
+    useState<FinanceExpenseRecurrenceFrequency>('monthly');
+  const [recurrenceMode, setRecurrenceMode] =
+    useState<FinanceExpenseRecurrenceMode>('first_only');
 
   const [currencies, setCurrencies] = useState<CurrencyOption[]>([]);
   const [currencyId, setCurrencyId] = useState('');
@@ -278,16 +314,41 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const isLeadSplit = kind === 'lead' && leadEntryMode === 'split' && !editRow;
   const needsLead =
     (kind === 'lead' && !isLeadSplit) || kind === 'subcontractor' || kind === 'paid_by_office';
-  const needsFirm = kind === 'subcontractor' || kind === 'other_firm' || kind === 'office';
-  const usesIsoCurrency = kind === 'other_firm' || kind === 'office' || kind === 'paid_by_office';
+  const isMarketingMedia = kind === 'marketing' && marketingSubtype === 'media';
+  const isMarketingManagement = kind === 'marketing' && marketingSubtype === 'management';
+  const needsFirm =
+    kind === 'subcontractor' ||
+    kind === 'other_firm' ||
+    kind === 'office' ||
+    isMarketingManagement;
+  const usesIsoCurrency =
+    kind === 'other_firm' ||
+    kind === 'office' ||
+    kind === 'paid_by_office' ||
+    isMarketingManagement;
   const usesNisOnly =
-    kind === 'marketing' || kind === 'rent' || kind === 'partner_draws' || kind === 'loan';
+    isMarketingMedia || kind === 'rent' || kind === 'partner_draws' || kind === 'loan';
   const usesMonth =
     kind === 'other_firm' ||
     kind === 'marketing' ||
     kind === 'rent' ||
     kind === 'partner_draws' ||
     kind === 'loan';
+
+  useEffect(() => {
+    if (!financeExpenseKindSupportsWeeklyRecurrence(kind) && recurrenceFrequency === 'weekly') {
+      setRecurrenceFrequency('monthly');
+    }
+  }, [kind, recurrenceFrequency]);
+
+  const marketingExpenseTypeId = useMemo(
+    () => expenseTypeIdByCode(firmTypes, EXPENSE_TYPE_CODE_MARKETING),
+    [firmTypes],
+  );
+  const marketingExpenseTypeLabel = useMemo(
+    () => expenseTypeLabelByCode(firmTypes, EXPENSE_TYPE_CODE_MARKETING) || 'Marketing Expense',
+    [firmTypes],
+  );
   const visibleKinds = useMemo(
     () => KINDS.filter((k) => canAddFinanceExpenseKind(k, canManageRestrictedKinds)),
     [canManageRestrictedKinds],
@@ -339,13 +400,21 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setFirmSetupTarget(null);
     setFirmTypeId('');
     setOfficeTypeId('');
+    setAddingOfficeCategory(false);
+    setNewOfficeCategoryLabel('');
+    setCreatingOfficeCategory(false);
     setSourceId('');
     setSourceSearch('');
+    setChannelId('');
+    setMarketingSubtype('media');
     setRentOfficeId('');
     setEmployeeId('');
     setEmployeeSearch('');
     setLoanId('');
     setDueDate('');
+    setRecurring(false);
+    setRecurrenceFrequency('monthly');
+    setRecurrenceMode('first_only');
     setCurrencyId('');
     setIsoCurrency(FIRM_MANAGEMENT_DEFAULT_CURRENCY);
     setAmount('');
@@ -383,13 +452,18 @@ const AddExpenseDrawer: React.FC<Props> = ({
     let cancelled = false;
     void (async () => {
       try {
-        const [typeRes, firmTypeRes, currencyRes, firmRes, sourceRes, rentRes, employeeRes] =
+        const [typeRes, firmTypeRes, currencyRes, firmRes, sourceRes, channelRes, rentRes, employeeRes] =
           await Promise.all([
           fetchLeadExpenseTypes(),
           fetchActiveExpenseTypes(),
           supabase.from('accounting_currencies').select('id, name, iso_code').order('name'),
           supabase.from('firms').select('id, name, legal_name, profile_image_url').order('name'),
           supabase.from('misc_leadsource').select('id, name').order('name'),
+          supabase
+            .from('channels')
+            .select('id, label, is_active, sort_order')
+            .eq('is_active', true)
+            .order('sort_order', { ascending: true }),
           supabase
             .from('rent_offices')
             .select('id, name, is_active, sort_order')
@@ -421,6 +495,12 @@ const AddExpenseDrawer: React.FC<Props> = ({
         );
         setSources(
           (sourceRes.data || []).map((s: any) => ({ id: Number(s.id), name: String(s.name || `#${s.id}`) })),
+        );
+        setChannels(
+          (channelRes.data || []).map((c: any) => ({
+            id: String(c.id),
+            label: String(c.label || c.code || 'Channel'),
+          })),
         );
         const rentRows = (rentRes.data || []).map((r: any) => ({
           id: Number(r.id),
@@ -462,6 +542,8 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setFirmListOpen(false);
     setSourceId('');
     setSourceSearch('');
+    setChannelId('');
+    setMarketingSubtype(editRow.kind === 'marketing' ? 'media' : 'media');
     setRentOfficeId('');
     setEmployeeId('');
     setEmployeeSearch('');
@@ -495,6 +577,8 @@ const AddExpenseDrawer: React.FC<Props> = ({
           else if (editRow.kind === 'other_firm') setFirmTypeId(details.expenseTypeId);
           else if (editRow.kind === 'office') setOfficeTypeId(details.expenseTypeId);
         }
+        setAddingOfficeCategory(false);
+        setNewOfficeCategoryLabel('');
         if (details.currencyId) setCurrencyId(String(details.currencyId));
         if (details.currencyCode) setIsoCurrency(details.currencyCode);
         if (details.contactId != null) setContactId(String(details.contactId));
@@ -503,7 +587,28 @@ const AddExpenseDrawer: React.FC<Props> = ({
         setPaid(details.paid);
         setPaidAt(details.paidAt || '');
         setPaymentMethod(details.paymentMethod || '');
+        if (details.dueDate) setDueDate(details.dueDate);
+        if (details.recurrenceFrequency) {
+          setRecurring(true);
+          setRecurrenceFrequency(
+            financeExpenseKindSupportsWeeklyRecurrence(editRow.kind) ||
+              details.recurrenceFrequency !== 'weekly'
+              ? details.recurrenceFrequency
+              : 'monthly',
+          );
+          setRecurrenceMode(details.recurrenceMode || 'first_only');
+        } else {
+          setRecurring(false);
+          setRecurrenceFrequency('monthly');
+          setRecurrenceMode('first_only');
+        }
         if (details.leadSourceId) setSourceId(String(details.leadSourceId));
+        if (details.channelId) {
+          setChannelId(details.channelId);
+          setMarketingSubtype('media');
+        } else if (editRow.kind === 'marketing') {
+          setMarketingSubtype('media');
+        }
         if (details.rentOfficeId) setRentOfficeId(String(details.rentOfficeId));
         if (details.employeeId) setEmployeeId(String(details.employeeId));
         if (details.loanId) setLoanId(details.loanId);
@@ -694,6 +799,38 @@ const AddExpenseDrawer: React.FC<Props> = ({
     }
   };
 
+  const handleCreateOfficeCategory = async () => {
+    const label = newOfficeCategoryLabel.trim();
+    if (!label) {
+      toast.error('Enter a category name');
+      return;
+    }
+    setCreatingOfficeCategory(true);
+    try {
+      const created = await createLeadExpenseType({ label });
+      setLeadTypes((prev) => {
+        if (prev.some((t) => t.id === created.id)) {
+          return prev
+            .map((t) => (t.id === created.id ? created : t))
+            .sort((a, b) => a.sort_order - b.sort_order || a.label.localeCompare(b.label));
+        }
+        return [...prev, created].sort(
+          (a, b) => a.sort_order - b.sort_order || a.label.localeCompare(b.label),
+        );
+      });
+      setOfficeTypeId(created.id);
+      setLeadTypeId((prev) => prev || created.id);
+      setAddingOfficeCategory(false);
+      setNewOfficeCategoryLabel('');
+      toast.success(`${created.label} added`);
+    } catch (err: any) {
+      console.error('[AddExpenseDrawer] create office category:', err);
+      toast.error(err?.message || 'Could not add the category');
+    } finally {
+      setCreatingOfficeCategory(false);
+    }
+  };
+
   // Clicking away from the firm list closes it, which is what puts the chosen firm back on display.
   useEffect(() => {
     if (!firmListOpen) return;
@@ -718,6 +855,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
 
   const selectedFirm = firms.find((f) => f.id === firmId) || null;
   const selectedSource = sources.find((s) => String(s.id) === sourceId) || null;
+  const selectedChannel = channels.find((c) => c.id === channelId) || null;
   const selectedRentOffice = rentOffices.find((o) => String(o.id) === rentOfficeId) || null;
   const selectedEmployee = employees.find((e) => String(e.id) === employeeId) || null;
   const selectedLoan = loans.find((l) => l.id === loanId) || null;
@@ -768,6 +906,12 @@ const AddExpenseDrawer: React.FC<Props> = ({
       return;
     }
     const rounded = Math.round(amountNum * 100) / 100;
+    const recurrenceActive = recurring && !isLeadSplit;
+    const recurrenceDue = dueDate.trim().slice(0, 10);
+    const effectiveFrequency: FinanceExpenseRecurrenceFrequency =
+      !financeExpenseKindSupportsWeeklyRecurrence(kind) && recurrenceFrequency === 'weekly'
+        ? 'monthly'
+        : recurrenceFrequency;
 
     setSaving(true);
     try {
@@ -778,31 +922,292 @@ const AddExpenseDrawer: React.FC<Props> = ({
       } else if (!canAddFinanceExpenseKind(kind, canManageRestrictedKinds)) {
         throw new Error('You do not have permission to add this expense type');
       }
+      if (recurrenceActive) {
+        if (!recurrenceDue) throw new Error('Choose a due date');
+        if (
+          !financeExpenseKindSupportsWeeklyRecurrence(kind) &&
+          recurrenceFrequency === 'weekly'
+        ) {
+          throw new Error('Weekly recurrence is not available for this expense type');
+        }
+      }
+
       let entryId: number | null = editRow && editRow.id > 0 ? editRow.id : null;
-      if (kind === 'lead') {
+      let createToast: string | null = null;
+
+      const createOnce = async (
+        saveExpenseDate: string,
+        saveMonth: string,
+        opts: { allowConfirmPrompt: boolean; occurrenceDueDate: string },
+      ): Promise<CreateFinanceExpenseResult & { skipped?: boolean }> => {
+        if (kind === 'lead') {
+          if (!leadTypeId) throw new Error('Choose an expense type');
+          if (!selectedLead) throw new Error('Choose a lead');
+          const cid = Number(contactId);
+          if (!Number.isFinite(cid)) throw new Error('Choose a related contact');
+          const typeLabel = leadTypes.find((t) => t.id === leadTypeId)?.label || 'Expense';
+          return createLeadFinanceExpense({
+            identity: identityFromPick(selectedLead),
+            expenseTypeId: leadTypeId,
+            expenseTypeLabel: typeLabel,
+            amount: rounded,
+            currencyId: selectedCurrency?.id ?? selectedLead.currencyId,
+            currencyCode: selectedCurrency?.iso_code || selectedCurrency?.name || null,
+            expenseDate: saveExpenseDate,
+            notes,
+            includeVat,
+            paidBy,
+            contactId: cid,
+            vendorLabel: selectedLead.clientName || selectedLead.leadNumber,
+          });
+        }
+        if (kind === 'subcontractor') {
+          if (!selectedLead) throw new Error('Choose a lead');
+          if (!firmId || !selectedFirm) throw new Error('Choose a firm');
+          if (!selectedCurrency) throw new Error('Choose a currency');
+          return createSubcontractorFinanceExpense({
+            identity: identityFromPick(selectedLead),
+            firmId,
+            firmName: selectedFirm.name,
+            amount: rounded,
+            currencyId: selectedCurrency.id,
+            currencyCode: selectedCurrency.iso_code || selectedCurrency.name,
+            notes,
+            expenseDate: saveExpenseDate,
+            includeVat,
+          });
+        }
+        if (kind === 'other_firm') {
+          if (!firmId || !selectedFirm) throw new Error('Choose a firm');
+          if (!firmTypeId) throw new Error('Choose an expense type');
+          const typeLabel = firmTypes.find((t) => t.id === firmTypeId)?.label || 'Firm cost';
+          return createOtherFirmFinanceExpense({
+            firmId,
+            firmName: selectedFirm.name,
+            billingMonth: saveMonth,
+            amount: rounded,
+            currencyCode: isoCurrency,
+            expenseTypeId: firmTypeId,
+            expenseTypeLabel: typeLabel,
+            notes,
+            includeVat,
+          });
+        }
+        if (kind === 'office') {
+          if (!firmId || !selectedFirm) throw new Error('Choose a firm');
+          if (!officeTypeId) throw new Error('Choose an office expense type');
+          const typeLabel = leadTypes.find((t) => t.id === officeTypeId)?.label || 'Office';
+          return createOfficeFinanceExpense({
+            firmId,
+            firmName: selectedFirm.name,
+            amount: rounded,
+            currencyCode: isoCurrency,
+            expenseTypeId: officeTypeId,
+            expenseTypeLabel: typeLabel,
+            description: notes,
+            paid,
+            paidAt: paid ? paidAt || saveExpenseDate : null,
+            paymentMethod: paid ? paymentMethod || null : null,
+            expenseDate: saveExpenseDate,
+            includeVat,
+          });
+        }
+        if (kind === 'rent') {
+          if (!selectedRentOffice) throw new Error('Choose an office');
+          let result = await createRentFinanceExpense({
+            officeId: selectedRentOffice.id,
+            officeName: selectedRentOffice.name,
+            expenseMonth: saveMonth,
+            amount: rounded,
+            includeVat,
+          });
+          if (result.needsConfirm) {
+            if (!opts.allowConfirmPrompt) return { ...result, skipped: true };
+            const ok = window.confirm(
+              `${selectedRentOffice.name} already has ₪${result.existingAmount?.toLocaleString()} rent for ${saveMonth}. Replace it with ₪${rounded.toLocaleString()}?`,
+            );
+            if (!ok) return { ...result, skipped: true };
+            result = await createRentFinanceExpense({
+              officeId: selectedRentOffice.id,
+              officeName: selectedRentOffice.name,
+              expenseMonth: saveMonth,
+              amount: rounded,
+              includeVat,
+              confirmUpdate: true,
+            });
+          }
+          return result;
+        }
+        if (kind === 'partner_draws') {
+          if (!selectedEmployee) throw new Error('Choose an employee');
+          let result = await createPartnerDrawFinanceExpense({
+            employeeId: selectedEmployee.id,
+            employeeName: selectedEmployee.display_name,
+            expenseMonth: saveMonth,
+            amount: rounded,
+            includeVat,
+          });
+          if (result.needsConfirm) {
+            if (!opts.allowConfirmPrompt) return { ...result, skipped: true };
+            const ok = window.confirm(
+              `${selectedEmployee.display_name} already has ₪${result.existingAmount?.toLocaleString()} for ${saveMonth}. Replace it with ₪${rounded.toLocaleString()}?`,
+            );
+            if (!ok) return { ...result, skipped: true };
+            result = await createPartnerDrawFinanceExpense({
+              employeeId: selectedEmployee.id,
+              employeeName: selectedEmployee.display_name,
+              expenseMonth: saveMonth,
+              amount: rounded,
+              includeVat,
+              confirmUpdate: true,
+            });
+          }
+          return result;
+        }
+        if (kind === 'loan') {
+          if (!selectedLoan) throw new Error('Choose a loan');
+          let result = await createLoanFinanceExpense({
+            loanId: selectedLoan.id,
+            lender: selectedLoan.lender,
+            expenseMonth: saveMonth,
+            amount: rounded,
+            dueDate: opts.occurrenceDueDate || null,
+            paid,
+            paymentMethod: paid ? paymentMethod || null : null,
+            notes,
+            includeVat,
+          });
+          if (result.needsConfirm) {
+            if (!opts.allowConfirmPrompt) return { ...result, skipped: true };
+            const ok = window.confirm(
+              `${selectedLoan.lender} already has ₪${result.existingAmount?.toLocaleString()} for ${saveMonth}. Replace it with ₪${rounded.toLocaleString()}?`,
+            );
+            if (!ok) return { ...result, skipped: true };
+            result = await createLoanFinanceExpense({
+              loanId: selectedLoan.id,
+              lender: selectedLoan.lender,
+              expenseMonth: saveMonth,
+              amount: rounded,
+              dueDate: opts.occurrenceDueDate || null,
+              paid,
+              paymentMethod: paid ? paymentMethod || null : null,
+              notes,
+              includeVat,
+              confirmUpdate: true,
+            });
+          }
+          return result;
+        }
+        if (kind === 'paid_by_office') {
+          if (!selectedLead) throw new Error('Choose a lead');
+          return createPaidByOfficeFinanceExpense({
+            identity: identityFromPick(selectedLead),
+            leadNumber: selectedLead.leadNumber,
+            clientName: selectedLead.clientName,
+            amount: rounded,
+            currencyCode: isoCurrency,
+            expenseDate: saveExpenseDate,
+            description: notes,
+            paid,
+            paymentMethod: paid ? paymentMethod || null : null,
+            includeVat,
+          });
+        }
+        if (kind === 'marketing') {
+          if (marketingSubtype === 'management') {
+            if (!selectedFirm) throw new Error('Choose a firm');
+            if (!marketingExpenseTypeId) throw new Error('Marketing expense type is not configured');
+            return createOtherFirmFinanceExpense({
+              firmId,
+              firmName: selectedFirm.name,
+              billingMonth: saveMonth,
+              amount: rounded,
+              currencyCode: isoCurrency,
+              expenseTypeId: marketingExpenseTypeId,
+              expenseTypeLabel: marketingExpenseTypeLabel,
+              notes,
+              includeVat,
+            });
+          }
+          if (selectedChannel) {
+            let result = await createMarketingFinanceExpense({
+              channelId: selectedChannel.id,
+              channelName: selectedChannel.label,
+              expenseMonth: saveMonth,
+              amount: rounded,
+              includeVat,
+            });
+            if (result.needsConfirm) {
+              if (!opts.allowConfirmPrompt) return { ...result, skipped: true };
+              const ok = window.confirm(
+                `${selectedChannel.label} already has ₪${result.existingAmount?.toLocaleString()} for ${saveMonth}. Replace it with ₪${rounded.toLocaleString()}?`,
+              );
+              if (!ok) return { ...result, skipped: true };
+              result = await createMarketingFinanceExpense({
+                channelId: selectedChannel.id,
+                channelName: selectedChannel.label,
+                expenseMonth: saveMonth,
+                amount: rounded,
+                includeVat,
+                confirmUpdate: true,
+              });
+            }
+            return result;
+          }
+          if (selectedSource) {
+            let result = await createMarketingFinanceExpense({
+              leadSourceId: selectedSource.id,
+              leadSourceName: selectedSource.name,
+              expenseMonth: saveMonth,
+              amount: rounded,
+              includeVat,
+            });
+            if (result.needsConfirm) {
+              if (!opts.allowConfirmPrompt) return { ...result, skipped: true };
+              const ok = window.confirm(
+                `This source already has ₪${result.existingAmount?.toLocaleString()} for ${saveMonth}. Replace it with ₪${rounded.toLocaleString()}?`,
+              );
+              if (!ok) return { ...result, skipped: true };
+              result = await createMarketingFinanceExpense({
+                leadSourceId: selectedSource.id,
+                leadSourceName: selectedSource.name,
+                expenseMonth: saveMonth,
+                amount: rounded,
+                includeVat,
+                confirmUpdate: true,
+              });
+            }
+            return result;
+          }
+          throw new Error('Choose a channel');
+        }
+        throw new Error('Choose an expense type');
+      };
+
+      if (isLeadSplit) {
         if (!leadTypeId) throw new Error('Choose an expense type');
-        if (isLeadSplit) {
-          if (splitTargets.length < 2) throw new Error('Select at least two lead contacts');
-          if (rounded <= 0) throw new Error('Enter a total amount greater than zero');
-          await insertSplitLeadExpenses({
-            targets: splitTargets,
-            expenseTypeId: leadTypeId,
-            totalAmount: rounded,
-            currencyId: selectedCurrency?.id ?? null,
-            expenseDate,
-            notes,
-            includeVat,
-            paidBy,
-            isReimbursable: false,
-            isReimbursed: false,
-          });
-          toast.success(`Expense split across ${splitTargets.length} contacts`);
-        } else {
-        if (!selectedLead) throw new Error('Choose a lead');
-        const cid = Number(contactId);
-        if (!Number.isFinite(cid)) throw new Error('Choose a related contact');
-        const typeLabel = leadTypes.find((t) => t.id === leadTypeId)?.label || 'Expense';
-        if (editRow) {
+        if (splitTargets.length < 2) throw new Error('Select at least two lead contacts');
+        if (rounded <= 0) throw new Error('Enter a total amount greater than zero');
+        await insertSplitLeadExpenses({
+          targets: splitTargets,
+          expenseTypeId: leadTypeId,
+          totalAmount: rounded,
+          currencyId: selectedCurrency?.id ?? null,
+          expenseDate,
+          notes,
+          includeVat,
+          paidBy,
+          isReimbursable: false,
+          isReimbursed: false,
+        });
+        toast.success(`Expense split across ${splitTargets.length} contacts`);
+      } else if (editRow) {
+        if (kind === 'lead') {
+          if (!leadTypeId) throw new Error('Choose an expense type');
+          if (!selectedLead) throw new Error('Choose a lead');
+          const cid = Number(contactId);
+          if (!Number.isFinite(cid)) throw new Error('Choose a related contact');
+          const typeLabel = leadTypes.find((t) => t.id === leadTypeId)?.label || 'Expense';
           await updateFinanceExpense({
             row: editRow,
             identity: identityFromPick(selectedLead),
@@ -818,31 +1223,10 @@ const AddExpenseDrawer: React.FC<Props> = ({
             contactId: cid,
             vendorLabel: selectedLead.clientName || selectedLead.leadNumber,
           });
-          toast.success('Expense updated');
-        } else {
-          const result = await createLeadFinanceExpense({
-            identity: identityFromPick(selectedLead),
-            expenseTypeId: leadTypeId,
-            expenseTypeLabel: typeLabel,
-            amount: rounded,
-            currencyId: selectedCurrency?.id ?? selectedLead.currencyId,
-            currencyCode: selectedCurrency?.iso_code || selectedCurrency?.name || null,
-            expenseDate,
-            notes,
-            includeVat,
-            paidBy,
-            contactId: cid,
-            vendorLabel: selectedLead.clientName || selectedLead.leadNumber,
-          });
-          entryId = result.entryId;
-          toast.success('Lead expense added');
-        }
-        }
-      } else if (kind === 'subcontractor') {
-        if (!selectedLead) throw new Error('Choose a lead');
-        if (!firmId || !selectedFirm) throw new Error('Choose a firm');
-        if (!selectedCurrency) throw new Error('Choose a currency');
-        if (editRow) {
+        } else if (kind === 'subcontractor') {
+          if (!selectedLead) throw new Error('Choose a lead');
+          if (!firmId || !selectedFirm) throw new Error('Choose a firm');
+          if (!selectedCurrency) throw new Error('Choose a currency');
           await updateFinanceExpense({
             row: editRow,
             identity: identityFromPick(selectedLead),
@@ -853,27 +1237,12 @@ const AddExpenseDrawer: React.FC<Props> = ({
             currencyCode: selectedCurrency.iso_code || selectedCurrency.name,
             notes,
             expenseDate,
+            includeVat,
           });
-          toast.success('Expense updated');
-        } else {
-          const result = await createSubcontractorFinanceExpense({
-            identity: identityFromPick(selectedLead),
-            firmId,
-            firmName: selectedFirm.name,
-            amount: rounded,
-            currencyId: selectedCurrency.id,
-            currencyCode: selectedCurrency.iso_code || selectedCurrency.name,
-            notes,
-            expenseDate,
-          });
-          entryId = result.entryId;
-          toast.success('Subcontractor fee added');
-        }
-      } else if (kind === 'other_firm') {
-        if (!firmId || !selectedFirm) throw new Error('Choose a firm');
-        if (!firmTypeId) throw new Error('Choose an expense type');
-        const typeLabel = firmTypes.find((t) => t.id === firmTypeId)?.label || 'Firm cost';
-        if (editRow) {
+        } else if (kind === 'other_firm') {
+          if (!firmId || !selectedFirm) throw new Error('Choose a firm');
+          if (!firmTypeId) throw new Error('Choose an expense type');
+          const typeLabel = firmTypes.find((t) => t.id === firmTypeId)?.label || 'Firm cost';
           await updateFinanceExpense({
             row: editRow,
             firmId,
@@ -884,27 +1253,12 @@ const AddExpenseDrawer: React.FC<Props> = ({
             expenseTypeId: firmTypeId,
             expenseTypeLabel: typeLabel,
             notes,
+            includeVat,
           });
-          toast.success('Expense updated');
-        } else {
-          const result = await createOtherFirmFinanceExpense({
-            firmId,
-            firmName: selectedFirm.name,
-            billingMonth: month,
-            amount: rounded,
-            currencyCode: isoCurrency,
-            expenseTypeId: firmTypeId,
-            expenseTypeLabel: typeLabel,
-            notes,
-          });
-          entryId = result.entryId;
-          toast.success('Firm expense added');
-        }
-      } else if (kind === 'office') {
-        if (!firmId || !selectedFirm) throw new Error('Choose a firm');
-        if (!officeTypeId) throw new Error('Choose an office expense type');
-        const typeLabel = leadTypes.find((t) => t.id === officeTypeId)?.label || 'Office';
-        if (editRow) {
+        } else if (kind === 'office') {
+          if (!firmId || !selectedFirm) throw new Error('Choose a firm');
+          if (!officeTypeId) throw new Error('Choose an office expense type');
+          const typeLabel = leadTypes.find((t) => t.id === officeTypeId)?.label || 'Office';
           await updateFinanceExpense({
             row: editRow,
             firmId,
@@ -920,106 +1274,28 @@ const AddExpenseDrawer: React.FC<Props> = ({
             expenseDate,
             includeVat,
           });
-          toast.success('Expense updated');
-        } else {
-          const result = await createOfficeFinanceExpense({
-            firmId,
-            firmName: selectedFirm.name,
-            amount: rounded,
-            currencyCode: isoCurrency,
-            expenseTypeId: officeTypeId,
-            expenseTypeLabel: typeLabel,
-            description: notes,
-            paid,
-            paidAt: paid ? paidAt || expenseDate : null,
-            paymentMethod: paid ? paymentMethod || null : null,
-            expenseDate,
-            includeVat,
-          });
-          entryId = result.entryId;
-          toast.success('Office expense added');
-        }
-      } else if (kind === 'rent') {
-        if (!selectedRentOffice) throw new Error('Choose an office');
-        if (editRow) {
+        } else if (kind === 'rent') {
+          if (!selectedRentOffice) throw new Error('Choose an office');
           await updateFinanceExpense({
             row: editRow,
             amount: rounded,
             month,
             rentOfficeId: selectedRentOffice.id,
             rentOfficeName: selectedRentOffice.name,
+            includeVat,
           });
-          toast.success('Expense updated');
-        } else {
-          let result = await createRentFinanceExpense({
-            officeId: selectedRentOffice.id,
-            officeName: selectedRentOffice.name,
-            expenseMonth: month,
-            amount: rounded,
-          });
-          if (result.needsConfirm) {
-            const ok = window.confirm(
-              `${selectedRentOffice.name} already has ₪${result.existingAmount?.toLocaleString()} rent for ${month}. Replace it with ₪${rounded.toLocaleString()}?`,
-            );
-            if (!ok) {
-              setSaving(false);
-              return;
-            }
-            result = await createRentFinanceExpense({
-              officeId: selectedRentOffice.id,
-              officeName: selectedRentOffice.name,
-              expenseMonth: month,
-              amount: rounded,
-              confirmUpdate: true,
-            });
-            toast.success('Rent updated');
-          } else {
-            toast.success('Rent added');
-          }
-          entryId = result.entryId;
-        }
-      } else if (kind === 'partner_draws') {
-        if (!selectedEmployee) throw new Error('Choose an employee');
-        if (editRow) {
+        } else if (kind === 'partner_draws') {
+          if (!selectedEmployee) throw new Error('Choose an employee');
           await updateFinanceExpense({
             row: editRow,
             amount: rounded,
             month,
             employeeId: selectedEmployee.id,
             employeeName: selectedEmployee.display_name,
+            includeVat,
           });
-          toast.success('Expense updated');
-        } else {
-          let result = await createPartnerDrawFinanceExpense({
-            employeeId: selectedEmployee.id,
-            employeeName: selectedEmployee.display_name,
-            expenseMonth: month,
-            amount: rounded,
-          });
-          if (result.needsConfirm) {
-            const ok = window.confirm(
-              `${selectedEmployee.display_name} already has ₪${result.existingAmount?.toLocaleString()} for ${month}. Replace it with ₪${rounded.toLocaleString()}?`,
-            );
-            if (!ok) {
-              setSaving(false);
-              return;
-            }
-            result = await createPartnerDrawFinanceExpense({
-              employeeId: selectedEmployee.id,
-              employeeName: selectedEmployee.display_name,
-              expenseMonth: month,
-              amount: rounded,
-              confirmUpdate: true,
-            });
-            toast.success('Partner draw updated');
-          } else {
-            toast.success('Partner draw added');
-          }
-          entryId = result.entryId;
-        }
-      } else if (kind === 'loan') {
-        if (!selectedLoan) throw new Error('Choose a loan');
-        if (editRow) {
+        } else if (kind === 'loan') {
+          if (!selectedLoan) throw new Error('Choose a loan');
           await updateFinanceExpense({
             row: editRow,
             amount: rounded,
@@ -1030,47 +1306,10 @@ const AddExpenseDrawer: React.FC<Props> = ({
             paid,
             paymentMethod: paid ? paymentMethod || null : null,
             notes,
+            includeVat,
           });
-          toast.success('Expense updated');
-        } else {
-          let result = await createLoanFinanceExpense({
-            loanId: selectedLoan.id,
-            lender: selectedLoan.lender,
-            expenseMonth: month,
-            amount: rounded,
-            dueDate: dueDate || null,
-            paid,
-            paymentMethod: paid ? paymentMethod || null : null,
-            notes,
-          });
-          if (result.needsConfirm) {
-            const ok = window.confirm(
-              `${selectedLoan.lender} already has ₪${result.existingAmount?.toLocaleString()} for ${month}. Replace it with ₪${rounded.toLocaleString()}?`,
-            );
-            if (!ok) {
-              setSaving(false);
-              return;
-            }
-            result = await createLoanFinanceExpense({
-              loanId: selectedLoan.id,
-              lender: selectedLoan.lender,
-              expenseMonth: month,
-              amount: rounded,
-              dueDate: dueDate || null,
-              paid,
-              paymentMethod: paid ? paymentMethod || null : null,
-              notes,
-              confirmUpdate: true,
-            });
-            toast.success('Loan repayment updated');
-          } else {
-            toast.success('Loan repayment added');
-          }
-          entryId = result.entryId;
-        }
-      } else if (kind === 'paid_by_office') {
-        if (!selectedLead) throw new Error('Choose a lead');
-        if (editRow) {
+        } else if (kind === 'paid_by_office') {
+          if (!selectedLead) throw new Error('Choose a lead');
           await updateFinanceExpense({
             row: editRow,
             identity: identityFromPick(selectedLead),
@@ -1082,64 +1321,115 @@ const AddExpenseDrawer: React.FC<Props> = ({
             notes,
             paid,
             paymentMethod: paid ? paymentMethod || null : null,
+            includeVat,
           });
-          toast.success('Expense updated');
-        } else {
-          const result = await createPaidByOfficeFinanceExpense({
-            identity: identityFromPick(selectedLead),
-            leadNumber: selectedLead.leadNumber,
-            clientName: selectedLead.clientName,
-            amount: rounded,
-            currencyCode: isoCurrency,
-            expenseDate,
-            description: notes,
-            paid,
-            paymentMethod: paid ? paymentMethod || null : null,
-          });
-          entryId = result.entryId;
-          toast.success('Expense added');
-        }
-      } else if (kind === 'marketing') {
-        if (!selectedSource) throw new Error('Choose a lead source');
-        if (editRow) {
-          await updateFinanceExpense({
-            row: editRow,
-            amount: rounded,
-            month,
-            leadSourceId: selectedSource.id,
-            leadSourceName: selectedSource.name,
-          });
-          toast.success('Expense updated');
-        } else {
-          let result = await createMarketingFinanceExpense({
-            leadSourceId: selectedSource.id,
-            leadSourceName: selectedSource.name,
-            expenseMonth: month,
-            amount: rounded,
-          });
-          if (result.needsConfirm) {
-            const ok = window.confirm(
-              `This source already has ₪${result.existingAmount?.toLocaleString()} for ${month}. Replace it with ₪${rounded.toLocaleString()}?`,
-            );
-            if (!ok) {
-              setSaving(false);
-              return;
-            }
-            result = await createMarketingFinanceExpense({
+        } else if (kind === 'marketing') {
+          if (marketingSubtype === 'management') {
+            if (!selectedFirm) throw new Error('Choose a firm');
+            if (!marketingExpenseTypeId) throw new Error('Marketing expense type is not configured');
+            await updateFinanceExpense({
+              row: editRow,
+              firmId,
+              firmName: selectedFirm.name,
+              amount: rounded,
+              currencyCode: isoCurrency,
+              month,
+              expenseTypeId: marketingExpenseTypeId,
+              expenseTypeLabel: marketingExpenseTypeLabel,
+              notes,
+              includeVat,
+            });
+          } else if (selectedChannel) {
+            await updateFinanceExpense({
+              row: editRow,
+              amount: rounded,
+              month,
+              channelId: selectedChannel.id,
+              channelName: selectedChannel.label,
+              includeVat,
+            });
+          } else if (selectedSource) {
+            await updateFinanceExpense({
+              row: editRow,
+              amount: rounded,
+              month,
               leadSourceId: selectedSource.id,
               leadSourceName: selectedSource.name,
-              expenseMonth: month,
-              amount: rounded,
-              confirmUpdate: true,
+              includeVat,
             });
-            toast.success('Marketing expense updated');
           } else {
-            toast.success('Marketing expense added');
+            throw new Error('Choose a channel');
           }
-          entryId = result.entryId;
+        } else {
+          throw new Error('Choose an expense type');
         }
+        await updateFinanceExpenseRecurrenceMeta({
+          row: editRow,
+          dueDate: recurrenceActive ? recurrenceDue : null,
+          frequency: recurrenceActive ? effectiveFrequency : null,
+          mode: recurrenceActive ? recurrenceMode : null,
+        });
+        toast.success('Expense updated');
       } else {
-        throw new Error('Choose an expense type');
+        const occurrenceDates = recurrenceActive
+          ? buildFinanceExpenseRecurrenceDates({
+              dueDate: recurrenceDue,
+              frequency: effectiveFrequency,
+              mode: recurrenceMode,
+              kind,
+            })
+          : [usesMonth ? `${month}-01` : expenseDate || localDateIso()];
+        const destinations: Array<{
+          destinationId: string;
+          dueDate: string;
+          expenseDate: string;
+        }> = [];
+        let skipped = 0;
+        for (let i = 0; i < occurrenceDates.length; i += 1) {
+          const occDate = occurrenceDates[i];
+          const occMonth = occDate.slice(0, 7);
+          const occDue = recurrenceActive
+            ? shiftFinanceExpenseDueDate(recurrenceDue, i, effectiveFrequency)
+            : occDate;
+          const result = await createOnce(occDate, occMonth, {
+            allowConfirmPrompt: occurrenceDates.length === 1,
+            occurrenceDueDate: occDue,
+          });
+          if (result.skipped || (result.needsConfirm && !result.updated)) {
+            skipped += 1;
+            continue;
+          }
+          destinations.push({
+            destinationId: result.destinationId,
+            dueDate: occDue,
+            expenseDate: occDate,
+          });
+          if (!entryId && result.entryId) entryId = result.entryId;
+        }
+        if (!destinations.length) {
+          throw new Error(
+            skipped
+              ? 'Nothing was created — those periods already have expenses'
+              : 'Failed to create expense',
+          );
+        }
+        if (recurrenceActive) {
+          await stampFinanceExpenseRecurrence({
+            kind: kind === 'marketing' && marketingSubtype === 'management' ? 'other_firm' : kind,
+            destinations,
+            frequency: effectiveFrequency,
+            mode: recurrenceMode,
+          });
+          createToast =
+            destinations.length === 1
+              ? 'Recurring expense added'
+              : `Added ${destinations.length} recurring expenses${
+                  skipped ? ` (${skipped} skipped)` : ''
+                }`;
+        } else {
+          createToast = 'Expense added';
+        }
+        if (createToast) toast.success(createToast);
       }
 
       if (pendingDocs.length && !isLeadSplit) {
@@ -1147,7 +1437,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
           entryId = await ensureFinanceExpenseRegistry(editRow);
         }
         if (!entryId) {
-          toast.error('Expense saved, but documents could not be attached. Run the finance expense documents SQL.');
+          toast.error(
+            'Expense saved, but documents could not be attached. Run the finance expense documents SQL.',
+          );
         } else {
           const uploaded = await uploadFinanceExpenseDocuments(
             entryId,
@@ -1248,6 +1540,12 @@ const AddExpenseDrawer: React.FC<Props> = ({
                       onClick={() => {
                         setKind(k);
                         setKindPickerOpen(false);
+                        if (k === 'marketing') {
+                          setMarketingSubtype('media');
+                          setChannelId('');
+                          setSourceId('');
+                          setSourceSearch('');
+                        }
                       }}
                       onKeyDown={(e) => moveKindFocus(e, index)}
                       className={`group relative flex items-center gap-2.5 rounded-xl border p-2.5 text-left outline-none transition focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-60 ${
@@ -1496,6 +1794,51 @@ const AddExpenseDrawer: React.FC<Props> = ({
             </>
           ) : null}
 
+          {kind === 'marketing' ? (
+            <FinanceOutlinedField label="Marketing type">
+              <div
+                role="group"
+                aria-label="Media or management expense"
+                className="inline-flex w-full rounded-full bg-slate-100/90 p-1"
+              >
+                <button
+                  type="button"
+                  disabled={saving || Boolean(editRow)}
+                  onClick={() => {
+                    setMarketingSubtype('media');
+                    setFirmId('');
+                    setFirmSearch('');
+                    setFirmListOpen(false);
+                  }}
+                  className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
+                    marketingSubtype === 'media'
+                      ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                      : 'font-medium text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Media expense
+                </button>
+                <button
+                  type="button"
+                  disabled={saving || Boolean(editRow)}
+                  onClick={() => {
+                    setMarketingSubtype('management');
+                    setChannelId('');
+                    setSourceId('');
+                    setSourceSearch('');
+                  }}
+                  className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
+                    marketingSubtype === 'management'
+                      ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                      : 'font-medium text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Management expense
+                </button>
+              </div>
+            </FinanceOutlinedField>
+          ) : null}
+
           {needsFirm ? (
             <FinanceOutlinedField label={kind === 'office' ? 'Firm / vendor' : 'Firm'}>
               {selectedFirm && !firmListOpen ? (
@@ -1627,17 +1970,90 @@ const AddExpenseDrawer: React.FC<Props> = ({
           {kind === 'office' ? (
             <>
               <FinanceOutlinedField label="Office category">
-                <select
-                  className={FINANCE_OUTLINED_SELECT}
-                  value={officeTypeId}
-                  onChange={(e) => setOfficeTypeId(e.target.value)}
-                >
-                  {leadTypes.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.label}
-                    </option>
-                  ))}
-                </select>
+                {addingOfficeCategory ? (
+                  <div className="space-y-2">
+                    <input
+                      className={FINANCE_OUTLINED_CONTROL}
+                      placeholder="e.g. Cleaning services"
+                      value={newOfficeCategoryLabel}
+                      onChange={(e) => setNewOfficeCategoryLabel(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setAddingOfficeCategory(false);
+                          setNewOfficeCategoryLabel('');
+                          return;
+                        }
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          if (!creatingOfficeCategory) void handleCreateOfficeCategory();
+                        }
+                      }}
+                      disabled={saving || editLoading || creatingOfficeCategory}
+                      autoFocus
+                    />
+                    <div className="flex items-center gap-2 px-1">
+                      <button
+                        type="button"
+                        className="inline-flex h-9 items-center justify-center gap-1.5 rounded-full bg-[#391BC8] px-4 text-sm font-semibold text-white transition hover:bg-[#2f16aa] disabled:opacity-50"
+                        onClick={() => void handleCreateOfficeCategory()}
+                        disabled={
+                          saving ||
+                          editLoading ||
+                          creatingOfficeCategory ||
+                          !newOfficeCategoryLabel.trim()
+                        }
+                      >
+                        {creatingOfficeCategory ? (
+                          <span className="loading loading-spinner loading-xs" />
+                        ) : (
+                          <PlusIcon className="h-4 w-4" />
+                        )}
+                        Save category
+                      </button>
+                      <button
+                        type="button"
+                        className="inline-flex h-9 items-center justify-center rounded-full px-3 text-sm font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                        onClick={() => {
+                          setAddingOfficeCategory(false);
+                          setNewOfficeCategoryLabel('');
+                        }}
+                        disabled={creatingOfficeCategory}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <select
+                      className={FINANCE_OUTLINED_SELECT}
+                      value={officeTypeId}
+                      onChange={(e) => setOfficeTypeId(e.target.value)}
+                      disabled={saving || editLoading}
+                    >
+                      {leadTypes.length === 0 ? (
+                        <option value="">No categories yet</option>
+                      ) : null}
+                      {leadTypes.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1.5 px-1 text-sm font-medium text-[#391BC8] transition hover:text-[#2f16aa]"
+                      onClick={() => {
+                        setAddingOfficeCategory(true);
+                        setNewOfficeCategoryLabel('');
+                      }}
+                      disabled={saving || editLoading}
+                    >
+                      <PlusIcon className="h-4 w-4" />
+                      Add office category
+                    </button>
+                  </div>
+                )}
               </FinanceOutlinedField>
               <FinanceOutlinedField label="Paid">
                 <div className="flex items-center justify-between gap-3 px-1 py-1.5">
@@ -1688,30 +2104,51 @@ const AddExpenseDrawer: React.FC<Props> = ({
             </>
           ) : null}
 
-          {kind === 'marketing' ? (
-            <FinanceOutlinedField label="Lead source">
-              <div className="relative mb-1">
-                <MagnifyingGlassIcon className="pointer-events-none absolute left-1 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                <input
-                  className={`${FINANCE_OUTLINED_CONTROL} pl-7`}
-                  placeholder="Search sources"
-                  value={sourceSearch}
-                  onChange={(e) => setSourceSearch(e.target.value)}
-                />
-              </div>
-              <select
-                className={FINANCE_OUTLINED_SELECT}
-                value={sourceId}
-                onChange={(e) => setSourceId(e.target.value)}
-              >
-                <option value="">Select source</option>
-                {filteredSources.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </FinanceOutlinedField>
+          {isMarketingMedia ? (
+            channelId || !sourceId ? (
+              <FinanceOutlinedField label="Channel">
+                <select
+                  className={FINANCE_OUTLINED_SELECT}
+                  value={channelId}
+                  onChange={(e) => {
+                    setChannelId(e.target.value);
+                    setSourceId('');
+                    setSourceSearch('');
+                  }}
+                >
+                  <option value="">Select channel</option>
+                  {channels.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </FinanceOutlinedField>
+            ) : (
+              <FinanceOutlinedField label="Lead source">
+                <div className="relative mb-1">
+                  <MagnifyingGlassIcon className="pointer-events-none absolute left-1 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                  <input
+                    className={`${FINANCE_OUTLINED_CONTROL} pl-7`}
+                    placeholder="Search sources"
+                    value={sourceSearch}
+                    onChange={(e) => setSourceSearch(e.target.value)}
+                  />
+                </div>
+                <select
+                  className={FINANCE_OUTLINED_SELECT}
+                  value={sourceId}
+                  onChange={(e) => setSourceId(e.target.value)}
+                >
+                  <option value="">Select source</option>
+                  {filteredSources.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </FinanceOutlinedField>
+            )
           ) : null}
 
           {kind === 'rent' ? (
@@ -1779,17 +2216,19 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   </p>
                 ) : null}
               </FinanceOutlinedField>
-              <FinanceOutlinedField label="Due date">
-                <input
-                  type="date"
-                  className={FINANCE_OUTLINED_CONTROL}
-                  value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
-                />
-                <p className="mt-1 px-1 text-xs text-slate-500">
-                  Leave empty to treat the repayment as due at the end of the month.
-                </p>
-              </FinanceOutlinedField>
+              {!recurring ? (
+                <FinanceOutlinedField label="Due date">
+                  <input
+                    type="date"
+                    className={FINANCE_OUTLINED_CONTROL}
+                    value={dueDate}
+                    onChange={(e) => setDueDate(e.target.value)}
+                  />
+                  <p className="mt-1 px-1 text-xs text-slate-500">
+                    Leave empty to treat the repayment as due at the end of the month.
+                  </p>
+                </FinanceOutlinedField>
+              ) : null}
             </>
           ) : null}
 
@@ -1882,64 +2321,221 @@ const AddExpenseDrawer: React.FC<Props> = ({
             </FinanceOutlinedField>
           </div>
 
-          {kind === 'lead' || kind === 'office' ? (
-            <FinanceOutlinedField label="VAT">
-              <div
-                role="group"
-                aria-label="VAT"
-                className="inline-flex w-full rounded-full bg-slate-100/90 p-1"
+          <FinanceOutlinedField label="VAT">
+            <div
+              role="group"
+              aria-label="VAT"
+              className="inline-flex w-full rounded-full bg-slate-100/90 p-1"
+            >
+              <button
+                type="button"
+                disabled={saving || editLoading}
+                onClick={() => setIncludeVat(false)}
+                className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
+                  !includeVat
+                    ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                    : 'font-medium text-slate-500 hover:text-slate-700'
+                }`}
               >
-                <button
-                  type="button"
-                  disabled={saving || editLoading}
-                  onClick={() => setIncludeVat(false)}
-                  className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
-                    !includeVat
-                      ? 'bg-white font-semibold text-slate-900 shadow-sm'
-                      : 'font-medium text-slate-500 hover:text-slate-700'
-                  }`}
-                >
-                  Without VAT
-                </button>
-                <button
-                  type="button"
-                  disabled={saving || editLoading}
-                  onClick={() => setIncludeVat(true)}
-                  className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
-                    includeVat
-                      ? 'bg-white font-semibold text-slate-900 shadow-sm'
-                      : 'font-medium text-slate-500 hover:text-slate-700'
-                  }`}
-                >
-                  With VAT
-                </button>
-              </div>
-              {includeVat && Number(amount) > 0 ? (
-                <p className="mt-1.5 px-1 text-xs text-slate-500">
-                  VAT incl.{' '}
-                  <span className="font-semibold text-slate-700">
-                    {leadExpenseGrossAmount({
-                      amount: Number(amount) || 0,
-                      include_vat: true,
-                      expense_date: expenseDate,
-                    }).toLocaleString(undefined, {
-                      minimumFractionDigits: 0,
-                      maximumFractionDigits: 2,
-                    })}
+                Without VAT
+              </button>
+              <button
+                type="button"
+                disabled={saving || editLoading}
+                onClick={() => setIncludeVat(true)}
+                className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
+                  includeVat
+                    ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                    : 'font-medium text-slate-500 hover:text-slate-700'
+                }`}
+              >
+                With VAT
+              </button>
+            </div>
+            {includeVat && Number(amount) > 0 ? (
+              <p className="mt-1.5 px-1 text-xs text-slate-500">
+                VAT incl.{' '}
+                <span className="font-semibold text-slate-700">
+                  {leadExpenseGrossAmount({
+                    amount: Number(amount) || 0,
+                    include_vat: true,
+                    expense_date: usesMonth ? `${month}-01` : expenseDate,
+                  }).toLocaleString(undefined, {
+                    minimumFractionDigits: 0,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+              </p>
+            ) : null}
+          </FinanceOutlinedField>
+
+          {!isLeadSplit ? (
+            <>
+              <FinanceOutlinedField label="Recurring">
+                <div className="flex items-center justify-between gap-3 px-1 py-1.5">
+                  <span
+                    className={`text-sm ${recurring ? 'font-semibold text-slate-800' : 'text-slate-400'}`}
+                  >
+                    {recurring ? 'Recurring' : 'One-time'}
                   </span>
-                </p>
+                  <input
+                    type="checkbox"
+                    className="toggle toggle-primary toggle-md"
+                    checked={recurring}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setRecurring(next);
+                      if (next && !dueDate) setDueDate(usesMonth ? `${month}-01` : expenseDate || localDateIso());
+                    }}
+                    disabled={saving || editLoading}
+                    aria-label="Recurring expense"
+                  />
+                </div>
+              </FinanceOutlinedField>
+              {recurring ? (
+                <>
+                  <FinanceOutlinedField label="Frequency">
+                    <div
+                      role="group"
+                      aria-label="Frequency"
+                      className="inline-flex w-full rounded-full bg-slate-100/90 p-1"
+                    >
+                      {(
+                        [
+                          ...(financeExpenseKindSupportsWeeklyRecurrence(kind)
+                            ? (['weekly'] as const)
+                            : []),
+                          'monthly',
+                          'yearly',
+                        ] as FinanceExpenseRecurrenceFrequency[]
+                      ).map((freq) => (
+                        <button
+                          key={freq}
+                          type="button"
+                          disabled={saving || editLoading}
+                          onClick={() => setRecurrenceFrequency(freq)}
+                          className={`flex-1 rounded-full px-3 py-2 text-sm transition ${
+                            recurrenceFrequency === freq
+                              ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                              : 'font-medium text-slate-500 hover:text-slate-700'
+                          }`}
+                        >
+                          {FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL[freq]}
+                        </button>
+                      ))}
+                    </div>
+                    {!financeExpenseKindSupportsWeeklyRecurrence(kind) ? (
+                      <p className="mt-1.5 px-1 text-xs text-slate-500">
+                        Weekly is not available for month-based expense types.
+                      </p>
+                    ) : null}
+                  </FinanceOutlinedField>
+                  <FinanceOutlinedField label="Due date">
+                    <input
+                      type="date"
+                      className={FINANCE_OUTLINED_CONTROL}
+                      value={dueDate}
+                      onChange={(e) => setDueDate(e.target.value)}
+                      disabled={saving || editLoading}
+                    />
+                  </FinanceOutlinedField>
+                  {!editRow ? (
+                    <FinanceOutlinedField label="Save as">
+                      <div
+                        role="group"
+                        aria-label="Save as"
+                        className="inline-flex w-full flex-col gap-1 rounded-2xl bg-slate-100/90 p-1 sm:flex-row"
+                      >
+                        <button
+                          type="button"
+                          disabled={saving || editLoading}
+                          onClick={() => setRecurrenceMode('first_only')}
+                          className={`flex-1 rounded-xl px-3 py-2 text-sm transition ${
+                            recurrenceMode === 'first_only'
+                              ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                              : 'font-medium text-slate-500 hover:text-slate-700'
+                          }`}
+                        >
+                          This expense only
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving || editLoading}
+                          onClick={() => setRecurrenceMode('generate_future')}
+                          className={`flex-1 rounded-xl px-3 py-2 text-sm transition ${
+                            recurrenceMode === 'generate_future'
+                              ? 'bg-white font-semibold text-slate-900 shadow-sm'
+                              : 'font-medium text-slate-500 hover:text-slate-700'
+                          }`}
+                        >
+                          This + future
+                        </button>
+                      </div>
+                      {recurrenceMode === 'generate_future' ? (
+                        <p className="mt-1.5 px-1 text-xs text-slate-500">
+                          Creates{' '}
+                          {FINANCE_EXPENSE_RECURRENCE_HORIZON[
+                            !financeExpenseKindSupportsWeeklyRecurrence(kind) &&
+                            recurrenceFrequency === 'weekly'
+                              ? 'monthly'
+                              : recurrenceFrequency
+                          ]}{' '}
+                          occurrences from the due date
+                          {!financeExpenseKindSupportsWeeklyRecurrence(kind)
+                            ? ' (one per month; existing months are skipped)'
+                            : ''}
+                          .
+                        </p>
+                      ) : (
+                        <p className="mt-1.5 px-1 text-xs text-slate-500">
+                          Saves the first occurrence and remembers the schedule.
+                        </p>
+                      )}
+                    </FinanceOutlinedField>
+                  ) : (
+                    <p className="px-1 text-xs text-slate-500">
+                      Editing updates this occurrence only. Future rows are not regenerated.
+                    </p>
+                  )}
+                </>
               ) : null}
-            </FinanceOutlinedField>
+            </>
           ) : null}
 
           {usesMonth ? (
             <FinanceOutlinedField label="Month">
-              <input
-                type="month"
-                className={FINANCE_OUTLINED_CONTROL}
-                value={month}
-                onChange={(e) => setMonth(e.target.value)}
-              />
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  className={FINANCE_OUTLINED_SELECT}
+                  value={month.slice(5, 7) || String(new Date().getMonth() + 1).padStart(2, '0')}
+                  onChange={(e) => {
+                    const y = month.slice(0, 4) || String(new Date().getFullYear());
+                    setMonth(`${y}-${e.target.value}`);
+                  }}
+                  aria-label="Month"
+                >
+                  {EXPENSE_MONTH_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className={FINANCE_OUTLINED_SELECT}
+                  value={month.slice(0, 4) || String(new Date().getFullYear())}
+                  onChange={(e) => {
+                    const m = month.slice(5, 7) || String(new Date().getMonth() + 1).padStart(2, '0');
+                    setMonth(`${e.target.value}-${m}`);
+                  }}
+                  aria-label="Year"
+                >
+                  {buildExpenseYearOptions(new Date().getFullYear()).map((y) => (
+                    <option key={y} value={y}>
+                      {y}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </FinanceOutlinedField>
           ) : (
             <FinanceOutlinedField label="Date">

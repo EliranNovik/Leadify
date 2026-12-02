@@ -163,6 +163,37 @@ export async function updateFinanceExpensePaid(
   if (error) throw error;
 }
 
+export type FinanceExpenseRecurrenceFrequency = 'weekly' | 'monthly' | 'yearly';
+export type FinanceExpenseRecurrenceMode = 'first_only' | 'generate_future';
+
+/** Kinds keyed by calendar month — weekly recurrence is not offered for these. */
+export const FINANCE_EXPENSE_MONTH_KEYED_KINDS: FinanceExpenseKind[] = [
+  'other_firm',
+  'marketing',
+  'rent',
+  'partner_draws',
+  'loan',
+];
+
+export function financeExpenseKindSupportsWeeklyRecurrence(kind: FinanceExpenseKind): boolean {
+  return !FINANCE_EXPENSE_MONTH_KEYED_KINDS.includes(kind);
+}
+
+export const FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL: Record<
+  FinanceExpenseRecurrenceFrequency,
+  string
+> = {
+  weekly: 'Weekly',
+  monthly: 'Monthly',
+  yearly: 'Yearly',
+};
+
+export const FINANCE_EXPENSE_RECURRENCE_HORIZON: Record<FinanceExpenseRecurrenceFrequency, number> = {
+  weekly: 12,
+  monthly: 12,
+  yearly: 5,
+};
+
 export type FinanceExpenseEntryRow = {
   id: number;
   listKey: string;
@@ -172,7 +203,7 @@ export type FinanceExpenseEntryRow = {
   destination_id: string;
   expense_date: string | null;
   amount: number;
-  /** Lead / office expenses — other kinds stay false. */
+  /** When true, amount is exclusive of VAT and VAT is added for Total NIS. */
   include_vat: boolean;
   /** Office / loan / paid-by-office expenses — other kinds stay false. */
   paid: boolean;
@@ -180,21 +211,28 @@ export type FinanceExpenseEntryRow = {
   payment_method: FinanceExpensePaymentMethod | null;
   currency_code: string | null;
   firm_id: string | null;
+  /** Firm logo when the row is tied to a firm (subcontractor / other firm / office). */
+  firm_image_url: string | null;
   new_lead_id: string | null;
   legacy_lead_id: number | null;
   category_label: string | null;
   vendor_label: string | null;
   lead_number: string | null;
   notes: string | null;
+  /** Due date for this occurrence when recurring (from finance_expense_entries). */
+  due_date: string | null;
+  recurrence_frequency: FinanceExpenseRecurrenceFrequency | null;
+  recurrence_mode: FinanceExpenseRecurrenceMode | null;
+  recurrence_group_id: string | null;
   created_by: string | null;
   created_by_name: string | null;
   created_by_photo: string | null;
   documents: FinanceExpenseDocumentRow[];
 };
 
-/** VAT portion only when the row is marked include_vat (lead / office); otherwise 0. */
+/** VAT portion only when the row is marked include_vat; otherwise 0. */
 export function financeExpenseVatAmount(row: FinanceExpenseEntryRow): number {
-  if ((row.kind !== 'lead' && row.kind !== 'office') || !row.include_vat) return 0;
+  if (!row.include_vat) return 0;
   return leadExpenseVatAmount({
     amount: row.amount,
     include_vat: row.include_vat,
@@ -202,9 +240,9 @@ export function financeExpenseVatAmount(row: FinanceExpenseEntryRow): number {
   });
 }
 
-/** Amount + VAT when the row is marked include_vat (lead / office); otherwise the stored amount. */
+/** Amount + VAT when the row is marked include_vat; otherwise the stored amount. */
 export function financeExpenseAmountInclVat(row: FinanceExpenseEntryRow): number {
-  if ((row.kind !== 'lead' && row.kind !== 'office') || !row.include_vat) {
+  if (!row.include_vat) {
     return Number(row.amount) || 0;
   }
   return leadExpenseGrossAmount({
@@ -303,9 +341,13 @@ async function upsertRegistry(row: {
   categoryLabel?: string | null;
   vendorLabel?: string | null;
   notes?: string | null;
+  dueDate?: string | null;
+  recurrenceFrequency?: FinanceExpenseRecurrenceFrequency | null;
+  recurrenceMode?: FinanceExpenseRecurrenceMode | null;
+  recurrenceGroupId?: string | null;
 }): Promise<number | null> {
   const createdBy = await currentAuthUserId();
-  const payload = {
+  const payload: Record<string, unknown> = {
     kind: row.kind,
     destination_table: KIND_TABLE[row.kind],
     destination_id: String(row.destinationId),
@@ -321,6 +363,14 @@ async function upsertRegistry(row: {
     created_by: createdBy,
     updated_at: new Date().toISOString(),
   };
+  if (row.dueDate !== undefined) payload.due_date = row.dueDate || null;
+  if (row.recurrenceFrequency !== undefined) {
+    payload.recurrence_frequency = row.recurrenceFrequency || null;
+  }
+  if (row.recurrenceMode !== undefined) payload.recurrence_mode = row.recurrenceMode || null;
+  if (row.recurrenceGroupId !== undefined) {
+    payload.recurrence_group_id = row.recurrenceGroupId || null;
+  }
 
   const { data, error } = await supabase
     .from('finance_expense_entries')
@@ -332,6 +382,257 @@ async function upsertRegistry(row: {
     return null;
   }
   return data?.id != null ? Number(data.id) : null;
+}
+
+function parseIsoDateParts(iso: string): { y: number; m: number; d: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || '').trim());
+  if (!m) return null;
+  return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
+}
+
+function formatIsoDate(y: number, m: number, d: number): string {
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+/** Shift a YYYY-MM-DD by whole weeks / months / years without UTC drift. */
+export function shiftFinanceExpenseDueDate(
+  isoDate: string,
+  steps: number,
+  frequency: FinanceExpenseRecurrenceFrequency,
+): string {
+  const parts = parseIsoDateParts(isoDate);
+  if (!parts) return isoDate;
+  if (frequency === 'weekly') {
+    const utc = new Date(Date.UTC(parts.y, parts.m - 1, parts.d));
+    utc.setUTCDate(utc.getUTCDate() + steps * 7);
+    return formatIsoDate(utc.getUTCFullYear(), utc.getUTCMonth() + 1, utc.getUTCDate());
+  }
+  if (frequency === 'yearly') {
+    const targetYear = parts.y + steps;
+    const dim = new Date(Date.UTC(targetYear, parts.m, 0)).getUTCDate();
+    return formatIsoDate(targetYear, parts.m, Math.min(parts.d, dim));
+  }
+  const totalMonths = parts.y * 12 + (parts.m - 1) + steps;
+  const y = Math.floor(totalMonths / 12);
+  const m = (totalMonths % 12) + 1;
+  const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return formatIsoDate(y, m, Math.min(parts.d, dim));
+}
+
+/** Next calendar month bounds (local), e.g. for the future-payments summary. */
+export function nextCalendarMonthRange(from = new Date()): {
+  start: string;
+  end: string;
+  label: string;
+} {
+  const next = new Date(from.getFullYear(), from.getMonth() + 1, 1);
+  const y = next.getFullYear();
+  const m = next.getMonth() + 1;
+  const last = new Date(y, m, 0).getDate();
+  return {
+    start: formatIsoDate(y, m, 1),
+    end: formatIsoDate(y, m, last),
+    label: next.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }),
+  };
+}
+
+/** How many times a series lands inside [rangeStart, rangeEnd] from its first due date. */
+export function countRecurrenceOccurrencesInRange(
+  anchorDueDate: string,
+  frequency: FinanceExpenseRecurrenceFrequency,
+  rangeStart: string,
+  rangeEnd: string,
+): number {
+  const anchor = String(anchorDueDate || '').trim().slice(0, 10);
+  const start = String(rangeStart || '').trim().slice(0, 10);
+  const end = String(rangeEnd || '').trim().slice(0, 10);
+  if (!parseIsoDateParts(anchor) || !start || !end || start > end) return 0;
+  let count = 0;
+  for (let i = 0; i < 600; i += 1) {
+    const next = shiftFinanceExpenseDueDate(anchor, i, frequency);
+    if (next > end) break;
+    if (next >= start) count += 1;
+  }
+  return count;
+}
+
+export type RecurringFinanceExpenseTemplate = {
+  key: string;
+  kind: FinanceExpenseKind;
+  frequency: FinanceExpenseRecurrenceFrequency;
+  anchorDueDate: string;
+  amount: number;
+  currencyCode: string | null;
+};
+
+/**
+ * One row per recurring series (deduped by recurrence_group_id) for projecting future dues.
+ */
+export async function fetchRecurringFinanceExpenseTemplates(): Promise<
+  RecurringFinanceExpenseTemplate[]
+> {
+  const { data, error } = await supabase
+    .from('finance_expense_entries')
+    .select(
+      'id, kind, amount, currency_code, due_date, expense_date, recurrence_frequency, recurrence_group_id',
+    )
+    .not('recurrence_frequency', 'is', null)
+    .limit(2000);
+  if (error) {
+    if (/due_date|recurrence_|schema cache|does not exist/i.test(error.message || '')) {
+      return [];
+    }
+    throw error;
+  }
+
+  const byKey = new Map<string, RecurringFinanceExpenseTemplate>();
+  (data || []).forEach((row: any) => {
+    const frequency = normalizeRecurrenceFrequency(row.recurrence_frequency);
+    if (!frequency) return;
+    const anchor =
+      (row.due_date != null ? String(row.due_date).slice(0, 10) : '') ||
+      (row.expense_date != null ? String(row.expense_date).slice(0, 10) : '');
+    if (!parseIsoDateParts(anchor)) return;
+    const groupId =
+      row.recurrence_group_id != null ? String(row.recurrence_group_id) : `entry:${row.id}`;
+    const existing = byKey.get(groupId);
+    if (existing && existing.anchorDueDate <= anchor) return;
+    byKey.set(groupId, {
+      key: groupId,
+      kind: row.kind as FinanceExpenseKind,
+      frequency,
+      anchorDueDate: anchor,
+      amount: Number(row.amount) || 0,
+      currencyCode: row.currency_code != null ? String(row.currency_code) : null,
+    });
+  });
+  return [...byKey.values()];
+}
+
+/**
+ * Occurrence dates for a recurring save. `first_only` returns just the due date;
+ * `generate_future` returns the full horizon (weekly×12 / monthly×12 / yearly×5).
+ * Month-keyed kinds collapse duplicates to unique YYYY-MM months.
+ */
+export function buildFinanceExpenseRecurrenceDates(input: {
+  dueDate: string;
+  frequency: FinanceExpenseRecurrenceFrequency;
+  mode: FinanceExpenseRecurrenceMode;
+  kind: FinanceExpenseKind;
+}): string[] {
+  const due = String(input.dueDate || '').trim().slice(0, 10);
+  if (!parseIsoDateParts(due)) throw new Error('Choose a valid due date');
+  const count =
+    input.mode === 'generate_future' ? FINANCE_EXPENSE_RECURRENCE_HORIZON[input.frequency] : 1;
+  const dates: string[] = [];
+  const seenMonths = new Set<string>();
+  const monthKeyed = FINANCE_EXPENSE_MONTH_KEYED_KINDS.includes(input.kind);
+  for (let i = 0; i < count; i += 1) {
+    const next = shiftFinanceExpenseDueDate(due, i, input.frequency);
+    if (monthKeyed) {
+      const month = next.slice(0, 7);
+      if (seenMonths.has(month)) continue;
+      seenMonths.add(month);
+      dates.push(`${month}-01`);
+    } else {
+      dates.push(next);
+    }
+  }
+  return dates;
+}
+
+export async function stampFinanceExpenseRecurrence(input: {
+  kind: FinanceExpenseKind;
+  destinations: Array<{ destinationId: string | number; dueDate: string; expenseDate?: string | null }>;
+  frequency: FinanceExpenseRecurrenceFrequency;
+  mode: FinanceExpenseRecurrenceMode;
+  groupId?: string | null;
+}): Promise<string> {
+  const groupId = input.groupId?.trim() || crypto.randomUUID();
+  const table = KIND_TABLE[input.kind];
+  for (const dest of input.destinations) {
+    const destinationId = String(dest.destinationId);
+    const { data: existing } = await supabase
+      .from('finance_expense_entries')
+      .select('id')
+      .eq('destination_table', table)
+      .eq('destination_id', destinationId)
+      .maybeSingle();
+
+    const patch = {
+      due_date: dest.dueDate,
+      recurrence_frequency: input.frequency,
+      recurrence_mode: input.mode,
+      recurrence_group_id: groupId,
+      updated_at: new Date().toISOString(),
+      ...(dest.expenseDate !== undefined ? { expense_date: dest.expenseDate } : {}),
+    };
+
+    if (existing?.id != null) {
+      const { error } = await supabase
+        .from('finance_expense_entries')
+        .update(patch)
+        .eq('id', existing.id);
+      if (error) {
+        console.warn('[financeExpenseCreate] stamp recurrence failed:', error.message || error);
+      }
+      continue;
+    }
+
+    await upsertRegistry({
+      kind: input.kind,
+      destinationId,
+      expenseDate: dest.expenseDate ?? dest.dueDate,
+      amount: 0,
+      currencyCode: null,
+      dueDate: dest.dueDate,
+      recurrenceFrequency: input.frequency,
+      recurrenceMode: input.mode,
+      recurrenceGroupId: groupId,
+    });
+  }
+  return groupId;
+}
+
+export async function updateFinanceExpenseRecurrenceMeta(input: {
+  row: FinanceExpenseEntryRow;
+  dueDate: string | null;
+  frequency: FinanceExpenseRecurrenceFrequency | null;
+  mode: FinanceExpenseRecurrenceMode | null;
+}): Promise<void> {
+  if (!input.row.id || input.row.id <= 0) {
+    await upsertRegistry({
+      kind: input.row.kind,
+      destinationId: input.row.destination_id,
+      expenseDate: input.row.expense_date,
+      amount: input.row.amount,
+      currencyCode: input.row.currency_code,
+      firmId: input.row.firm_id,
+      newLeadId: input.row.new_lead_id,
+      legacyLeadId: input.row.legacy_lead_id,
+      categoryLabel: input.row.category_label,
+      vendorLabel: input.row.vendor_label,
+      notes: input.row.notes,
+      dueDate: input.dueDate,
+      recurrenceFrequency: input.frequency,
+      recurrenceMode: input.mode,
+      recurrenceGroupId: input.frequency ? input.row.recurrence_group_id || crypto.randomUUID() : null,
+    });
+    return;
+  }
+  const { error } = await supabase
+    .from('finance_expense_entries')
+    .update({
+      due_date: input.dueDate,
+      recurrence_frequency: input.frequency,
+      recurrence_mode: input.mode,
+      recurrence_group_id: input.frequency
+        ? input.row.recurrence_group_id || crypto.randomUUID()
+        : null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', input.row.id);
+  if (error) throw error;
 }
 
 export type CreateFinanceExpenseResult = {
@@ -397,6 +698,7 @@ export type CreateSubcontractorFinanceExpenseInput = {
   currencyCode: string | null;
   notes?: string | null;
   expenseDate?: string | null;
+  includeVat?: boolean;
 };
 
 export async function createSubcontractorFinanceExpense(input: CreateSubcontractorFinanceExpenseInput) {
@@ -407,6 +709,7 @@ export async function createSubcontractorFinanceExpense(input: CreateSubcontract
     amount: input.amount,
     currencyId: input.currencyId,
     notes: input.notes,
+    includeVat: input.includeVat,
     createdBy,
   });
   const entryId = await upsertRegistry({
@@ -434,6 +737,7 @@ export type CreateOtherFirmFinanceExpenseInput = {
   expenseTypeId: string;
   expenseTypeLabel: string;
   notes?: string | null;
+  includeVat?: boolean;
 };
 
 export async function createOtherFirmFinanceExpense(input: CreateOtherFirmFinanceExpenseInput) {
@@ -448,6 +752,7 @@ export async function createOtherFirmFinanceExpense(input: CreateOtherFirmFinanc
       currency,
       notes: input.notes?.trim() || null,
       expense_type_id: input.expenseTypeId,
+      include_vat: Boolean(input.includeVat),
     })
     .select('id')
     .single();
@@ -519,10 +824,15 @@ export async function createOfficeFinanceExpense(input: CreateOfficeFinanceExpen
 }
 
 export type CreateMarketingFinanceExpenseInput = {
-  leadSourceId: number;
-  leadSourceName: string;
+  /** Preferred for Finance → Add expense (media). Mutually exclusive with leadSourceId. */
+  channelId?: string | null;
+  channelName?: string | null;
+  /** Legacy Admin path: one row per lead source × month. */
+  leadSourceId?: number | null;
+  leadSourceName?: string | null;
   expenseMonth: string;
   amount: number;
+  includeVat?: boolean;
   confirmUpdate?: boolean;
 };
 
@@ -540,11 +850,43 @@ export async function findMarketingSourceMonthExpense(leadSourceId: number, expe
     : null;
 }
 
+export async function findMarketingChannelMonthExpense(channelId: string, expenseMonth: string) {
+  const expense_month = monthStart(expenseMonth);
+  const { data, error } = await supabase
+    .from('source_media_expense')
+    .select('id, amount')
+    .eq('channel_id', channelId)
+    .eq('expense_month', expense_month)
+    .maybeSingle();
+  if (error) throw error;
+  return data
+    ? { id: Number(data.id), amount: Number(data.amount) || 0, expenseMonth: expense_month }
+    : null;
+}
+
 export async function createMarketingFinanceExpense(input: CreateMarketingFinanceExpenseInput) {
   await assertCanManageRestrictedFinanceExpenses('add marketing expenses');
   const expense_month = monthStart(input.expenseMonth);
-  const existing = await findMarketingSourceMonthExpense(input.leadSourceId, expense_month);
+  const channelId = input.channelId?.trim() || null;
+  const leadSourceId =
+    input.leadSourceId != null && Number.isFinite(Number(input.leadSourceId))
+      ? Number(input.leadSourceId)
+      : null;
+  if (!channelId && leadSourceId == null) {
+    throw new Error('Choose a channel or lead source');
+  }
+  if (channelId && leadSourceId != null) {
+    throw new Error('Choose either a channel or a lead source, not both');
+  }
+  const vendorLabel = channelId
+    ? (input.channelName || '').trim() || 'Channel'
+    : (input.leadSourceName || '').trim() || 'Lead source';
+  const categoryLabel = channelId ? 'Media expense' : 'Source media';
+  const existing = channelId
+    ? await findMarketingChannelMonthExpense(channelId, expense_month)
+    : await findMarketingSourceMonthExpense(leadSourceId as number, expense_month);
   const createdBy = await currentAuthUserId();
+  const includeVat = Boolean(input.includeVat);
 
   if (existing) {
     if (!input.confirmUpdate) {
@@ -558,7 +900,7 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
     }
     const { error } = await supabase
       .from('source_media_expense')
-      .update({ amount: input.amount })
+      .update({ amount: input.amount, include_vat: includeVat })
       .eq('id', existing.id);
     if (error) throw error;
     const entryId = await upsertRegistry({
@@ -567,8 +909,8 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
       expenseDate: expense_month,
       amount: input.amount,
       currencyCode: 'ILS',
-      categoryLabel: 'Source media',
-      vendorLabel: input.leadSourceName,
+      categoryLabel,
+      vendorLabel,
     });
     return { destinationId: String(existing.id), entryId, updated: true, needsConfirm: false };
   }
@@ -576,9 +918,11 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
   const { data, error } = await supabase
     .from('source_media_expense')
     .insert({
-      lead_source_id: input.leadSourceId,
+      lead_source_id: leadSourceId,
+      channel_id: channelId,
       expense_month,
       amount: input.amount,
+      include_vat: includeVat,
       created_by: createdBy,
     })
     .select('id')
@@ -590,8 +934,8 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
     expenseDate: expense_month,
     amount: input.amount,
     currencyCode: 'ILS',
-    categoryLabel: 'Source media',
-    vendorLabel: input.leadSourceName,
+    categoryLabel,
+    vendorLabel,
   });
   return { destinationId: String(data.id), entryId, updated: false, needsConfirm: false };
 }
@@ -601,6 +945,7 @@ export type CreateRentFinanceExpenseInput = {
   officeName: string;
   expenseMonth: string;
   amount: number;
+  includeVat?: boolean;
   confirmUpdate?: boolean;
 };
 
@@ -623,6 +968,7 @@ export async function createRentFinanceExpense(input: CreateRentFinanceExpenseIn
   const expense_month = monthStart(input.expenseMonth);
   const existing = await findRentOfficeMonthExpense(input.officeId, expense_month);
   const createdBy = await currentAuthUserId();
+  const includeVat = Boolean(input.includeVat);
 
   if (existing) {
     if (!input.confirmUpdate) {
@@ -636,7 +982,7 @@ export async function createRentFinanceExpense(input: CreateRentFinanceExpenseIn
     }
     const { error } = await supabase
       .from('office_rent_expense')
-      .update({ amount_nis: input.amount })
+      .update({ amount_nis: input.amount, include_vat: includeVat })
       .eq('id', existing.id);
     if (error) throw error;
     const entryId = await upsertRegistry({
@@ -657,6 +1003,7 @@ export async function createRentFinanceExpense(input: CreateRentFinanceExpenseIn
       office_id: input.officeId,
       expense_month,
       amount_nis: input.amount,
+      include_vat: includeVat,
       created_by: createdBy,
     })
     .select('id')
@@ -679,6 +1026,7 @@ export type CreatePartnerDrawFinanceExpenseInput = {
   employeeName: string;
   expenseMonth: string;
   amount: number;
+  includeVat?: boolean;
   confirmUpdate?: boolean;
 };
 
@@ -701,6 +1049,7 @@ export async function createPartnerDrawFinanceExpense(input: CreatePartnerDrawFi
   const expense_month = monthStart(input.expenseMonth);
   const existing = await findPartnerDrawMonthExpense(input.employeeId, expense_month);
   const createdBy = await currentAuthUserId();
+  const includeVat = Boolean(input.includeVat);
 
   if (existing) {
     if (!input.confirmUpdate) {
@@ -714,7 +1063,7 @@ export async function createPartnerDrawFinanceExpense(input: CreatePartnerDrawFi
     }
     const { error } = await supabase
       .from('partner_draw_expense')
-      .update({ amount_nis: input.amount })
+      .update({ amount_nis: input.amount, include_vat: includeVat })
       .eq('id', existing.id);
     if (error) throw error;
     const entryId = await upsertRegistry({
@@ -735,6 +1084,7 @@ export async function createPartnerDrawFinanceExpense(input: CreatePartnerDrawFi
       employee_id: input.employeeId,
       expense_month,
       amount_nis: input.amount,
+      include_vat: includeVat,
       created_by: createdBy,
     })
     .select('id')
@@ -782,6 +1132,7 @@ export type CreateLoanFinanceExpenseInput = {
   paid?: boolean;
   paymentMethod?: FinanceExpensePaymentMethod | null;
   notes?: string | null;
+  includeVat?: boolean;
   confirmUpdate?: boolean;
 };
 
@@ -808,6 +1159,7 @@ export async function createLoanFinanceExpense(input: CreateLoanFinanceExpenseIn
   const dueDate = input.dueDate?.trim() || null;
   const paid = Boolean(input.paid);
   const paymentMethod = paid ? normalizeFinanceExpensePaymentMethod(input.paymentMethod) : null;
+  const includeVat = Boolean(input.includeVat);
 
   if (existing) {
     if (!input.confirmUpdate) {
@@ -827,6 +1179,7 @@ export async function createLoanFinanceExpense(input: CreateLoanFinanceExpenseIn
         paid,
         payment_method: paymentMethod,
         notes: input.notes?.trim() || null,
+        include_vat: includeVat,
       })
       .eq('id', existing.id);
     if (error) throw error;
@@ -853,6 +1206,7 @@ export async function createLoanFinanceExpense(input: CreateLoanFinanceExpenseIn
       paid,
       payment_method: paymentMethod,
       notes: input.notes?.trim() || null,
+      include_vat: includeVat,
       created_by: createdBy,
     })
     .select('id')
@@ -881,6 +1235,7 @@ export type CreatePaidByOfficeFinanceExpenseInput = {
   description?: string | null;
   paid?: boolean;
   paymentMethod?: FinanceExpensePaymentMethod | null;
+  includeVat?: boolean;
 };
 
 /** A case expense the office covered because the client did not pay. */
@@ -906,6 +1261,7 @@ export async function createPaidByOfficeFinanceExpense(
       description: input.description?.trim() || null,
       paid,
       payment_method: paymentMethod,
+      include_vat: Boolean(input.includeVat),
       created_by: createdBy,
     })
     .select('id')
@@ -1015,10 +1371,14 @@ export type FinanceExpenseEditDetails = {
   paidAt: string | null;
   paymentMethod: FinanceExpensePaymentMethod | null;
   leadSourceId: number | null;
+  channelId: string | null;
   rentOfficeId: number | null;
   employeeId: number | null;
   loanId: string | null;
   dueDate: string | null;
+  recurrenceFrequency: FinanceExpenseRecurrenceFrequency | null;
+  recurrenceMode: FinanceExpenseRecurrenceMode | null;
+  recurrenceGroupId: string | null;
   leadType: 'new' | 'legacy' | null;
   newLeadId: string | null;
   legacyLeadId: number | null;
@@ -1045,10 +1405,14 @@ export async function fetchFinanceExpenseEditDetails(
     paidAt: null,
     paymentMethod: null,
     leadSourceId: null,
+    channelId: null,
     rentOfficeId: null,
     employeeId: null,
     loanId: null,
-    dueDate: null,
+    dueDate: row.due_date,
+    recurrenceFrequency: row.recurrence_frequency,
+    recurrenceMode: row.recurrence_mode,
+    recurrenceGroupId: row.recurrence_group_id,
     leadType: row.legacy_lead_id != null ? 'legacy' : row.new_lead_id ? 'new' : null,
     newLeadId: row.new_lead_id,
     legacyLeadId: row.legacy_lead_id,
@@ -1084,7 +1448,7 @@ export async function fetchFinanceExpenseEditDetails(
   } else if (row.kind === 'subcontractor') {
     const { data, error } = await supabase
       .from('lead_subcontractor_fees')
-      .select('amount, notes, firm_id, currency_id, lead_number, new_lead_id, legacy_lead_id')
+      .select('amount, notes, firm_id, currency_id, include_vat, lead_number, new_lead_id, legacy_lead_id')
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1093,6 +1457,7 @@ export async function fetchFinanceExpenseEditDetails(
       base.notes = data.notes != null ? String(data.notes) : '';
       base.firmId = data.firm_id != null ? String(data.firm_id) : row.firm_id;
       base.currencyId = data.currency_id != null ? Number(data.currency_id) : null;
+      base.includeVat = Boolean(data.include_vat);
       base.newLeadId = data.new_lead_id != null ? String(data.new_lead_id) : row.new_lead_id;
       base.legacyLeadId = data.legacy_lead_id != null ? Number(data.legacy_lead_id) : row.legacy_lead_id;
       base.leadNumber = data.lead_number != null ? String(data.lead_number) : row.lead_number;
@@ -1101,7 +1466,7 @@ export async function fetchFinanceExpenseEditDetails(
   } else if (row.kind === 'other_firm') {
     const { data, error } = await supabase
       .from('firm_management_costs')
-      .select('amount, notes, firm_id, currency, billing_month, expense_type_id')
+      .select('amount, notes, firm_id, currency, billing_month, expense_type_id, include_vat')
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1112,6 +1477,7 @@ export async function fetchFinanceExpenseEditDetails(
       base.currencyCode = data.currency != null ? String(data.currency) : row.currency_code;
       base.month = data.billing_month ? String(data.billing_month).slice(0, 7) : base.month;
       base.expenseTypeId = data.expense_type_id != null ? String(data.expense_type_id) : null;
+      base.includeVat = Boolean(data.include_vat);
     }
   } else if (row.kind === 'office') {
     const { data, error } = await supabase
@@ -1136,7 +1502,7 @@ export async function fetchFinanceExpenseEditDetails(
   } else if (row.kind === 'marketing') {
     const { data, error } = await supabase
       .from('source_media_expense')
-      .select('amount, expense_month, lead_source_id')
+      .select('amount, expense_month, lead_source_id, channel_id, include_vat')
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1144,11 +1510,13 @@ export async function fetchFinanceExpenseEditDetails(
       base.amount = Number(data.amount) || 0;
       base.month = data.expense_month ? String(data.expense_month).slice(0, 7) : base.month;
       base.leadSourceId = data.lead_source_id != null ? Number(data.lead_source_id) : null;
+      base.channelId = data.channel_id != null ? String(data.channel_id) : null;
+      base.includeVat = Boolean(data.include_vat);
     }
   } else if (row.kind === 'rent') {
     const { data, error } = await supabase
       .from('office_rent_expense')
-      .select('amount_nis, expense_month, office_id')
+      .select('amount_nis, expense_month, office_id, include_vat')
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1156,11 +1524,12 @@ export async function fetchFinanceExpenseEditDetails(
       base.amount = Number(data.amount_nis) || 0;
       base.month = data.expense_month ? String(data.expense_month).slice(0, 7) : base.month;
       base.rentOfficeId = data.office_id != null ? Number(data.office_id) : null;
+      base.includeVat = Boolean(data.include_vat);
     }
   } else if (row.kind === 'partner_draws') {
     const { data, error } = await supabase
       .from('partner_draw_expense')
-      .select('amount_nis, expense_month, employee_id')
+      .select('amount_nis, expense_month, employee_id, include_vat')
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1168,11 +1537,12 @@ export async function fetchFinanceExpenseEditDetails(
       base.amount = Number(data.amount_nis) || 0;
       base.month = data.expense_month ? String(data.expense_month).slice(0, 7) : base.month;
       base.employeeId = data.employee_id != null ? Number(data.employee_id) : null;
+      base.includeVat = Boolean(data.include_vat);
     }
   } else if (row.kind === 'loan') {
     const { data, error } = await supabase
       .from('loan_payment_expense')
-      .select('amount_nis, expense_month, loan_id, due_date, paid, payment_method, notes')
+      .select('amount_nis, expense_month, loan_id, due_date, paid, payment_method, notes, include_vat')
       .eq('id', row.destination_id)
       .maybeSingle();
     if (error) throw error;
@@ -1184,12 +1554,13 @@ export async function fetchFinanceExpenseEditDetails(
       base.paid = Boolean(data.paid);
       base.paymentMethod = normalizeFinanceExpensePaymentMethod(data.payment_method);
       base.notes = data.notes != null ? String(data.notes) : base.notes;
+      base.includeVat = Boolean(data.include_vat);
     }
   } else if (row.kind === 'paid_by_office') {
     const { data, error } = await supabase
       .from('paid_by_office_expense')
       .select(
-        'amount, currency, expense_date, description, paid, payment_method, lead_number, new_lead_id, legacy_lead_id',
+        'amount, currency, expense_date, description, paid, payment_method, include_vat, lead_number, new_lead_id, legacy_lead_id',
       )
       .eq('id', row.destination_id)
       .maybeSingle();
@@ -1201,6 +1572,7 @@ export async function fetchFinanceExpenseEditDetails(
       base.notes = data.description != null ? String(data.description) : '';
       base.paid = Boolean(data.paid);
       base.paymentMethod = normalizeFinanceExpensePaymentMethod(data.payment_method);
+      base.includeVat = Boolean(data.include_vat);
       base.newLeadId = data.new_lead_id != null ? String(data.new_lead_id) : row.new_lead_id;
       base.legacyLeadId = data.legacy_lead_id != null ? Number(data.legacy_lead_id) : row.legacy_lead_id;
       base.leadNumber = data.lead_number != null ? String(data.lead_number) : row.lead_number;
@@ -1231,6 +1603,8 @@ export async function updateFinanceExpense(input: {
   paymentMethod?: FinanceExpensePaymentMethod | null;
   leadSourceId?: number | null;
   leadSourceName?: string | null;
+  channelId?: string | null;
+  channelName?: string | null;
   rentOfficeId?: number | null;
   rentOfficeName?: string | null;
   employeeId?: number | null;
@@ -1285,6 +1659,7 @@ export async function updateFinanceExpense(input: {
       amount: input.amount,
       currencyId: input.currencyId ?? null,
       notes: input.notes,
+      includeVat: input.includeVat,
       updatedBy,
     });
     await upsertRegistry({
@@ -1315,6 +1690,7 @@ export async function updateFinanceExpense(input: {
         currency,
         notes: input.notes?.trim() || null,
         expense_type_id: input.expenseTypeId,
+        include_vat: Boolean(input.includeVat),
       })
       .eq('id', row.destination_id);
     if (error) throw error;
@@ -1375,6 +1751,7 @@ export async function updateFinanceExpense(input: {
         office_id: input.rentOfficeId,
         expense_month,
         amount_nis: input.amount,
+        include_vat: Boolean(input.includeVat),
       })
       .eq('id', row.destination_id);
     if (error) throw error;
@@ -1399,6 +1776,7 @@ export async function updateFinanceExpense(input: {
         employee_id: input.employeeId,
         expense_month,
         amount_nis: input.amount,
+        include_vat: Boolean(input.includeVat),
       })
       .eq('id', row.destination_id);
     if (error) throw error;
@@ -1429,6 +1807,7 @@ export async function updateFinanceExpense(input: {
         paid,
         payment_method: paymentMethod,
         notes: input.notes?.trim() || null,
+        include_vat: Boolean(input.includeVat),
       })
       .eq('id', row.destination_id);
     if (error) throw error;
@@ -1464,6 +1843,7 @@ export async function updateFinanceExpense(input: {
         description: input.notes?.trim() || null,
         paid,
         payment_method: paymentMethod,
+        include_vat: Boolean(input.includeVat),
       })
       .eq('id', row.destination_id);
     if (error) throw error;
@@ -1483,14 +1863,30 @@ export async function updateFinanceExpense(input: {
   }
   if (row.kind !== 'marketing') throw new Error('Unsupported expense type');
   await assertCanManageRestrictedFinanceExpenses('edit marketing expenses');
-  if (!input.leadSourceId) throw new Error('Choose a lead source');
   const expense_month = monthStart(input.month || '');
+  const channelId = input.channelId?.trim() || null;
+  const leadSourceId =
+    input.leadSourceId != null && Number.isFinite(Number(input.leadSourceId))
+      ? Number(input.leadSourceId)
+      : null;
+  if (!channelId && leadSourceId == null) {
+    throw new Error('Choose a channel or lead source');
+  }
+  if (channelId && leadSourceId != null) {
+    throw new Error('Choose either a channel or a lead source, not both');
+  }
+  const vendorLabel = channelId
+    ? (input.channelName || '').trim() || 'Channel'
+    : (input.leadSourceName || '').trim() || 'Lead source';
+  const categoryLabel = channelId ? 'Media expense' : 'Source media';
   const { error } = await supabase
     .from('source_media_expense')
     .update({
-      lead_source_id: input.leadSourceId,
+      lead_source_id: leadSourceId,
+      channel_id: channelId,
       expense_month,
       amount: input.amount,
+      include_vat: Boolean(input.includeVat),
     })
     .eq('id', row.destination_id);
   if (error) throw error;
@@ -1500,8 +1896,8 @@ export async function updateFinanceExpense(input: {
     expenseDate: expense_month,
     amount: input.amount,
     currencyCode: 'ILS',
-    categoryLabel: 'Source media',
-    vendorLabel: input.leadSourceName,
+    categoryLabel,
+    vendorLabel,
   });
 }
 
@@ -1593,7 +1989,21 @@ function isoFromCurrencyJoin(value: unknown): string | null {
   return name || null;
 }
 
-function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey' | 'created_by_name' | 'created_by_photo' | 'lead_number' | 'include_vat' | 'paid' | 'payment_method'> & {
+function normalizeRecurrenceFrequency(
+  value: unknown,
+): FinanceExpenseRecurrenceFrequency | null {
+  const v = String(value || '').trim();
+  if (v === 'weekly' || v === 'monthly' || v === 'yearly') return v;
+  return null;
+}
+
+function normalizeRecurrenceMode(value: unknown): FinanceExpenseRecurrenceMode | null {
+  const v = String(value || '').trim();
+  if (v === 'first_only' || v === 'generate_future') return v;
+  return null;
+}
+
+function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey' | 'created_by_name' | 'created_by_photo' | 'lead_number' | 'include_vat' | 'paid' | 'payment_method' | 'firm_image_url' | 'due_date' | 'recurrence_frequency' | 'recurrence_mode' | 'recurrence_group_id'> & {
   listKey?: string;
   created_by_name?: string | null;
   created_by_photo?: string | null;
@@ -1602,16 +2012,30 @@ function emptyEntry(partial: Omit<FinanceExpenseEntryRow, 'documents' | 'listKey
   include_vat?: boolean;
   paid?: boolean;
   payment_method?: FinanceExpensePaymentMethod | null;
+  firm_image_url?: string | null;
+  due_date?: string | null;
+  recurrence_frequency?: FinanceExpenseRecurrenceFrequency | null;
+  recurrence_mode?: FinanceExpenseRecurrenceMode | null;
+  recurrence_group_id?: string | null;
 }): FinanceExpenseEntryRow {
   const leadNumber = partial.lead_number != null ? String(partial.lead_number).trim() : '';
   const paid = Boolean(partial.paid);
+  const firmImage = partial.firm_image_url != null ? String(partial.firm_image_url).trim() : '';
+  const due = partial.due_date != null ? String(partial.due_date).trim().slice(0, 10) : '';
   return {
     ...partial,
     listKey: partial.listKey || `${partial.kind}:${partial.destination_id}`,
     lead_number: leadNumber || null,
+    firm_image_url: firmImage || null,
     include_vat: Boolean(partial.include_vat),
     paid,
     payment_method: paid ? normalizeFinanceExpensePaymentMethod(partial.payment_method) : null,
+    due_date: due || null,
+    recurrence_frequency: normalizeRecurrenceFrequency(partial.recurrence_frequency),
+    recurrence_mode: normalizeRecurrenceMode(partial.recurrence_mode),
+    recurrence_group_id: partial.recurrence_group_id
+      ? String(partial.recurrence_group_id)
+      : null,
     created_by_name: partial.created_by_name ?? null,
     created_by_photo: partial.created_by_photo ?? null,
     documents: partial.documents || [],
@@ -1769,7 +2193,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('lead_subcontractor_fees')
           .select(
-            'id, created_at, created_by, amount, notes, lead_number, new_lead_id, legacy_lead_id, firm_id, firms:firm_id ( name ), accounting_currencies:currency_id ( name, iso_code )',
+            'id, created_at, created_by, amount, include_vat, notes, lead_number, new_lead_id, legacy_lead_id, firm_id, firms:firm_id ( name, profile_image_url ), accounting_currencies:currency_id ( name, iso_code )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1785,8 +2209,10 @@ export async function fetchFinanceExpenseEntries(
             destination_id: String(row.id),
             expense_date: localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
+            include_vat: Boolean(row.include_vat),
             currency_code: isoFromCurrencyJoin(row.accounting_currencies),
             firm_id: row.firm_id != null ? String(row.firm_id) : null,
+            firm_image_url: joinLabel(row.firms, 'profile_image_url'),
             new_lead_id: row.new_lead_id != null ? String(row.new_lead_id) : null,
             legacy_lead_id: row.legacy_lead_id != null ? Number(row.legacy_lead_id) : null,
             category_label: 'Subcontractor fee',
@@ -1806,7 +2232,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('firm_management_costs')
           .select(
-            'id, created_at, amount, currency, notes, billing_month, firm_id, firms:firm_id ( name ), expense_types:expense_type_id ( label )',
+            'id, created_at, amount, currency, notes, billing_month, include_vat, firm_id, firms:firm_id ( name, profile_image_url ), expense_types:expense_type_id ( label )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1825,8 +2251,10 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.billing_month).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
+            include_vat: Boolean(row.include_vat),
             currency_code: row.currency != null ? String(row.currency) : 'ILS',
             firm_id: row.firm_id != null ? String(row.firm_id) : null,
+            firm_image_url: joinLabel(row.firms, 'profile_image_url'),
             new_lead_id: null,
             legacy_lead_id: null,
             category_label: joinLabel(row.expense_types, 'label'),
@@ -1845,7 +2273,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('office_expenses')
           .select(
-            'id, created_at, created_by, amount, include_vat, currency, description, paid, paid_at, payment_method, firm_id, firms:firm_id ( name ), lead_expense_types:expense_type_id ( label )',
+            'id, created_at, created_by, amount, include_vat, currency, description, paid, paid_at, payment_method, firm_id, firms:firm_id ( name, profile_image_url ), lead_expense_types:expense_type_id ( label )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1869,6 +2297,7 @@ export async function fetchFinanceExpenseEntries(
             payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: row.currency != null ? String(row.currency) : 'ILS',
             firm_id: row.firm_id != null ? String(row.firm_id) : null,
+            firm_image_url: joinLabel(row.firms, 'profile_image_url'),
             new_lead_id: null,
             legacy_lead_id: null,
             category_label: joinLabel(row.lead_expense_types, 'label'),
@@ -1887,7 +2316,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('source_media_expense')
           .select(
-            'id, created_at, created_by, amount, expense_month, lead_source_id, misc_leadsource:lead_source_id ( name )',
+            'id, created_at, created_by, amount, include_vat, expense_month, lead_source_id, channel_id, misc_leadsource:lead_source_id ( name ), channels:channel_id ( label )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1895,8 +2324,11 @@ export async function fetchFinanceExpenseEntries(
         if (orExpr) q = q.or(orExpr);
         const { data, error } = await q;
         if (error) throw error;
-        return (data || []).map((row: any) =>
-          emptyEntry({
+        return (data || []).map((row: any) => {
+          const channelLabel = joinLabel(row.channels, 'label');
+          const sourceLabel = joinLabel(row.misc_leadsource, 'name');
+          const isChannel = row.channel_id != null;
+          return emptyEntry({
             id: Number(row.id),
             created_at: String(row.created_at),
             kind: 'marketing',
@@ -1906,16 +2338,17 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_month).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
+            include_vat: Boolean(row.include_vat),
             currency_code: 'ILS',
             firm_id: null,
             new_lead_id: null,
             legacy_lead_id: null,
-            category_label: 'Source media',
-            vendor_label: joinLabel(row.misc_leadsource, 'name'),
+            category_label: isChannel ? 'Media expense' : 'Source media',
+            vendor_label: channelLabel || sourceLabel,
             notes: null,
             created_by: row.created_by != null ? String(row.created_by) : null,
-          }),
-        );
+          });
+        });
       }),
     );
   }
@@ -1926,7 +2359,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('office_rent_expense')
           .select(
-            'id, created_at, created_by, amount_nis, expense_month, office_id, rent_offices:office_id ( name )',
+            'id, created_at, created_by, amount_nis, include_vat, expense_month, office_id, rent_offices:office_id ( name )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1945,6 +2378,7 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_month).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount_nis) || 0,
+            include_vat: Boolean(row.include_vat),
             currency_code: 'ILS',
             firm_id: null,
             new_lead_id: null,
@@ -1965,7 +2399,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('partner_draw_expense')
           .select(
-            'id, created_at, created_by, amount_nis, expense_month, employee_id, tenants_employee:employee_id ( display_name )',
+            'id, created_at, created_by, amount_nis, include_vat, expense_month, employee_id, tenants_employee:employee_id ( display_name )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -1984,6 +2418,7 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_month).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount_nis) || 0,
+            include_vat: Boolean(row.include_vat),
             currency_code: 'ILS',
             firm_id: null,
             new_lead_id: null,
@@ -2004,7 +2439,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('loan_payment_expense')
           .select(
-            'id, created_at, created_by, amount_nis, expense_month, notes, paid, payment_method, loan_id, loans:loan_id ( lender )',
+            'id, created_at, created_by, amount_nis, include_vat, expense_month, notes, paid, payment_method, loan_id, loans:loan_id ( lender )',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -2023,6 +2458,7 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_month).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount_nis) || 0,
+            include_vat: Boolean(row.include_vat),
             paid: Boolean(row.paid),
             payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: 'ILS',
@@ -2045,7 +2481,7 @@ export async function fetchFinanceExpenseEntries(
         let q = supabase
           .from('paid_by_office_expense')
           .select(
-            'id, created_at, created_by, amount, currency, expense_date, description, paid, payment_method, lead_number, new_lead_id, legacy_lead_id',
+            'id, created_at, created_by, amount, currency, expense_date, description, paid, payment_method, include_vat, lead_number, new_lead_id, legacy_lead_id',
           )
           .order('created_at', { ascending: false })
           .limit(300);
@@ -2064,6 +2500,7 @@ export async function fetchFinanceExpenseEntries(
               ? String(row.expense_date).slice(0, 10)
               : localYmdFromTimestamp(row.created_at),
             amount: Number(row.amount) || 0,
+            include_vat: Boolean(row.include_vat),
             paid: Boolean(row.paid),
             payment_method: normalizeFinanceExpensePaymentMethod(row.payment_method),
             currency_code: row.currency != null ? String(row.currency) : 'ILS',
@@ -2087,16 +2524,26 @@ export async function fetchFinanceExpenseEntries(
     merged.set(row.listKey, row);
   });
 
-  const registrySelect =
+  const registrySelectBase =
     'id, created_at, kind, destination_table, destination_id, expense_date, amount, currency_code, firm_id, new_lead_id, legacy_lead_id, category_label, vendor_label, notes, created_by';
+  const registrySelectWithRecurrence = `${registrySelectBase}, due_date, recurrence_frequency, recurrence_mode, recurrence_group_id`;
   let registryRows: any[] = [];
+  let registrySelect = registrySelectWithRecurrence;
   try {
     let registryQuery = supabase.from('finance_expense_entries').select(registrySelect).limit(400);
     const registryOr = dateOrCreated('expense_date');
     if (registryOr) registryQuery = registryQuery.or(registryOr);
     if (kindFilter) registryQuery = registryQuery.eq('kind', kindFilter);
     if (filters.hidePartnerDraws) registryQuery = registryQuery.neq('kind', 'partner_draws');
-    const { data, error } = await registryQuery;
+    let { data, error } = await registryQuery;
+    if (error && /due_date|recurrence_/i.test(error.message || '')) {
+      registrySelect = registrySelectBase;
+      registryQuery = supabase.from('finance_expense_entries').select(registrySelect).limit(400);
+      if (registryOr) registryQuery = registryQuery.or(registryOr);
+      if (kindFilter) registryQuery = registryQuery.eq('kind', kindFilter);
+      if (filters.hidePartnerDraws) registryQuery = registryQuery.neq('kind', 'partner_draws');
+      ({ data, error } = await registryQuery);
+    }
     if (error && !/schema cache|does not exist|relation/i.test(error.message || '')) {
       throw error;
     }
@@ -2104,7 +2551,10 @@ export async function fetchFinanceExpenseEntries(
 
     const destIds = [...merged.values()].map((r) => r.destination_id).filter(Boolean).slice(0, 200);
     if (destIds.length) {
-      let extraQuery = supabase.from('finance_expense_entries').select(registrySelect).in('destination_id', destIds);
+      let extraQuery = supabase
+        .from('finance_expense_entries')
+        .select(registrySelect)
+        .in('destination_id', destIds);
       if (kindFilter) extraQuery = extraQuery.eq('kind', kindFilter);
       if (filters.hidePartnerDraws) extraQuery = extraQuery.neq('kind', 'partner_draws');
       const extra = await extraQuery;
@@ -2121,6 +2571,11 @@ export async function fetchFinanceExpenseEntries(
   (registryRows || []).forEach((row: any) => {
     const listKey = `${row.kind}:${row.destination_id}`;
     const existing = merged.get(listKey);
+    const dueDate = row.due_date != null ? String(row.due_date).slice(0, 10) : null;
+    const recurrenceFrequency = normalizeRecurrenceFrequency(row.recurrence_frequency);
+    const recurrenceMode = normalizeRecurrenceMode(row.recurrence_mode);
+    const recurrenceGroupId =
+      row.recurrence_group_id != null ? String(row.recurrence_group_id) : null;
     if (existing) {
       merged.set(listKey, {
         ...existing,
@@ -2129,6 +2584,10 @@ export async function fetchFinanceExpenseEntries(
         vendor_label: existing.vendor_label || (row.vendor_label != null ? String(row.vendor_label) : null),
         lead_number: existing.lead_number,
         category_label: existing.category_label || (row.category_label != null ? String(row.category_label) : null),
+        due_date: dueDate ?? existing.due_date,
+        recurrence_frequency: recurrenceFrequency ?? existing.recurrence_frequency,
+        recurrence_mode: recurrenceMode ?? existing.recurrence_mode,
+        recurrence_group_id: recurrenceGroupId ?? existing.recurrence_group_id,
       });
       return;
     }
@@ -2153,6 +2612,10 @@ export async function fetchFinanceExpenseEntries(
         vendor_label: row.vendor_label != null ? String(row.vendor_label) : null,
         lead_number: null,
         notes: row.notes != null ? String(row.notes) : null,
+        due_date: dueDate,
+        recurrence_frequency: recurrenceFrequency,
+        recurrence_mode: recurrenceMode,
+        recurrence_group_id: recurrenceGroupId,
         created_by: row.created_by != null ? String(row.created_by) : null,
       }),
     );

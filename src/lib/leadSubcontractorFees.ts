@@ -309,6 +309,7 @@ export async function insertLeadSubcontractorFee(input: {
   amount: number;
   currencyId: number | null;
   notes?: string | null;
+  includeVat?: boolean;
   createdBy?: string | null;
 }): Promise<LeadSubcontractorFeeRow> {
   const payload = {
@@ -320,6 +321,7 @@ export async function insertLeadSubcontractorFee(input: {
     amount: input.amount,
     currency_id: input.currencyId,
     notes: input.notes?.trim() || null,
+    include_vat: Boolean(input.includeVat),
     created_by: input.createdBy || null,
     updated_by: input.createdBy || null,
   };
@@ -357,6 +359,7 @@ export async function updateLeadSubcontractorFee(input: {
   amount: number;
   currencyId: number | null;
   notes?: string | null;
+  includeVat?: boolean;
   updatedBy?: string | null;
 }): Promise<void> {
   const { error } = await supabase
@@ -366,6 +369,7 @@ export async function updateLeadSubcontractorFee(input: {
       amount: input.amount,
       currency_id: input.currencyId,
       notes: input.notes?.trim() || null,
+      include_vat: Boolean(input.includeVat),
       updated_at: new Date().toISOString(),
       updated_by: input.updatedBy || null,
     })

@@ -461,6 +461,106 @@ export async function fetchLeadExpenseTypes(): Promise<LeadExpenseTypeRow[]> {
   }));
 }
 
+/** Stable machine key from a display label (same rules as Admin → Lead expense types). */
+export function leadExpenseTypeCodeFromLabel(label: string): string {
+  const underscored = String(label ?? '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .replace(/_+/g, '_');
+  return underscored || 'expense_type';
+}
+
+/**
+ * Create an active category used by lead + office expenses (`lead_expense_types`).
+ * Reuses an existing row when the label already matches (case-insensitive).
+ */
+export async function createLeadExpenseType(input: {
+  label: string;
+}): Promise<LeadExpenseTypeRow> {
+  const label = String(input.label ?? '').trim();
+  if (!label) throw new Error('Enter a category name');
+  if (label.length > 200) throw new Error('Category name is too long');
+
+  const { data: existingRows, error: existingError } = await supabase
+    .from('lead_expense_types')
+    .select('id, code, label, sort_order, is_active')
+    .ilike('label', label)
+    .limit(5);
+  if (existingError) throw existingError;
+  const exact = (existingRows || []).find(
+    (row: any) => String(row.label ?? '').trim().toLowerCase() === label.toLowerCase(),
+  );
+  if (exact) {
+    if (!exact.is_active) {
+      const { data: reactivated, error: reactivateError } = await supabase
+        .from('lead_expense_types')
+        .update({ is_active: true })
+        .eq('id', exact.id)
+        .select('id, code, label, sort_order, is_active')
+        .single();
+      if (reactivateError) throw reactivateError;
+      return {
+        id: String(reactivated.id),
+        code: String(reactivated.code ?? ''),
+        label: String(reactivated.label ?? ''),
+        sort_order: Number(reactivated.sort_order) || 0,
+        is_active: Boolean(reactivated.is_active),
+      };
+    }
+    return {
+      id: String(exact.id),
+      code: String(exact.code ?? ''),
+      label: String(exact.label ?? ''),
+      sort_order: Number(exact.sort_order) || 0,
+      is_active: Boolean(exact.is_active),
+    };
+  }
+
+  const { data: maxRow } = await supabase
+    .from('lead_expense_types')
+    .select('sort_order')
+    .order('sort_order', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const sortOrder = (Number(maxRow?.sort_order) || 0) + 10;
+
+  const baseCode = leadExpenseTypeCodeFromLabel(label);
+  let code = baseCode;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const candidate = attempt === 0 ? baseCode : `${baseCode}_${attempt + 1}`;
+    const { data, error } = await supabase
+      .from('lead_expense_types')
+      .insert({
+        code: candidate,
+        label,
+        sort_order: sortOrder,
+        is_active: true,
+      })
+      .select('id, code, label, sort_order, is_active')
+      .single();
+    if (!error && data) {
+      return {
+        id: String(data.id),
+        code: String(data.code ?? ''),
+        label: String(data.label ?? ''),
+        sort_order: Number(data.sort_order) || 0,
+        is_active: Boolean(data.is_active),
+      };
+    }
+    // Unique violation on code — try the next suffix.
+    if (error && (error as { code?: string }).code === '23505') {
+      code = candidate;
+      continue;
+    }
+    if (error) throw error;
+  }
+  throw new Error(`Could not create category (code conflict for ${code})`);
+}
+
 export async function fetchLeadExpenses(identity: LeadFeeIdentity): Promise<LeadExpenseRow[]> {
   let query = supabase
     .from('lead_expenses')

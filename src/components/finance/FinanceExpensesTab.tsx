@@ -5,6 +5,7 @@ import {
   BanknotesIcon,
   ChevronDownIcon,
   ChevronUpIcon,
+  CalendarDaysIcon,
   DocumentTextIcon,
   EllipsisVerticalIcon,
   MagnifyingGlassIcon,
@@ -25,12 +26,16 @@ import {
   FINANCE_EXPENSE_KIND_LABEL,
   FINANCE_EXPENSE_PAYMENT_METHODS,
   FINANCE_EXPENSE_PAYMENT_METHOD_LABEL,
+  FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL,
   canEditFinanceExpenseKind,
   canViewFinanceExpenseKind,
+  countRecurrenceOccurrencesInRange,
+  fetchRecurringFinanceExpenseTemplates,
   financeExpenseAmountInclVat,
   financeExpenseKindSupportsPaid,
   financeExpenseVatAmount,
   formatFinanceExpenseAmount,
+  nextCalendarMonthRange,
   normalizeFinanceExpensePaymentMethod,
   updateFinanceExpensePaid,
   type FinanceExpenseEntryRow,
@@ -214,7 +219,7 @@ function TotalPill({
       onClick={onClick}
       aria-pressed={active}
       title={`${label}: ${value}`}
-      className={`flex min-h-[4.5rem] min-w-0 items-center justify-between gap-2 rounded-2xl border px-3 py-2.5 text-left shadow-sm transition-all duration-300 ${theme.bg} ${theme.border} ${
+      className={`flex h-[4.5rem] min-w-0 items-center justify-between gap-2 rounded-2xl border px-3 py-2.5 text-left shadow-sm transition-all duration-300 ${theme.bg} ${theme.border} ${
         active ? 'ring-2 ring-primary/40 scale-[1.02]' : 'hover:scale-[1.02] hover:shadow-md'
       }`}
     >
@@ -303,11 +308,27 @@ function buildExpenseFirmPath(firmId: string | null): string | null {
   return `/reports/external-firms?firmId=${encodeURIComponent(firmId)}`;
 }
 
+function VendorFirmImage({ url, name }: { url: string | null; name: string }) {
+  const [failed, setFailed] = useState(false);
+  const src = (url || '').trim();
+  if (!src || failed) return null;
+  return (
+    <img
+      src={src}
+      alt=""
+      title={name}
+      className="h-7 w-7 shrink-0 rounded-full border border-slate-200 bg-white object-cover"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 function VendorRelatedCell({ row }: { row: FinanceExpenseEntryRow }) {
   const leadPath = buildExpenseLeadPath(row);
   const firmPath = buildExpenseFirmPath(row.firm_id);
   const name = (row.vendor_label || '').trim();
   const leadNumber = (row.lead_number || '').trim();
+  const firmImageUrl = row.firm_image_url;
   const linkClass = 'font-medium text-blue-700 hover:underline';
 
   const leadLink = (text: string) =>
@@ -342,15 +363,24 @@ function VendorRelatedCell({ row }: { row: FinanceExpenseEntryRow }) {
 
   if (row.kind === 'subcontractor') {
     return (
-      <span className="inline-flex flex-wrap items-baseline gap-x-1.5">
-        {name ? firmLink(name) : <span>—</span>}
-        {leadNumber ? leadLink(leadNumber) : null}
+      <span className="inline-flex min-w-0 items-center gap-2">
+        <VendorFirmImage url={firmImageUrl} name={name || 'Firm'} />
+        <span className="inline-flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+          {name ? firmLink(name) : <span>—</span>}
+          {leadNumber ? leadLink(leadNumber) : null}
+        </span>
       </span>
     );
   }
 
   if (row.kind === 'other_firm' || row.kind === 'office') {
-    return name ? firmLink(name) : <span>—</span>;
+    if (!name) return <span>—</span>;
+    return (
+      <span className="inline-flex min-w-0 items-center gap-2">
+        <VendorFirmImage url={firmImageUrl} name={name} />
+        {firmLink(name)}
+      </span>
+    );
   }
 
   // Taken over from a client, so the case it belongs to is what this names.
@@ -517,6 +547,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const [search, setSearch] = useState('');
   const [filterKind, setFilterKind] = useState<FinanceExpenseKind | ''>('');
   const [filterCategory, setFilterCategory] = useState('');
+  const [filterVendor, setFilterVendor] = useState('');
   const [filterPaid, setFilterPaid] = useState<'' | 'paid' | 'unpaid'>('');
   const [dateFrom, setDateFrom] = useState(localDateIso);
   const [dateTo, setDateTo] = useState(localDateIso);
@@ -528,6 +559,9 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     () => initialCache?.nisAmountByRow || new Map(),
   );
   const [showKindTotals, setShowKindTotals] = useState(false);
+  const [futurePaymentsNis, setFuturePaymentsNis] = useState(0);
+  const [futurePaymentsLoading, setFuturePaymentsLoading] = useState(false);
+  const nextMonth = useMemo(() => nextCalendarMonthRange(), []);
 
   const visibleKindTotals = useMemo(
     () => KIND_TOTALS.filter((k) => canViewFinanceExpenseKind(k.id, canManageRestrictedKinds)),
@@ -538,8 +572,62 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const hasRowsRef = useRef(false);
   hasRowsRef.current = rows.length > 0;
 
+  const loadFuturePayments = useCallback(async () => {
+    setFuturePaymentsLoading(true);
+    try {
+      const recurringTemplates = await fetchRecurringFinanceExpenseTemplates();
+      const monthRange = nextCalendarMonthRange();
+      const visibleTemplates = recurringTemplates.filter((t) =>
+        canViewFinanceExpenseKind(t.kind, canManageRestrictedKinds),
+      );
+      try {
+        const converter = await createBoiDateRateConverter({
+          dateWindow: { from: monthRange.start, to: monthRange.end },
+        });
+        let futureTotal = 0;
+        for (const template of visibleTemplates) {
+          const occurrences = countRecurrenceOccurrencesInRange(
+            template.anchorDueDate,
+            template.frequency,
+            monthRange.start,
+            monthRange.end,
+          );
+          if (occurrences <= 0 || template.amount <= 0) continue;
+          const nisEach = await converter.toNis(
+            template.amount,
+            template.currencyCode || 'ILS',
+            monthRange.start,
+          );
+          futureTotal += nisEach * occurrences;
+        }
+        setFuturePaymentsNis(Math.round(futureTotal * 100) / 100);
+      } catch (futureError) {
+        console.warn('[FinanceExpensesTab] future payments:', futureError);
+        let futureTotal = 0;
+        visibleTemplates.forEach((template) => {
+          const occurrences = countRecurrenceOccurrencesInRange(
+            template.anchorDueDate,
+            template.frequency,
+            monthRange.start,
+            monthRange.end,
+          );
+          if (occurrences <= 0) return;
+          futureTotal +=
+            convertToNIS(template.amount, template.currencyCode || 'ILS') * occurrences;
+        });
+        setFuturePaymentsNis(Math.round(futureTotal * 100) / 100);
+      }
+    } catch (error) {
+      console.warn('[FinanceExpensesTab] recurring templates:', error);
+      setFuturePaymentsNis(0);
+    } finally {
+      setFuturePaymentsLoading(false);
+    }
+  }, [canManageRestrictedKinds]);
+
   const load = useCallback(async (force = false) => {
     const cacheKey = financeExpensesCacheKey(search, dateFrom, dateTo, canManageRestrictedKinds);
+    void loadFuturePayments();
     if (force) {
       financeExpensesViewCache.delete(cacheKey);
     } else {
@@ -617,7 +705,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     } finally {
       setLoading(false);
     }
-  }, [canManageRestrictedKinds, dateFrom, dateTo, search]);
+  }, [canManageRestrictedKinds, dateFrom, dateTo, loadFuturePayments, search]);
 
   const refreshExpenses = useCallback(() => {
     financeExpensesViewCache.clear();
@@ -792,11 +880,31 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     return [...labels].sort((a, b) => a.localeCompare(b));
   }, [visibleRows, filterKind]);
 
+  const vendorOptions = useMemo(() => {
+    const byKey = new Map<string, string>();
+    visibleRows.forEach((row) => {
+      if (filterKind && row.kind !== filterKind) return;
+      const label = String(row.vendor_label || '').trim();
+      if (!label) return;
+      const key = row.firm_id ? `firm:${row.firm_id}` : `vendor:${label.toLowerCase()}`;
+      if (!byKey.has(key)) byKey.set(key, label);
+    });
+    return [...byKey.entries()]
+      .map(([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [visibleRows, filterKind]);
+
   useEffect(() => {
     if (filterCategory && !categoryOptions.includes(filterCategory)) {
       setFilterCategory('');
     }
   }, [categoryOptions, filterCategory]);
+
+  useEffect(() => {
+    if (filterVendor && !vendorOptions.some((opt) => opt.value === filterVendor)) {
+      setFilterVendor('');
+    }
+  }, [vendorOptions, filterVendor]);
 
   const filteredRows = useMemo(() => {
     return visibleRows.filter((row) => {
@@ -805,6 +913,16 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
         const label = String(row.category_label || '').trim();
         if (label !== filterCategory) return false;
       }
+      if (filterVendor) {
+        const label = String(row.vendor_label || '').trim();
+        if (filterVendor.startsWith('firm:')) {
+          if (`firm:${row.firm_id || ''}` !== filterVendor) return false;
+        } else if (filterVendor.startsWith('vendor:')) {
+          if (`vendor:${label.toLowerCase()}` !== filterVendor) return false;
+        } else {
+          return false;
+        }
+      }
       if (filterPaid) {
         if (!financeExpenseKindSupportsPaid(row.kind)) return false;
         if (filterPaid === 'paid' && !row.paid) return false;
@@ -812,7 +930,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
       }
       return true;
     });
-  }, [visibleRows, filterKind, filterCategory, filterPaid]);
+  }, [visibleRows, filterKind, filterCategory, filterVendor, filterPaid]);
 
   const tableTotals = useMemo(() => {
     let amountNis = 0;
@@ -857,8 +975,8 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     <div className="space-y-6">
       <div className="space-y-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-3">
-          <div className="inline-flex shrink-0 items-end">
-            <div className="w-[11.5rem] shrink-0 sm:w-52 [&>button]:w-full">
+          <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
+            <div className="h-[4.5rem] w-[11.5rem] shrink-0 sm:w-52 [&>button]:h-full [&>button]:w-full">
               <TotalPill
                 label="Total Expenses"
                 icon={BanknotesIcon}
@@ -870,10 +988,37 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                 onClick={() => setFilterKind('')}
               />
             </div>
+            <div
+              className="flex h-[4.5rem] w-[13.5rem] shrink-0 items-center justify-between gap-2 rounded-2xl border border-[#f7d7e1] bg-[#fdf0f4] px-3 py-2.5 shadow-sm sm:w-56"
+              title={`Total future payments for ${nextMonth.label}`}
+            >
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold leading-tight text-[#7a2f4a] sm:text-base">
+                  Total future payments
+                </p>
+                <p className="truncate text-[11px] font-medium leading-tight text-[#a4687f]">
+                  Next month · {nextMonth.label}
+                </p>
+                {futurePaymentsLoading ? (
+                  <span className="loading loading-spinner loading-xs mt-0.5" />
+                ) : (
+                  <p
+                    className={`truncate text-sm font-bold leading-tight tabular-nums sm:text-base ${
+                      futurePaymentsNis ? 'text-[#7a2f4a]' : 'text-[#a4687f]'
+                    }`}
+                  >
+                    {formatFinanceExpenseAmount(futurePaymentsNis, 'ILS')}
+                  </p>
+                )}
+              </div>
+              <div className="shrink-0 p-1">
+                <CalendarDaysIcon className="h-8 w-8 text-[#d6336c]" aria-hidden />
+              </div>
+            </div>
             <button
               type="button"
               onClick={() => setShowKindTotals((prev) => !prev)}
-              className="mb-2 ml-1 inline-flex shrink-0 items-center gap-0.5 rounded-full px-1 py-0.5 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1 py-0.5 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
               aria-expanded={showKindTotals}
             >
               {showKindTotals ? 'Less' : 'More'}
@@ -996,6 +1141,26 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
               {categoryOptions.map((label) => (
                 <option key={label} value={label}>
                   {label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="form-control w-full sm:w-48">
+            <span className="label py-1">
+              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">
+                Vendor / firm
+              </span>
+            </span>
+            <select
+              className="select select-bordered w-full bg-white"
+              value={filterVendor}
+              onChange={(e) => setFilterVendor(e.target.value)}
+            >
+              <option value="">All vendors</option>
+              {vendorOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
                 </option>
               ))}
             </select>
@@ -1131,7 +1296,18 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                         <CreatedByCell name={row.created_by_name} photoUrl={row.created_by_photo} />
                       </td>
                       <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-500 ${rowLine}`}>
-                        {formatDate(row.expense_date)}
+                        <div className="leading-snug">
+                          <div>{formatDate(row.expense_date)}</div>
+                          {row.due_date || row.recurrence_frequency ? (
+                            <div className="mt-0.5 text-xs text-slate-400">
+                              {row.due_date ? `Due ${formatDate(row.due_date)}` : null}
+                              {row.due_date && row.recurrence_frequency ? ' · ' : null}
+                              {row.recurrence_frequency
+                                ? FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL[row.recurrence_frequency]
+                                : null}
+                            </div>
+                          ) : null}
+                        </div>
                       </td>
                       <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-500 ${rowLine}`}>
                         {FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
