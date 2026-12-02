@@ -18,7 +18,6 @@ import {
   fetchLeadExpenseContacts,
   fetchLeadExpenseTypes,
   insertSplitLeadExpenses,
-  leadExpenseGrossAmount,
   splitExpenseAmountEvenly,
   type LeadExpenseContactOption,
   type LeadExpensePaidBy,
@@ -59,9 +58,13 @@ import {
   ensureFinanceExpenseRegistry,
   fetchActiveLoans,
   fetchFinanceExpenseEditDetails,
+  financeExpenseVatAmount,
+  financeExpenseKindSupportsPaid,
   financeExpenseKindSupportsWeeklyRecurrence,
+  normalizeFinanceExpensePaymentMethod,
   FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL,
   FINANCE_EXPENSE_RECURRENCE_HORIZON,
+  stampFinanceExpenseDueDates,
   stampFinanceExpenseRecurrence,
   updateFinanceExpense,
   updateFinanceExpenseRecurrenceMeta,
@@ -83,7 +86,9 @@ import { fetchActiveStaffEmployees, type ActiveStaffEmployee } from '../../lib/e
 import type { LeadFeeIdentity } from '../../lib/leadSubcontractorFees';
 import {
   FINANCE_EXPENSE_DOC_MAX_FILES,
+  FINANCE_EXPENSE_DOCUMENT_TYPES,
   FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL,
+  guessFinanceExpenseDocumentTypeFromFileName,
   uploadFinanceExpenseDocuments,
   validateFinanceExpenseDocumentFile,
   type FinanceExpenseDocumentType,
@@ -164,7 +169,7 @@ const KINDS: FinanceExpenseKind[] = [
  *  has to see written out, so the two cannot be derived from one another. */
 const KIND_COLUMNS = 2;
 const ISO_CURRENCIES = ['ILS', 'USD', 'EUR', 'GBP'];
-const DOC_TYPES: FinanceExpenseDocumentType[] = ['invoice', 'receipt', 'other'];
+const DOC_TYPES: FinanceExpenseDocumentType[] = FINANCE_EXPENSE_DOCUMENT_TYPES;
 
 type PendingDoc = {
   localId: string;
@@ -261,7 +266,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const [leadTypes, setLeadTypes] = useState<LeadExpenseTypeRow[]>([]);
   const [leadTypeId, setLeadTypeId] = useState('');
   const [paidBy, setPaidBy] = useState<LeadExpensePaidBy>('client');
-  const [includeVat, setIncludeVat] = useState(false);
+  const [includeVat, setIncludeVat] = useState(true);
 
   const [firms, setFirms] = useState<FirmOption[]>([]);
   const [firmId, setFirmId] = useState('');
@@ -308,6 +313,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const [paidAt, setPaidAt] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<FinanceExpensePaymentMethod | ''>('');
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
+  const [uploadDocType, setUploadDocType] = useState<FinanceExpenseDocumentType>('receipt');
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [editLoading, setEditLoading] = useState(false);
 
@@ -334,6 +340,11 @@ const AddExpenseDrawer: React.FC<Props> = ({
     kind === 'rent' ||
     kind === 'partner_draws' ||
     kind === 'loan';
+  const supportsPaid = financeExpenseKindSupportsPaid(kind);
+  /** Paid expenses hide due date and use the payment date instead. */
+  const showDueDateField = !(supportsPaid && paid);
+  const defaultPaymentDate = () =>
+    (paidAt.trim() || (usesMonth ? `${month}-01` : expenseDate) || localDateIso()).slice(0, 10);
 
   useEffect(() => {
     if (!financeExpenseKindSupportsWeeklyRecurrence(kind) && recurrenceFrequency === 'weekly') {
@@ -393,7 +404,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setContactId('');
     setLeadTypeId('');
     setPaidBy('client');
-    setIncludeVat(false);
+    setIncludeVat(true);
     setFirmId('');
     setFirmSearch('');
     setFirmListOpen(false);
@@ -425,6 +436,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setPaidAt('');
     setPaymentMethod('');
     setPendingDocs([]);
+    setUploadDocType('receipt');
     setSavedPickerOpen(false);
   }, []);
 
@@ -543,7 +555,11 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setSourceId('');
     setSourceSearch('');
     setChannelId('');
-    setMarketingSubtype(editRow.kind === 'marketing' ? 'media' : 'media');
+    setMarketingSubtype(
+      editRow.kind === 'marketing' && editRow.destination_table === 'firm_management_costs'
+        ? 'management'
+        : 'media',
+    );
     setRentOfficeId('');
     setEmployeeId('');
     setEmployeeSearch('');
@@ -551,7 +567,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setDueDate('');
     setContactId('');
     setPaidBy('client');
-    setIncludeVat(false);
+    setIncludeVat(Boolean(editRow.include_vat));
     setPaid(false);
     setPaidAt('');
     setPaymentMethod('');
@@ -575,7 +591,12 @@ const AddExpenseDrawer: React.FC<Props> = ({
         if (details.expenseTypeId) {
           if (editRow.kind === 'lead') setLeadTypeId(details.expenseTypeId);
           else if (editRow.kind === 'other_firm') setFirmTypeId(details.expenseTypeId);
-          else if (editRow.kind === 'office') setOfficeTypeId(details.expenseTypeId);
+          else if (
+            editRow.kind === 'marketing' &&
+            editRow.destination_table === 'firm_management_costs'
+          ) {
+            setFirmTypeId(details.expenseTypeId);
+          } else if (editRow.kind === 'office') setOfficeTypeId(details.expenseTypeId);
         }
         setAddingOfficeCategory(false);
         setNewOfficeCategoryLabel('');
@@ -867,7 +888,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const splitCurrencyLabel = selectedCurrency?.iso_code || selectedCurrency?.name || '';
   const splitCurrentIdentity = selectedLead ? identityFromPick(selectedLead) : null;
 
-  const addFiles = (fileList: FileList | File[]) => {
+  const addFiles = (fileList: FileList | File[], forcedType?: FinanceExpenseDocumentType) => {
     const incoming = Array.from(fileList);
     setPendingDocs((prev) => {
       const next = [...prev];
@@ -886,7 +907,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
         next.push({
           localId: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 7)}`,
           file,
-          documentType: file.name.toLowerCase().includes('receipt') ? 'receipt' : 'invoice',
+          documentType: forcedType || uploadDocType || guessFinanceExpenseDocumentTypeFromFileName(file.name),
         });
       }
       return next;
@@ -907,7 +928,18 @@ const AddExpenseDrawer: React.FC<Props> = ({
     }
     const rounded = Math.round(amountNum * 100) / 100;
     const recurrenceActive = recurring && !isLeadSplit;
-    const recurrenceDue = dueDate.trim().slice(0, 10);
+    const paymentDate = defaultPaymentDate();
+    const effectiveDue =
+      supportsPaid && paid ? paymentDate : dueDate.trim().slice(0, 10);
+    if (!(supportsPaid && paid) && !effectiveDue) {
+      toast.error('Due date is required');
+      return;
+    }
+    if (supportsPaid && paid && !normalizeFinanceExpensePaymentMethod(paymentMethod)) {
+      toast.error('Choose a payment method');
+      return;
+    }
+    const recurrenceDue = effectiveDue;
     const effectiveFrequency: FinanceExpenseRecurrenceFrequency =
       !financeExpenseKindSupportsWeeklyRecurrence(kind) && recurrenceFrequency === 'weekly'
         ? 'monthly'
@@ -923,7 +955,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
         throw new Error('You do not have permission to add this expense type');
       }
       if (recurrenceActive) {
-        if (!recurrenceDue) throw new Error('Choose a due date');
+        if (!recurrenceDue) throw new Error('Due date is required');
         if (
           !financeExpenseKindSupportsWeeklyRecurrence(kind) &&
           recurrenceFrequency === 'weekly'
@@ -1006,7 +1038,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             expenseTypeLabel: typeLabel,
             description: notes,
             paid,
-            paidAt: paid ? paidAt || saveExpenseDate : null,
+            paidAt: paid ? paymentDate || paidAt || saveExpenseDate : null,
             paymentMethod: paid ? paymentMethod || null : null,
             expenseDate: saveExpenseDate,
             includeVat,
@@ -1124,7 +1156,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
               amount: rounded,
               currencyCode: isoCurrency,
               expenseTypeId: marketingExpenseTypeId,
-              expenseTypeLabel: marketingExpenseTypeLabel,
+              expenseTypeLabel: 'Management expense',
               notes,
               includeVat,
             });
@@ -1269,7 +1301,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             expenseTypeLabel: typeLabel,
             notes,
             paid,
-            paidAt: paid ? paidAt || expenseDate : null,
+            paidAt: paid ? paymentDate || paidAt || expenseDate : null,
             paymentMethod: paid ? paymentMethod || null : null,
             expenseDate,
             includeVat,
@@ -1302,7 +1334,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
             month,
             loanId: selectedLoan.id,
             lender: selectedLoan.lender,
-            dueDate: dueDate || null,
+            dueDate: effectiveDue || null,
             paid,
             paymentMethod: paid ? paymentMethod || null : null,
             notes,
@@ -1335,7 +1367,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
               currencyCode: isoCurrency,
               month,
               expenseTypeId: marketingExpenseTypeId,
-              expenseTypeLabel: marketingExpenseTypeLabel,
+              expenseTypeLabel: 'Management expense',
               notes,
               includeVat,
             });
@@ -1365,7 +1397,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
         }
         await updateFinanceExpenseRecurrenceMeta({
           row: editRow,
-          dueDate: recurrenceActive ? recurrenceDue : null,
+          dueDate: effectiveDue,
           frequency: recurrenceActive ? effectiveFrequency : null,
           mode: recurrenceActive ? recurrenceMode : null,
         });
@@ -1385,12 +1417,14 @@ const AddExpenseDrawer: React.FC<Props> = ({
           expenseDate: string;
         }> = [];
         let skipped = 0;
+        const stampKind =
+          kind === 'marketing' && marketingSubtype === 'management' ? 'other_firm' : kind;
         for (let i = 0; i < occurrenceDates.length; i += 1) {
           const occDate = occurrenceDates[i];
           const occMonth = occDate.slice(0, 7);
           const occDue = recurrenceActive
             ? shiftFinanceExpenseDueDate(recurrenceDue, i, effectiveFrequency)
-            : occDate;
+            : recurrenceDue;
           const result = await createOnce(occDate, occMonth, {
             allowConfirmPrompt: occurrenceDates.length === 1,
             occurrenceDueDate: occDue,
@@ -1415,7 +1449,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
         }
         if (recurrenceActive) {
           await stampFinanceExpenseRecurrence({
-            kind: kind === 'marketing' && marketingSubtype === 'management' ? 'other_firm' : kind,
+            kind: stampKind,
             destinations,
             frequency: effectiveFrequency,
             mode: recurrenceMode,
@@ -1427,6 +1461,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   skipped ? ` (${skipped} skipped)` : ''
                 }`;
         } else {
+          await stampFinanceExpenseDueDates({ kind: stampKind, destinations });
           createToast = 'Expense added';
         }
         if (createToast) toast.success(createToast);
@@ -2067,7 +2102,13 @@ const AddExpenseDrawer: React.FC<Props> = ({
                     onChange={(e) => {
                       const next = e.target.checked;
                       setPaid(next);
-                      if (!next) setPaymentMethod('');
+                      if (next) {
+                        const payDate = defaultPaymentDate();
+                        if (!paidAt) setPaidAt(payDate);
+                        setDueDate(payDate);
+                      } else {
+                        setPaymentMethod('');
+                      }
                     }}
                     aria-label="Paid"
                   />
@@ -2080,7 +2121,11 @@ const AddExpenseDrawer: React.FC<Props> = ({
                       type="date"
                       className={FINANCE_OUTLINED_CONTROL}
                       value={paidAt}
-                      onChange={(e) => setPaidAt(e.target.value)}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setPaidAt(next);
+                        if (next) setDueDate(next);
+                      }}
                     />
                   </FinanceOutlinedField>
                   <FinanceOutlinedField label="Paid by">
@@ -2216,19 +2261,6 @@ const AddExpenseDrawer: React.FC<Props> = ({
                   </p>
                 ) : null}
               </FinanceOutlinedField>
-              {!recurring ? (
-                <FinanceOutlinedField label="Due date">
-                  <input
-                    type="date"
-                    className={FINANCE_OUTLINED_CONTROL}
-                    value={dueDate}
-                    onChange={(e) => setDueDate(e.target.value)}
-                  />
-                  <p className="mt-1 px-1 text-xs text-slate-500">
-                    Leave empty to treat the repayment as due at the end of the month.
-                  </p>
-                </FinanceOutlinedField>
-              ) : null}
             </>
           ) : null}
 
@@ -2246,31 +2278,69 @@ const AddExpenseDrawer: React.FC<Props> = ({
                     onChange={(e) => {
                       const next = e.target.checked;
                       setPaid(next);
-                      if (!next) setPaymentMethod('');
+                      if (next) {
+                        const payDate = defaultPaymentDate();
+                        if (!paidAt) setPaidAt(payDate);
+                        setDueDate(payDate);
+                      } else {
+                        setPaymentMethod('');
+                      }
                     }}
                     aria-label="Paid"
                   />
                 </div>
               </FinanceOutlinedField>
               {paid ? (
-                <FinanceOutlinedField label="Paid by">
-                  <select
-                    className={FINANCE_OUTLINED_SELECT}
-                    value={paymentMethod}
-                    onChange={(e) =>
-                      setPaymentMethod((e.target.value || '') as FinanceExpensePaymentMethod | '')
-                    }
-                  >
-                    <option value="">Select payment method</option>
-                    {FINANCE_EXPENSE_PAYMENT_METHODS.map((method) => (
-                      <option key={method} value={method}>
-                        {FINANCE_EXPENSE_PAYMENT_METHOD_LABEL[method]}
-                      </option>
-                    ))}
-                  </select>
-                </FinanceOutlinedField>
+                <>
+                  {kind === 'loan' ? (
+                    <FinanceOutlinedField label="Paid date">
+                      <input
+                        type="date"
+                        className={FINANCE_OUTLINED_CONTROL}
+                        value={paidAt}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setPaidAt(next);
+                          if (next) setDueDate(next);
+                        }}
+                      />
+                    </FinanceOutlinedField>
+                  ) : null}
+                  <FinanceOutlinedField label="Paid by">
+                    <select
+                      className={FINANCE_OUTLINED_SELECT}
+                      value={paymentMethod}
+                      onChange={(e) =>
+                        setPaymentMethod((e.target.value || '') as FinanceExpensePaymentMethod | '')
+                      }
+                    >
+                      <option value="">Select payment method</option>
+                      {FINANCE_EXPENSE_PAYMENT_METHODS.map((method) => (
+                        <option key={method} value={method}>
+                          {FINANCE_EXPENSE_PAYMENT_METHOD_LABEL[method]}
+                        </option>
+                      ))}
+                    </select>
+                  </FinanceOutlinedField>
+                </>
               ) : null}
             </>
+          ) : null}
+
+          {showDueDateField ? (
+            <FinanceOutlinedField label="Due date">
+              <input
+                type="date"
+                className={FINANCE_OUTLINED_CONTROL}
+                value={dueDate}
+                onChange={(e) => setDueDate(e.target.value)}
+                disabled={saving || editLoading}
+                required
+              />
+              {!dueDate.trim() ? (
+                <p className="mt-1 px-1 text-xs text-rose-600">Required to save this expense</p>
+              ) : null}
+            </FinanceOutlinedField>
           ) : null}
 
           <div className="flex items-start gap-2">
@@ -2352,21 +2422,28 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 With VAT
               </button>
             </div>
-            {includeVat && Number(amount) > 0 ? (
-              <p className="mt-1.5 px-1 text-xs text-slate-500">
-                VAT incl.{' '}
-                <span className="font-semibold text-slate-700">
-                  {leadExpenseGrossAmount({
-                    amount: Number(amount) || 0,
+            {includeVat && Number(amount) > 0
+              ? (() => {
+                  const entered = Number(amount) || 0;
+                  const vatInAmount = financeExpenseVatAmount({
+                    amount: entered,
                     include_vat: true,
                     expense_date: usesMonth ? `${month}-01` : expenseDate,
-                  }).toLocaleString(undefined, {
-                    minimumFractionDigits: 0,
-                    maximumFractionDigits: 2,
-                  })}
-                </span>
-              </p>
-            ) : null}
+                  });
+                  const net = Math.round((entered - vatInAmount) * 100) / 100;
+                  const fmt = (n: number) =>
+                    n.toLocaleString(undefined, {
+                      minimumFractionDigits: 0,
+                      maximumFractionDigits: 2,
+                    });
+                  return (
+                    <p className="mt-1.5 px-1 text-xs text-slate-500">
+                      VAT in amount <span className="font-semibold text-slate-700">{fmt(vatInAmount)}</span>
+                      {' · '}net <span className="font-semibold text-slate-700">{fmt(net)}</span>
+                    </p>
+                  );
+                })()
+              : null}
           </FinanceOutlinedField>
 
           {!isLeadSplit ? (
@@ -2385,7 +2462,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
                     onChange={(e) => {
                       const next = e.target.checked;
                       setRecurring(next);
-                      if (next && !dueDate) setDueDate(usesMonth ? `${month}-01` : expenseDate || localDateIso());
+                      if (next && !dueDate && showDueDateField) {
+                        setDueDate(usesMonth ? `${month}-01` : expenseDate || localDateIso());
+                      }
                     }}
                     disabled={saving || editLoading}
                     aria-label="Recurring expense"
@@ -2429,15 +2508,6 @@ const AddExpenseDrawer: React.FC<Props> = ({
                         Weekly is not available for month-based expense types.
                       </p>
                     ) : null}
-                  </FinanceOutlinedField>
-                  <FinanceOutlinedField label="Due date">
-                    <input
-                      type="date"
-                      className={FINANCE_OUTLINED_CONTROL}
-                      value={dueDate}
-                      onChange={(e) => setDueDate(e.target.value)}
-                      disabled={saving || editLoading}
-                    />
                   </FinanceOutlinedField>
                   {!editRow ? (
                     <FinanceOutlinedField label="Save as">
@@ -2554,6 +2624,23 @@ const AddExpenseDrawer: React.FC<Props> = ({
             </p>
           ) : (
           <FinanceOutlinedField label="Invoices & receipts">
+            <div className="mb-2">
+              <p className="mb-1 px-1 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Document type
+              </p>
+              <select
+                className={FINANCE_OUTLINED_SELECT}
+                value={uploadDocType}
+                disabled={saving}
+                onChange={(e) => setUploadDocType(e.target.value as FinanceExpenseDocumentType)}
+              >
+                {DOC_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[t]}
+                  </option>
+                ))}
+              </select>
+            </div>
             <label
               className="mb-1 flex cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-center hover:border-blue-400 hover:bg-blue-50/40"
               onDragOver={(e) => {
@@ -2561,7 +2648,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
               }}
               onDrop={(e) => {
                 e.preventDefault();
-                if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files);
+                if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files, uploadDocType);
               }}
             >
               <DocumentPlusIcon className="h-8 w-8 text-slate-400" />
@@ -2573,7 +2660,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
                 multiple
                 accept="application/pdf,image/*,.doc,.docx,.xls,.xlsx"
                 onChange={(e) => {
-                  if (e.target.files?.length) addFiles(e.target.files);
+                  if (e.target.files?.length) addFiles(e.target.files, uploadDocType);
                   e.target.value = '';
                 }}
               />
@@ -2602,7 +2689,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
                       <p className="text-xs text-slate-500">{Math.round(doc.file.size / 1024)} KB</p>
                     </div>
                     <select
-                      className="select select-bordered select-xs w-28"
+                      className="select select-bordered select-xs min-w-[9.5rem] max-w-[11rem]"
                       value={doc.documentType}
                       onChange={(e) => {
                         const nextType = e.target.value as FinanceExpenseDocumentType;
@@ -2655,7 +2742,19 @@ const AddExpenseDrawer: React.FC<Props> = ({
             type="button"
             className="btn btn-primary h-11 min-h-11 rounded-full px-6"
             onClick={() => void handleSave()}
-            disabled={saving || editLoading}
+            disabled={
+              saving ||
+              editLoading ||
+              (showDueDateField && !dueDate.trim()) ||
+              (supportsPaid && paid && !paymentMethod)
+            }
+            title={
+              showDueDateField && !dueDate.trim()
+                ? 'Due date is required'
+                : supportsPaid && paid && !paymentMethod
+                  ? 'Choose a payment method'
+                  : undefined
+            }
           >
             {saving ? (
               <span className="loading loading-spinner loading-sm" />
@@ -2674,7 +2773,7 @@ const AddExpenseDrawer: React.FC<Props> = ({
           onClose={() => setSavedPickerOpen(false)}
           leadNumber={selectedLead?.leadNumber || editRow?.lead_number || null}
           roomLeft={Math.max(0, FINANCE_EXPENSE_DOC_MAX_FILES - pendingDocs.length)}
-          onAttach={addFiles}
+          onAttach={(files) => addFiles(files, uploadDocType)}
         />
         </div>
       </div>

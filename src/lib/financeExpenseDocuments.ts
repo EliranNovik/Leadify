@@ -5,13 +5,44 @@ export const FINANCE_EXPENSE_DOCUMENTS_BUCKET = 'finance-expense-documents';
 export const FINANCE_EXPENSE_DOC_MAX_BYTES = 15 * 1024 * 1024;
 export const FINANCE_EXPENSE_DOC_MAX_FILES = 10;
 
-export type FinanceExpenseDocumentType = 'invoice' | 'receipt' | 'other';
+/** Labels shown in Finance → Expenses document drawers. */
+export type FinanceExpenseDocumentType = 'proforma_invoice' | 'tax_invoice' | 'receipt';
+
+export const FINANCE_EXPENSE_DOCUMENT_TYPES: FinanceExpenseDocumentType[] = [
+  'proforma_invoice',
+  'tax_invoice',
+  'receipt',
+];
 
 export const FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL: Record<FinanceExpenseDocumentType, string> = {
-  invoice: 'Invoice',
+  proforma_invoice: 'Proforma Invoice',
+  tax_invoice: 'Tax Invoice',
   receipt: 'Receipt',
-  other: 'Other',
 };
+
+/** Map DB / legacy values onto the three expense document labels. */
+export function normalizeFinanceExpenseDocumentType(
+  value: unknown,
+): FinanceExpenseDocumentType {
+  const raw = String(value || '')
+    .trim()
+    .toLowerCase();
+  if (raw === 'proforma_invoice' || raw === 'proforma') return 'proforma_invoice';
+  if (raw === 'tax_invoice' || raw === 'invoice') return 'tax_invoice';
+  if (raw === 'receipt' || raw === 'other') return 'receipt';
+  return 'receipt';
+}
+
+export function guessFinanceExpenseDocumentTypeFromFileName(
+  fileName: string,
+): FinanceExpenseDocumentType {
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.includes('proforma')) return 'proforma_invoice';
+  if (lower.includes('tax') && lower.includes('invoice')) return 'tax_invoice';
+  if (lower.includes('receipt')) return 'receipt';
+  if (lower.includes('invoice')) return 'tax_invoice';
+  return 'receipt';
+}
 
 export type FinanceExpenseDocumentRow = {
   id: number;
@@ -119,7 +150,7 @@ export async function uploadFinanceExpenseDocuments(
     }
     const { error: insErr } = await supabase.from('finance_expense_documents').insert({
       entry_id: entryId,
-      document_type: item.documentType,
+      document_type: normalizeFinanceExpenseDocumentType(item.documentType),
       file_name: item.file.name,
       mime_type: mime,
       storage_path: path,
@@ -169,7 +200,7 @@ export async function fetchFinanceExpenseDocumentsForEntries(
     const doc: FinanceExpenseDocumentRow = {
       id: Number(row.id),
       entry_id: entryId,
-      document_type: row.document_type,
+      document_type: normalizeFinanceExpenseDocumentType(row.document_type),
       file_name: String(row.file_name || 'file'),
       mime_type: row.mime_type != null ? String(row.mime_type) : null,
       storage_path: String(row.storage_path),

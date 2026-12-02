@@ -4,7 +4,8 @@ import DocumentViewerModal, { type DocumentViewerItem } from '../DocumentViewerM
 import DocumentSidebarThumb from '../DocumentSidebarThumb';
 import {
   FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL,
-  type FinanceExpenseDocumentType,
+  guessFinanceExpenseDocumentTypeFromFileName,
+  normalizeFinanceExpenseDocumentType,
 } from '../../lib/financeExpenseDocuments';
 import {
   fetchSignedProformaExpenseDocuments,
@@ -18,10 +19,8 @@ type Props = {
 };
 
 function typeLabel(name: string, fileType?: string): string {
-  const lower = `${name} ${fileType || ''}`.toLowerCase();
-  if (lower.includes('receipt')) return FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL.receipt;
-  if (lower.includes('invoice')) return FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL.invoice;
-  return 'Document';
+  const kind = guessFinanceExpenseDocumentTypeFromFileName(`${name} ${fileType || ''}`);
+  return FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[kind];
 }
 
 const ProformaExpenseDocumentsCarousel: React.FC<Props> = ({ source, className = '' }) => {
@@ -54,8 +53,8 @@ const ProformaExpenseDocumentsCarousel: React.FC<Props> = ({ source, className =
         if (cancelled) return;
         const types: Record<string, string> = {};
         signed.forEach((doc) => {
-          const kind = doc.document_type as FinanceExpenseDocumentType;
-          types[String(doc.id)] = FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[kind] || 'Document';
+          const kind = normalizeFinanceExpenseDocumentType(doc.document_type);
+          types[String(doc.id)] = FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[kind];
         });
         setTypeById(types);
         setDocs(toProformaExpenseViewerItems(signed));

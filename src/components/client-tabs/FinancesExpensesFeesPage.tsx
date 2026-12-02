@@ -42,7 +42,9 @@ import {
 import {
   FINANCE_EXPENSE_DOC_MAX_FILES,
   FINANCE_EXPENSE_DOCUMENTS_BUCKET,
+  FINANCE_EXPENSE_DOCUMENT_TYPES,
   FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL,
+  guessFinanceExpenseDocumentTypeFromFileName,
   uploadFinanceExpenseDocuments,
   validateFinanceExpenseDocumentFile,
   type FinanceExpenseDocumentRow,
@@ -56,7 +58,7 @@ type PendingDoc = {
   file: File;
   documentType: FinanceExpenseDocumentType;
 };
-const DOC_TYPES: FinanceExpenseDocumentType[] = ['invoice', 'receipt', 'other'];
+const DOC_TYPES: FinanceExpenseDocumentType[] = FINANCE_EXPENSE_DOCUMENT_TYPES;
 
 function feeToDocsRow(
   fee: LeadSubcontractorFeeRow,
@@ -890,7 +892,7 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
         next.push({
           localId: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 7)}`,
           file,
-          documentType: file.name.toLowerCase().includes('receipt') ? 'receipt' : 'invoice',
+          documentType: guessFinanceExpenseDocumentTypeFromFileName(file.name),
         });
       }
       return next;

@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactDOM from 'react-dom';
 import { Link } from 'react-router-dom';
 import {
+  AdjustmentsHorizontalIcon,
   BanknotesIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   CalendarDaysIcon,
   DocumentTextIcon,
   EllipsisVerticalIcon,
+  ExclamationTriangleIcon,
   MagnifyingGlassIcon,
   PencilSquareIcon,
   PlusIcon,
@@ -18,10 +21,17 @@ import toast from 'react-hot-toast';
 import AddExpenseDrawer from './AddExpenseDrawer';
 import CashBoxPage from './CashBoxPage';
 import ExpenseDocumentsDrawer from './ExpenseDocumentsDrawer';
+import FuturePaymentsPage from './FuturePaymentsPage';
+import FinanceOutlinedField, {
+  FINANCE_OUTLINED_CONTROL,
+  FINANCE_OUTLINED_SELECT,
+} from './FinanceOutlinedField';
 import DocumentViewerModal, { type DocumentViewerItem } from '../DocumentViewerModal';
 import {
   deleteFinanceExpense,
   fetchFinanceExpenseEntries,
+  fetchOverdueUnpaidFinanceExpenses,
+  FINANCE_EXPENSE_DATE_BASIS_LABEL,
   FINANCE_EXPENSE_KIND_ICON,
   FINANCE_EXPENSE_KIND_LABEL,
   FINANCE_EXPENSE_PAYMENT_METHODS,
@@ -38,11 +48,17 @@ import {
   nextCalendarMonthRange,
   normalizeFinanceExpensePaymentMethod,
   updateFinanceExpensePaid,
+  type FinanceExpenseDateBasis,
   type FinanceExpenseEntryRow,
   type FinanceExpenseKind,
   type FinanceExpensePaymentMethod,
 } from '../../lib/financeExpenseCreate';
-import { FINANCE_EXPENSE_DOCUMENTS_BUCKET } from '../../lib/financeExpenseDocuments';
+import {
+  FINANCE_EXPENSE_DOCUMENTS_BUCKET,
+  FINANCE_EXPENSE_DOCUMENT_TYPES,
+  FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL,
+  type FinanceExpenseDocumentType,
+} from '../../lib/financeExpenseDocuments';
 import { buildClientFinancesTabPath } from '../../lib/proformaClientNavigation';
 import { useAdminRole } from '../../hooks/useAdminRole';
 import {
@@ -108,139 +124,315 @@ const KIND_TOTALS: Array<{
   icon: FINANCE_EXPENSE_KIND_ICON[id],
 }));
 
-const EXPENSE_SUMMARY_THEMES: Record<
-  'total' | FinanceExpenseKind,
-  { bg: string; border: string; title: string; muted: string; icon: string; iconBg: string }
-> = {
-  total: {
-    bg: 'bg-[#f4ecff]',
-    border: 'border-[#eadbff]',
-    title: 'text-[#342b56]',
-    muted: 'text-[#6d6791]',
-    icon: 'text-[#8a63d2]',
-    iconBg: 'bg-white/70',
-  },
-  lead: {
-    bg: 'bg-[#e8f8f2]',
-    border: 'border-[#cfeede]',
-    title: 'text-[#2a5f50]',
-    muted: 'text-[#578874]',
-    icon: 'text-[#2d947b]',
-    iconBg: 'bg-white/70',
-  },
-  subcontractor: {
-    bg: 'bg-[#fff4e6]',
-    border: 'border-[#fde4c3]',
-    title: 'text-[#7a4a12]',
-    muted: 'text-[#a67c3d]',
-    icon: 'text-[#d97706]',
-    iconBg: 'bg-white/70',
-  },
-  other_firm: {
-    bg: 'bg-[#eaf0ff]',
-    border: 'border-[#d6e2ff]',
-    title: 'text-[#2f3f7a]',
-    muted: 'text-[#5f73a8]',
-    icon: 'text-[#4b63c9]',
-    iconBg: 'bg-white/70',
-  },
-  office: {
-    bg: 'bg-[#f1f5f9]',
-    border: 'border-[#e2e8f0]',
-    title: 'text-[#334155]',
-    muted: 'text-[#64748b]',
-    icon: 'text-[#64748b]',
-    iconBg: 'bg-white/70',
-  },
-  marketing: {
-    bg: 'bg-[#f4ecff]',
-    border: 'border-[#eadbff]',
-    title: 'text-[#342b56]',
-    muted: 'text-[#6d6791]',
-    icon: 'text-[#8a63d2]',
-    iconBg: 'bg-white/70',
-  },
-  rent: {
-    bg: 'bg-[#eaf0ff]',
-    border: 'border-[#d6e2ff]',
-    title: 'text-[#2f3f7a]',
-    muted: 'text-[#5f73a8]',
-    icon: 'text-[#4b63c9]',
-    iconBg: 'bg-white/70',
-  },
-  partner_draws: {
-    bg: 'bg-[#e8f8f2]',
-    border: 'border-[#cfeede]',
-    title: 'text-[#2a5f50]',
-    muted: 'text-[#578874]',
-    icon: 'text-[#2d947b]',
-    iconBg: 'bg-white/70',
-  },
-  loan: {
-    bg: 'bg-[#fdf0f4]',
-    border: 'border-[#f7d7e1]',
-    title: 'text-[#7a2f4a]',
-    muted: 'text-[#a4687f]',
-    icon: 'text-[#d6336c]',
-    iconBg: 'bg-white/70',
-  },
-  paid_by_office: {
-    bg: 'bg-[#fff7ed]',
-    border: 'border-[#fde3c7]',
-    title: 'text-[#7c3a0f]',
-    muted: 'text-[#a9743c]',
-    icon: 'text-[#ea8a1f]',
-    iconBg: 'bg-white/70',
-  },
+/** Same gradient card language as PipelineSummaryCards. */
+const EXPENSE_SUMMARY_GRADIENTS: Record<'total' | 'future' | 'due_today' | 'debt' | FinanceExpenseKind, string> = {
+  total: 'bg-gradient-to-tr from-purple-600 via-indigo-600 to-blue-500',
+  future: 'bg-gradient-to-tr from-teal-600 via-emerald-500 to-green-500',
+  due_today: 'bg-gradient-to-tr from-amber-500 via-orange-500 to-yellow-500',
+  debt: 'bg-gradient-to-tr from-rose-600 via-red-500 to-orange-500',
+  lead: 'bg-gradient-to-tr from-teal-600 via-emerald-500 to-green-500',
+  subcontractor: 'bg-gradient-to-tr from-amber-500 via-orange-500 to-yellow-500',
+  other_firm: 'bg-gradient-to-tr from-sky-600 via-cyan-500 to-blue-500',
+  office: 'bg-gradient-to-tr from-slate-600 via-slate-500 to-zinc-500',
+  marketing: 'bg-gradient-to-tr from-purple-600 via-indigo-600 to-blue-500',
+  rent: 'bg-gradient-to-tr from-sky-600 via-cyan-500 to-blue-500',
+  partner_draws: 'bg-gradient-to-tr from-teal-600 via-emerald-500 to-green-500',
+  loan: 'bg-gradient-to-tr from-pink-500 via-rose-500 to-orange-500',
+  paid_by_office: 'bg-gradient-to-tr from-amber-500 via-orange-500 to-yellow-500',
 };
 
-function TotalPill({
+function ExpenseSummaryCard({
   label,
   value,
+  hint,
   icon: Icon,
-  theme,
+  gradient,
   loading = false,
   active = false,
-  isZero = false,
   onClick,
+  className = '',
+  title,
+  ariaExpanded,
 }: {
   label: string;
   value: string;
+  hint?: string;
   icon: React.ElementType;
-  theme: (typeof EXPENSE_SUMMARY_THEMES)['total'];
+  gradient: string;
   loading?: boolean;
   active?: boolean;
-  isZero?: boolean;
   onClick: () => void;
+  className?: string;
+  title?: string;
+  ariaExpanded?: boolean;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
       aria-pressed={active}
-      title={`${label}: ${value}`}
-      className={`flex h-[4.5rem] min-w-0 items-center justify-between gap-2 rounded-2xl border px-3 py-2.5 text-left shadow-sm transition-all duration-300 ${theme.bg} ${theme.border} ${
-        active ? 'ring-2 ring-primary/40 scale-[1.02]' : 'hover:scale-[1.02] hover:shadow-md'
-      }`}
+      aria-expanded={ariaExpanded}
+      title={title || `${label}: ${value}`}
+      className={`${gradient} flex h-full min-h-[7.5rem] min-w-0 items-center justify-between gap-3 rounded-2xl p-5 text-left text-white shadow-xl transition-all duration-300 hover:shadow-2xl ${
+        active ? 'ring-4 ring-white/70 scale-[1.02]' : 'hover:scale-105'
+      } ${className}`}
     >
-      <div className="min-w-0">
-        <p className={`truncate text-sm font-semibold leading-tight sm:text-base ${theme.title}`}>{label}</p>
+      <div className="flex min-w-0 flex-1 flex-col justify-center">
+        <p className="truncate text-sm font-medium text-white/90">{label}</p>
         {loading ? (
-          <span className="loading loading-spinner loading-xs mt-1" />
+          <span className="loading loading-spinner loading-md mt-2 text-white" />
         ) : (
-          <p
-            className={`mt-0.5 truncate text-sm font-bold leading-tight tabular-nums sm:text-base ${
-              isZero ? theme.muted : theme.title
-            }`}
-          >
-            {value}
-          </p>
+          <p className="truncate text-lg font-bold tabular-nums sm:text-xl">{value}</p>
         )}
+        <p
+          className={`mt-1 truncate text-xs ${hint ? 'text-white/80' : 'invisible text-white/80'}`}
+          title={hint || undefined}
+        >
+          {hint || '\u00a0'}
+        </p>
       </div>
-      <div className="shrink-0 p-1">
-        <Icon className={`h-8 w-8 ${theme.icon}`} aria-hidden />
+      <div className="shrink-0 rounded-full bg-white/20 p-3">
+        <Icon className="h-7 w-7" aria-hidden />
       </div>
     </button>
+  );
+}
+
+type FilterSearchOption = {
+  value: string;
+  label: string;
+  imageUrl?: string | null;
+};
+
+function FilterOptionAvatar({
+  url,
+  name,
+  className = 'h-6 w-6',
+}: {
+  url?: string | null;
+  name: string;
+  className?: string;
+}) {
+  const [failedUrl, setFailedUrl] = useState('');
+  const src = String(url || '').trim();
+  if (src && failedUrl !== src) {
+    return (
+      <img
+        src={src}
+        alt=""
+        className={`${className} shrink-0 rounded-full border border-slate-200 bg-white object-cover`}
+        onError={() => setFailedUrl(src)}
+      />
+    );
+  }
+  const initials =
+    name
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part) => part[0])
+      .join('')
+      .toUpperCase() || '?';
+  return (
+    <span
+      className={`${className} flex shrink-0 items-center justify-center rounded-full bg-slate-100 text-[10px] font-bold text-slate-600`}
+    >
+      {initials}
+    </span>
+  );
+}
+
+const FILTER_INPUT_SHELL =
+  'w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 transition-colors focus-within:border-blue-500';
+
+/** Searchable multi-select filter. */
+function FilterSearchSelect({
+  label,
+  values,
+  options,
+  allLabel,
+  className = '',
+  dropdownClassName = '',
+  showImages = false,
+  onChange,
+}: {
+  label: string;
+  values: string[];
+  options: FilterSearchOption[];
+  allLabel: string;
+  className?: string;
+  dropdownClassName?: string;
+  showImages?: boolean;
+  onChange: (values: string[]) => void;
+}) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const selected = useMemo(
+    () => options.filter((opt) => values.includes(opt.value)),
+    [options, values],
+  );
+  const summary =
+    selected.length === 0
+      ? ''
+      : selected.length === 1
+        ? selected[0].label
+        : `${selected.length} selected`;
+  const display = open ? query : summary;
+  const showSelectedImage = Boolean(showImages && selected.length === 1 && !open);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter((opt) => opt.label.toLowerCase().includes(q));
+  }, [options, query]);
+
+  useEffect(() => {
+    if (!open) setQuery('');
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!boxRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [open]);
+
+  const clearAll = () => {
+    onChange([]);
+    setQuery('');
+  };
+
+  const toggle = (next: string) => {
+    if (values.includes(next)) {
+      onChange(values.filter((value) => value !== next));
+    } else {
+      onChange([...values, next]);
+    }
+    setQuery('');
+  };
+
+  return (
+    <div className={`${FILTER_INPUT_SHELL} ${className}`}>
+      <div ref={boxRef} className="relative">
+        <div className="relative flex items-center gap-2">
+          {showSelectedImage ? (
+            <FilterOptionAvatar url={selected[0].imageUrl} name={selected[0].label} />
+          ) : null}
+          <input
+            className={`${FINANCE_OUTLINED_CONTROL} min-w-0 flex-1 pr-14`}
+            placeholder={label}
+            aria-label={label}
+            value={display}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setOpen(true);
+            }}
+            onFocus={() => {
+              setOpen(true);
+              setQuery('');
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setOpen(false);
+                setQuery('');
+                return;
+              }
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                if (filtered[0]) toggle(filtered[0].value);
+              }
+              if (e.key === 'Backspace' && !query && values.length) {
+                onChange(values.slice(0, -1));
+              }
+            }}
+            autoComplete="off"
+          />
+          <div className="absolute inset-y-0 right-0 flex items-center gap-0.5">
+            {values.length ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs btn-circle"
+                aria-label={`Clear ${label}`}
+                onClick={clearAll}
+              >
+                <XMarkIcon className="h-4 w-4 text-slate-400" />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs btn-circle"
+              aria-label={`Open ${label} options`}
+              onClick={() => setOpen((prev) => !prev)}
+            >
+              <ChevronDownIcon className="h-4 w-4 text-slate-400" />
+            </button>
+          </div>
+        </div>
+        {open ? (
+          <ul
+            className={`absolute left-0 top-full z-30 mt-1 min-w-full overflow-visible rounded-lg border border-slate-200 bg-white py-1 shadow-lg ${dropdownClassName}`}
+          >
+            <li>
+              <button
+                type="button"
+                className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-slate-50 ${
+                  values.length === 0 ? 'font-semibold text-slate-900' : 'text-slate-600'
+                }`}
+                onClick={clearAll}
+              >
+                {allLabel}
+              </button>
+            </li>
+            {filtered.length === 0 ? (
+              <li className="px-3 py-2 text-sm text-slate-400">No matches</li>
+            ) : (
+              filtered.map((opt) => {
+                const checked = values.includes(opt.value);
+                return (
+                  <li key={opt.value}>
+                    <button
+                      type="button"
+                      className={`flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-sm hover:bg-slate-50 ${
+                        checked ? 'font-semibold text-slate-900' : 'text-slate-700'
+                      }`}
+                      onClick={() => toggle(opt.value)}
+                    >
+                      <span
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                          checked
+                            ? 'border-slate-800 bg-slate-800 text-white'
+                            : 'border-slate-300 bg-white'
+                        }`}
+                        aria-hidden
+                      >
+                        {checked ? (
+                          <svg viewBox="0 0 12 12" className="h-3 w-3" fill="none">
+                            <path
+                              d="M2.5 6.2 4.8 8.5 9.5 3.5"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        ) : null}
+                      </span>
+                      {showImages ? (
+                        <FilterOptionAvatar url={opt.imageUrl} name={opt.label} />
+                      ) : null}
+                      <span>{opt.label}</span>
+                    </button>
+                  </li>
+                );
+              })
+            )}
+          </ul>
+        ) : null}
+      </div>
+    </div>
   );
 }
 
@@ -258,11 +450,62 @@ function formatDate(value: string | null): string {
   return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+/** Compact due date for badges, e.g. "03 Dec". */
+function formatShortDueDate(value: string | null): string {
+  if (!value) return '';
+  const iso = value.slice(0, 10);
+  const today = localDateIso();
+  if (iso === today) return 'Today';
+  const d = new Date(`${iso}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+}
+
+const RECURRENCE_SHORT_LABEL: Record<string, string> = {
+  weekly: 'Wk',
+  monthly: 'Mo',
+  yearly: 'Yr',
+};
+
 function localDateIso(d = new Date()): string {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+function DueDateBadge({
+  dueDate,
+  frequency,
+}: {
+  dueDate: string | null;
+  frequency: string | null;
+}) {
+  if (!dueDate && !frequency) return null;
+  const today = localDateIso();
+  const dueIso = dueDate ? dueDate.slice(0, 10) : '';
+  const isDueToday = Boolean(dueIso && dueIso === today);
+  const shortDue = dueDate ? formatShortDueDate(dueDate) : '';
+  const shortFreq = frequency ? RECURRENCE_SHORT_LABEL[frequency] || frequency : '';
+  const label = [shortDue, shortFreq].filter(Boolean).join(' · ');
+  if (!label) return null;
+  return (
+    <span
+      className={`mt-1 inline-flex max-w-full items-center truncate rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide ${
+        isDueToday
+          ? 'bg-amber-100 text-amber-800'
+          : 'bg-slate-100 text-slate-600'
+      }`}
+      title={[
+        dueDate ? `Due ${formatDate(dueDate)}` : null,
+        frequency ? FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL[frequency as keyof typeof FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL] : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+    >
+      {label}
+    </span>
+  );
 }
 
 type FinanceExpensesViewCache = {
@@ -279,9 +522,10 @@ function financeExpensesCacheKey(
   search: string,
   dateFrom: string,
   dateTo: string,
+  dateBasis: FinanceExpenseDateBasis,
   canManageRestrictedKinds: boolean,
 ): string {
-  return `${canManageRestrictedKinds ? 'restricted' : 'standard'}|${dateFrom}|${dateTo}|${search.trim().toLowerCase()}`;
+  return `${canManageRestrictedKinds ? 'restricted' : 'standard'}|${dateBasis}|${dateFrom}|${dateTo}|${search.trim().toLowerCase()}`;
 }
 
 function markOpenFinancesExpensesSubTab() {
@@ -373,7 +617,7 @@ function VendorRelatedCell({ row }: { row: FinanceExpenseEntryRow }) {
     );
   }
 
-  if (row.kind === 'other_firm' || row.kind === 'office') {
+  if (row.kind === 'other_firm' || row.kind === 'office' || (row.kind === 'marketing' && row.firm_id)) {
     if (!name) return <span>—</span>;
     return (
       <span className="inline-flex min-w-0 items-center gap-2">
@@ -530,7 +774,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const { isSuperUser } = useAdminRole();
   const initialDate = localDateIso();
   const initialCache = financeExpensesViewCache.get(
-    financeExpensesCacheKey('', initialDate, initialDate, canManageRestrictedKinds),
+    financeExpensesCacheKey('', initialDate, initialDate, 'record', canManageRestrictedKinds),
   );
   const [rows, setRows] = useState<FinanceExpenseEntryRow[]>(() => initialCache?.rows || []);
   const [loading, setLoading] = useState(() => !initialCache);
@@ -545,14 +789,24 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   } | null>(null);
   const [paidMethodSaving, setPaidMethodSaving] = useState(false);
   const [search, setSearch] = useState('');
-  const [filterKind, setFilterKind] = useState<FinanceExpenseKind | ''>('');
-  const [filterCategory, setFilterCategory] = useState('');
-  const [filterVendor, setFilterVendor] = useState('');
+  const [filterKinds, setFilterKinds] = useState<FinanceExpenseKind[]>([]);
+  const [filterCategories, setFilterCategories] = useState<string[]>([]);
+  const [filterVendors, setFilterVendors] = useState<string[]>([]);
   const [filterPaid, setFilterPaid] = useState<'' | 'paid' | 'unpaid'>('');
+  const [filterRecurring, setFilterRecurring] = useState<'' | 'recurring' | 'one_time'>('');
+  const [filterDocumentType, setFilterDocumentType] = useState<FinanceExpenseDocumentType | ''>('');
   const [dateFrom, setDateFrom] = useState(localDateIso);
   const [dateTo, setDateTo] = useState(localDateIso);
+  const [dateBasis, setDateBasis] = useState<FinanceExpenseDateBasis>('record');
   const [cashBoxRows, setCashBoxRows] = useState<CashBoxTransaction[]>(() => initialCache?.cashBoxRows || []);
   const [cashBoxOpen, setCashBoxOpen] = useState(false);
+  const [futurePaymentsOpen, setFuturePaymentsOpen] = useState(false);
+  const [dueTodayOpen, setDueTodayOpen] = useState(false);
+  const [debtOpen, setDebtOpen] = useState(false);
+  const [dateBasisOpen, setDateBasisOpen] = useState(false);
+  const dueTodayBoxRef = useRef<HTMLDivElement>(null);
+  const debtBoxRef = useRef<HTMLDivElement>(null);
+  const dateBasisRef = useRef<HTMLDivElement>(null);
   const [openCashTransactionOnEntry, setOpenCashTransactionOnEntry] = useState(false);
   const [cashTransactionDirection, setCashTransactionDirection] = useState<'add' | 'remove'>('add');
   const [nisAmountByRow, setNisAmountByRow] = useState<Map<string, number>>(
@@ -561,7 +815,71 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const [showKindTotals, setShowKindTotals] = useState(false);
   const [futurePaymentsNis, setFuturePaymentsNis] = useState(0);
   const [futurePaymentsLoading, setFuturePaymentsLoading] = useState(false);
+  const [debtRows, setDebtRows] = useState<FinanceExpenseEntryRow[]>([]);
+  const [debtNisByRow, setDebtNisByRow] = useState<Map<string, number>>(new Map());
+  const [debtLoading, setDebtLoading] = useState(false);
   const nextMonth = useMemo(() => nextCalendarMonthRange(), []);
+  const todayIso = useMemo(() => localDateIso(), []);
+
+  const dueTodayRows = useMemo(
+    () =>
+      rows.filter(
+        (row) =>
+          canViewFinanceExpenseKind(row.kind, canManageRestrictedKinds) &&
+          row.due_date != null &&
+          String(row.due_date).slice(0, 10) === todayIso,
+      ),
+    [rows, canManageRestrictedKinds, todayIso],
+  );
+
+  const dueTodayNis = useMemo(
+    () =>
+      Math.round(
+        dueTodayRows.reduce((sum, row) => sum + (nisAmountByRow.get(row.listKey) || 0), 0) * 100,
+      ) / 100,
+    [dueTodayRows, nisAmountByRow],
+  );
+
+  const visibleDebtRows = useMemo(
+    () =>
+      debtRows.filter((row) => canViewFinanceExpenseKind(row.kind, canManageRestrictedKinds)),
+    [debtRows, canManageRestrictedKinds],
+  );
+
+  const debtNis = useMemo(
+    () =>
+      Math.round(
+        visibleDebtRows.reduce((sum, row) => sum + (debtNisByRow.get(row.listKey) || 0), 0) * 100,
+      ) / 100,
+    [visibleDebtRows, debtNisByRow],
+  );
+
+  useEffect(() => {
+    if (!dueTodayOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!dueTodayBoxRef.current?.contains(e.target as Node)) setDueTodayOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [dueTodayOpen]);
+
+  useEffect(() => {
+    if (!debtOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!debtBoxRef.current?.contains(e.target as Node)) setDebtOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [debtOpen]);
+
+  useEffect(() => {
+    if (!dateBasisOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!dateBasisRef.current?.contains(e.target as Node)) setDateBasisOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [dateBasisOpen]);
 
   const visibleKindTotals = useMemo(
     () => KIND_TOTALS.filter((k) => canViewFinanceExpenseKind(k.id, canManageRestrictedKinds)),
@@ -591,6 +909,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
             template.frequency,
             monthRange.start,
             monthRange.end,
+            template.endDate,
           );
           if (occurrences <= 0 || template.amount <= 0) continue;
           const nisEach = await converter.toNis(
@@ -610,6 +929,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
             template.frequency,
             monthRange.start,
             monthRange.end,
+            template.endDate,
           );
           if (occurrences <= 0) return;
           futureTotal +=
@@ -625,9 +945,69 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     }
   }, [canManageRestrictedKinds]);
 
+  const loadDebt = useCallback(async () => {
+    setDebtLoading(true);
+    try {
+      const overdue = await fetchOverdueUnpaidFinanceExpenses({
+        hidePartnerDraws: !canManageRestrictedKinds,
+      });
+      const visible = overdue.filter((row) =>
+        canViewFinanceExpenseKind(row.kind, canManageRestrictedKinds),
+      );
+      setDebtRows(visible);
+      if (!visible.length) {
+        setDebtNisByRow(new Map());
+        return;
+      }
+      const dues = visible
+        .map((row) => String(row.due_date || '').slice(0, 10))
+        .filter(Boolean)
+        .sort();
+      try {
+        const converter = await createBoiDateRateConverter({
+          dateWindow: { from: dues[0], to: dues[dues.length - 1] || todayIso },
+        });
+        const converted = await Promise.all(
+          visible.map(async (row) => [
+            row.listKey,
+            await converter.toNis(
+              financeExpenseAmountInclVat(row),
+              row.currency_code || 'ILS',
+              row.due_date || row.expense_date,
+            ),
+          ] as const),
+        );
+        setDebtNisByRow(new Map(converted));
+      } catch (conversionError) {
+        console.warn('[FinanceExpensesTab] debt conversion:', conversionError);
+        setDebtNisByRow(
+          new Map(
+            visible.map((row) => [
+              row.listKey,
+              convertToNIS(financeExpenseAmountInclVat(row), row.currency_code || 'ILS'),
+            ]),
+          ),
+        );
+      }
+    } catch (error) {
+      console.warn('[FinanceExpensesTab] debt load:', error);
+      setDebtRows([]);
+      setDebtNisByRow(new Map());
+    } finally {
+      setDebtLoading(false);
+    }
+  }, [canManageRestrictedKinds, todayIso]);
+
   const load = useCallback(async (force = false) => {
-    const cacheKey = financeExpensesCacheKey(search, dateFrom, dateTo, canManageRestrictedKinds);
+    const cacheKey = financeExpensesCacheKey(
+      search,
+      dateFrom,
+      dateTo,
+      dateBasis,
+      canManageRestrictedKinds,
+    );
     void loadFuturePayments();
+    void loadDebt();
     if (force) {
       financeExpensesViewCache.delete(cacheKey);
     } else {
@@ -647,6 +1027,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
           search,
           dateFrom,
           dateTo,
+          dateBasis,
           hidePartnerDraws: !canManageRestrictedKinds,
         }),
         fetchCashBoxTransactions().catch((error) => {
@@ -705,7 +1086,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     } finally {
       setLoading(false);
     }
-  }, [canManageRestrictedKinds, dateFrom, dateTo, loadFuturePayments, search]);
+  }, [canManageRestrictedKinds, dateBasis, dateFrom, dateTo, loadDebt, loadFuturePayments, search]);
 
   const refreshExpenses = useCallback(() => {
     financeExpensesViewCache.clear();
@@ -767,9 +1148,12 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     }
     const previousPaid = row.paid;
     const previousMethod = row.payment_method;
+    const previousPaidAt = row.paid_at;
     setRows((prev) =>
       prev.map((r) =>
-        r.listKey === row.listKey ? { ...r, paid: false, payment_method: null } : r,
+        r.listKey === row.listKey
+          ? { ...r, paid: false, paid_at: null, payment_method: null }
+          : r,
       ),
     );
     try {
@@ -780,7 +1164,12 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
       setRows((prev) =>
         prev.map((r) =>
           r.listKey === row.listKey
-            ? { ...r, paid: previousPaid, payment_method: previousMethod }
+            ? {
+                ...r,
+                paid: previousPaid,
+                paid_at: previousPaidAt,
+                payment_method: previousMethod,
+              }
             : r,
         ),
       );
@@ -798,10 +1187,14 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     const { row } = paidMethodModal;
     const previousPaid = row.paid;
     const previousMethod = row.payment_method;
+    const previousPaidAt = row.paid_at;
+    const paidAt = localDateIso();
     setPaidMethodSaving(true);
     setRows((prev) =>
       prev.map((r) =>
-        r.listKey === row.listKey ? { ...r, paid: true, payment_method: method } : r,
+        r.listKey === row.listKey
+          ? { ...r, paid: true, paid_at: paidAt, payment_method: method }
+          : r,
       ),
     );
     try {
@@ -813,7 +1206,12 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
       setRows((prev) =>
         prev.map((r) =>
           r.listKey === row.listKey
-            ? { ...r, paid: previousPaid, payment_method: previousMethod }
+            ? {
+                ...r,
+                paid: previousPaid,
+                paid_at: previousPaidAt,
+                payment_method: previousMethod,
+              }
             : r,
         ),
       );
@@ -873,64 +1271,93 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
   const categoryOptions = useMemo(() => {
     const labels = new Set<string>();
     visibleRows.forEach((row) => {
-      if (filterKind && row.kind !== filterKind) return;
+      if (filterKinds.length && !filterKinds.includes(row.kind)) return;
       const label = String(row.category_label || '').trim();
       if (label) labels.add(label);
     });
     return [...labels].sort((a, b) => a.localeCompare(b));
-  }, [visibleRows, filterKind]);
+  }, [visibleRows, filterKinds]);
 
   const vendorOptions = useMemo(() => {
-    const byKey = new Map<string, string>();
+    const byKey = new Map<string, { label: string; imageUrl: string | null }>();
     visibleRows.forEach((row) => {
-      if (filterKind && row.kind !== filterKind) return;
+      if (filterKinds.length && !filterKinds.includes(row.kind)) return;
       const label = String(row.vendor_label || '').trim();
       if (!label) return;
       const key = row.firm_id ? `firm:${row.firm_id}` : `vendor:${label.toLowerCase()}`;
-      if (!byKey.has(key)) byKey.set(key, label);
+      const imageUrl = String(row.firm_image_url || '').trim() || null;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, { label, imageUrl });
+        return;
+      }
+      if (!existing.imageUrl && imageUrl) {
+        byKey.set(key, { label: existing.label, imageUrl });
+      }
     });
     return [...byKey.entries()]
-      .map(([value, label]) => ({ value, label }))
+      .map(([value, meta]) => ({ value, label: meta.label, imageUrl: meta.imageUrl }))
       .sort((a, b) => a.label.localeCompare(b.label));
-  }, [visibleRows, filterKind]);
+  }, [visibleRows, filterKinds]);
 
   useEffect(() => {
-    if (filterCategory && !categoryOptions.includes(filterCategory)) {
-      setFilterCategory('');
-    }
-  }, [categoryOptions, filterCategory]);
+    setFilterCategories((prev) => {
+      const next = prev.filter((value) => categoryOptions.includes(value));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [categoryOptions]);
 
   useEffect(() => {
-    if (filterVendor && !vendorOptions.some((opt) => opt.value === filterVendor)) {
-      setFilterVendor('');
-    }
-  }, [vendorOptions, filterVendor]);
+    const allowed = new Set(vendorOptions.map((opt) => opt.value));
+    setFilterVendors((prev) => {
+      const next = prev.filter((value) => allowed.has(value));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [vendorOptions]);
 
   const filteredRows = useMemo(() => {
     return visibleRows.filter((row) => {
-      if (filterKind && row.kind !== filterKind) return false;
-      if (filterCategory) {
+      if (filterKinds.length && !filterKinds.includes(row.kind)) return false;
+      if (filterCategories.length) {
         const label = String(row.category_label || '').trim();
-        if (label !== filterCategory) return false;
+        if (!filterCategories.includes(label)) return false;
       }
-      if (filterVendor) {
+      if (filterVendors.length) {
         const label = String(row.vendor_label || '').trim();
-        if (filterVendor.startsWith('firm:')) {
-          if (`firm:${row.firm_id || ''}` !== filterVendor) return false;
-        } else if (filterVendor.startsWith('vendor:')) {
-          if (`vendor:${label.toLowerCase()}` !== filterVendor) return false;
-        } else {
-          return false;
-        }
+        const firmKey = row.firm_id ? `firm:${row.firm_id}` : '';
+        const vendorKey = label ? `vendor:${label.toLowerCase()}` : '';
+        const matched = filterVendors.some(
+          (selected) => selected === firmKey || selected === vendorKey,
+        );
+        if (!matched) return false;
       }
       if (filterPaid) {
         if (!financeExpenseKindSupportsPaid(row.kind)) return false;
         if (filterPaid === 'paid' && !row.paid) return false;
         if (filterPaid === 'unpaid' && row.paid) return false;
       }
+      if (filterRecurring) {
+        const isRecurring = Boolean(row.recurrence_frequency);
+        if (filterRecurring === 'recurring' && !isRecurring) return false;
+        if (filterRecurring === 'one_time' && isRecurring) return false;
+      }
+      if (filterDocumentType) {
+        const hasType = (row.documents || []).some(
+          (doc) => doc.document_type === filterDocumentType,
+        );
+        if (!hasType) return false;
+      }
       return true;
     });
-  }, [visibleRows, filterKind, filterCategory, filterVendor, filterPaid]);
+  }, [
+    visibleRows,
+    filterKinds,
+    filterCategories,
+    filterVendors,
+    filterPaid,
+    filterRecurring,
+    filterDocumentType,
+  ]);
 
   const tableTotals = useMemo(() => {
     let amountNis = 0;
@@ -971,83 +1398,188 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
     );
   }
 
+  if (futurePaymentsOpen) {
+    return (
+      <FuturePaymentsPage
+        canManageRestrictedKinds={canManageRestrictedKinds}
+        onBack={() => {
+          setFuturePaymentsOpen(false);
+          refreshExpenses();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="space-y-6">
       <div className="space-y-3">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-3">
-          <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
-            <div className="h-[4.5rem] w-[11.5rem] shrink-0 sm:w-52 [&>button]:h-full [&>button]:w-full">
-              <TotalPill
-                label="Total Expenses"
-                icon={BanknotesIcon}
-                theme={EXPENSE_SUMMARY_THEMES.total}
-                value={formatFinanceExpenseAmount(totalNis, 'ILS')}
-                isZero={!totalNis}
-                loading={loading && rows.length === 0}
-                active={!filterKind}
-                onClick={() => setFilterKind('')}
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-stretch sm:justify-between sm:gap-4">
+          <div className="grid min-w-0 flex-1 grid-cols-1 items-stretch gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <ExpenseSummaryCard
+              className="w-full"
+              label="Total Expenses"
+              icon={BanknotesIcon}
+              gradient={EXPENSE_SUMMARY_GRADIENTS.total}
+              value={formatFinanceExpenseAmount(totalNis, 'ILS')}
+              loading={loading && rows.length === 0}
+              active={filterKinds.length === 0}
+              onClick={() => setFilterKinds([])}
+            />
+            <ExpenseSummaryCard
+              className="w-full"
+              label="Total future payments"
+              hint={`Next month · ${nextMonth.label}`}
+              icon={CalendarDaysIcon}
+              gradient={EXPENSE_SUMMARY_GRADIENTS.future}
+              value={formatFinanceExpenseAmount(futurePaymentsNis, 'ILS')}
+              loading={futurePaymentsLoading}
+              title={`Total future payments for ${nextMonth.label} — open details`}
+              onClick={() => setFuturePaymentsOpen(true)}
+            />
+            <div ref={dueTodayBoxRef} className="relative h-full w-full">
+              <ExpenseSummaryCard
+                className="w-full"
+                label="Due today"
+                hint={`${dueTodayRows.length} payment${dueTodayRows.length === 1 ? '' : 's'}`}
+                icon={dueTodayOpen ? ChevronUpIcon : ChevronDownIcon}
+                gradient={EXPENSE_SUMMARY_GRADIENTS.due_today}
+                value={formatFinanceExpenseAmount(dueTodayNis, 'ILS')}
+                active={dueTodayOpen}
+                ariaExpanded={dueTodayOpen}
+                title="Payments due today"
+                onClick={() => {
+                  setDebtOpen(false);
+                  setDueTodayOpen((prev) => !prev);
+                }}
               />
+              {dueTodayOpen ? (
+                <div className="absolute left-0 top-full z-40 mt-1 w-[22rem] max-w-[min(22rem,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-amber-200 bg-white shadow-xl">
+                  <div className="border-b border-amber-100 px-3 py-2">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-amber-800">
+                      Due today
+                    </p>
+                  </div>
+                  {dueTodayRows.length === 0 ? (
+                    <p className="px-3 py-4 text-sm text-slate-500">Nothing due today.</p>
+                  ) : (
+                    <ul className="max-h-72 overflow-y-auto py-1">
+                      {dueTodayRows.map((row) => (
+                        <li key={row.listKey}>
+                          <button
+                            type="button"
+                            className="flex w-full items-start justify-between gap-3 px-3 py-2.5 text-left hover:bg-amber-50"
+                            onClick={() => {
+                              setDueTodayOpen(false);
+                              openEdit(row);
+                            }}
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-slate-800">
+                                {row.vendor_label || FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
+                              </p>
+                              <p className="truncate text-xs text-slate-500">
+                                {FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
+                                {row.category_label ? ` · ${row.category_label}` : ''}
+                                {row.recurrence_frequency
+                                  ? ` · ${FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL[row.recurrence_frequency]}`
+                                  : ''}
+                              </p>
+                            </div>
+                            <span className="shrink-0 text-sm font-semibold tabular-nums text-slate-800">
+                              {formatFinanceExpenseAmount(
+                                nisAmountByRow.get(row.listKey) ?? row.amount,
+                                nisAmountByRow.has(row.listKey) ? 'ILS' : row.currency_code,
+                              )}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : null}
             </div>
-            <div
-              className="flex h-[4.5rem] w-[13.5rem] shrink-0 items-center justify-between gap-2 rounded-2xl border border-[#f7d7e1] bg-[#fdf0f4] px-3 py-2.5 shadow-sm sm:w-56"
-              title={`Total future payments for ${nextMonth.label}`}
-            >
-              <div className="min-w-0">
-                <p className="truncate text-sm font-semibold leading-tight text-[#7a2f4a] sm:text-base">
-                  Total future payments
-                </p>
-                <p className="truncate text-[11px] font-medium leading-tight text-[#a4687f]">
-                  Next month · {nextMonth.label}
-                </p>
-                {futurePaymentsLoading ? (
-                  <span className="loading loading-spinner loading-xs mt-0.5" />
-                ) : (
-                  <p
-                    className={`truncate text-sm font-bold leading-tight tabular-nums sm:text-base ${
-                      futurePaymentsNis ? 'text-[#7a2f4a]' : 'text-[#a4687f]'
-                    }`}
-                  >
-                    {formatFinanceExpenseAmount(futurePaymentsNis, 'ILS')}
-                  </p>
-                )}
-              </div>
-              <div className="shrink-0 p-1">
-                <CalendarDaysIcon className="h-8 w-8 text-[#d6336c]" aria-hidden />
-              </div>
+            <div ref={debtBoxRef} className="relative h-full w-full">
+              <ExpenseSummaryCard
+                className="w-full"
+                label="Debt"
+                hint={debtLoading ? 'Loading…' : `${visibleDebtRows.length} overdue`}
+                icon={ExclamationTriangleIcon}
+                gradient={EXPENSE_SUMMARY_GRADIENTS.debt}
+                value={formatFinanceExpenseAmount(debtNis, 'ILS')}
+                loading={debtLoading}
+                active={debtOpen}
+                ariaExpanded={debtOpen}
+                title="Overdue unpaid expenses"
+                onClick={() => {
+                  setDueTodayOpen(false);
+                  setDebtOpen((prev) => !prev);
+                }}
+              />
+              {debtOpen ? (
+                <div className="absolute left-0 top-full z-40 mt-1 w-[22rem] max-w-[min(22rem,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-rose-200 bg-white shadow-xl">
+                  <div className="border-b border-rose-100 px-3 py-2">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-rose-800">
+                      Overdue unpaid
+                    </p>
+                  </div>
+                  {visibleDebtRows.length === 0 ? (
+                    <p className="px-3 py-4 text-sm text-slate-500">No overdue unpaid expenses.</p>
+                  ) : (
+                    <ul className="max-h-72 overflow-y-auto py-1">
+                      {visibleDebtRows.map((row) => (
+                        <li key={row.listKey}>
+                          <button
+                            type="button"
+                            className="flex w-full items-start justify-between gap-3 px-3 py-2.5 text-left hover:bg-rose-50"
+                            onClick={() => {
+                              setDebtOpen(false);
+                              openEdit(row);
+                            }}
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-slate-800">
+                                {row.vendor_label || FINANCE_EXPENSE_KIND_LABEL[row.kind] || row.kind}
+                              </p>
+                              <p className="truncate text-xs text-slate-500">
+                                Due {formatDate(row.due_date)}
+                                {row.category_label ? ` · ${row.category_label}` : ''}
+                              </p>
+                            </div>
+                            <span className="shrink-0 text-sm font-semibold tabular-nums text-rose-800">
+                              {formatFinanceExpenseAmount(
+                                debtNisByRow.get(row.listKey) ?? row.amount,
+                                debtNisByRow.has(row.listKey) ? 'ILS' : row.currency_code,
+                              )}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : null}
             </div>
-            <button
-              type="button"
-              onClick={() => setShowKindTotals((prev) => !prev)}
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1 py-0.5 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
-              aria-expanded={showKindTotals}
-            >
-              {showKindTotals ? 'Less' : 'More'}
-              {showKindTotals ? (
-                <ChevronUpIcon className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDownIcon className="h-3.5 w-3.5" />
-              )}
-            </button>
           </div>
 
-          <div className="grid min-h-[4.5rem] w-full grid-cols-[1.2fr_1.8fr] overflow-hidden rounded-2xl bg-gradient-to-tr from-teal-600 via-emerald-500 to-green-500 shadow-xl sm:w-72">
+          <div className="grid w-full grid-cols-[1.2fr_1.8fr] overflow-hidden rounded-2xl bg-gradient-to-tr from-slate-600 via-slate-500 to-zinc-500 shadow-xl sm:w-72">
             <button
               type="button"
               onClick={() => {
                 setOpenCashTransactionOnEntry(false);
                 setCashBoxOpen(true);
               }}
-              className="group flex min-h-[4.5rem] flex-col items-start justify-center px-3 py-2.5 text-left text-white transition hover:bg-white/10"
+              className="group flex h-full min-h-[7.5rem] flex-col items-start justify-center px-4 py-5 text-left text-white transition hover:bg-white/10"
             >
-              <p className="text-xs font-semibold uppercase tracking-wide text-white/80">Cash box</p>
-              <p className="text-left text-lg font-bold tabular-nums text-white">
+              <p className="text-sm font-medium text-white/90">Cash box</p>
+              <p className="text-left text-lg font-bold tabular-nums text-white sm:text-xl">
                 {formatCashBoxNis(cashBoxBalance)}
               </p>
             </button>
-            <div className="grid grid-cols-2">
+            <div className="grid grid-cols-2 border-l border-white/20 bg-white">
               <button
                 type="button"
-                className="flex items-center justify-center bg-emerald-600 px-2 text-sm font-semibold text-white transition hover:bg-emerald-700"
+                className="flex items-center justify-center px-2 text-sm font-semibold text-emerald-600 transition hover:bg-emerald-50"
                 onClick={() => {
                   setCashTransactionDirection('add');
                   setOpenCashTransactionOnEntry(true);
@@ -1058,7 +1590,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
               </button>
               <button
                 type="button"
-                className="flex items-center justify-center bg-rose-600 px-2 text-sm font-semibold text-white transition hover:bg-rose-700"
+                className="flex items-center justify-center border-l border-slate-200 px-2 text-sm font-semibold text-rose-600 transition hover:bg-rose-50"
                 onClick={() => {
                   setCashTransactionDirection('remove');
                   setOpenCashTransactionOnEntry(true);
@@ -1071,22 +1603,49 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border-none bg-[#391BC8] px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#2f16aa]"
+            onClick={openCreate}
+          >
+            <PlusIcon className="h-4 w-4" />
+            Add expense
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowKindTotals((prev) => !prev)}
+            className="inline-flex items-center gap-0.5 rounded-full px-1 py-0.5 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+            aria-expanded={showKindTotals}
+          >
+            {showKindTotals ? 'Less' : 'More'}
+            {showKindTotals ? (
+              <ChevronUpIcon className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDownIcon className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+
         {showKindTotals ? (
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {visibleKindTotals.map((kindMeta) => {
               const kindTotalNis = totalsByKind.get(kindMeta.id) || 0;
               return (
-                <TotalPill
+                <ExpenseSummaryCard
                   key={kindMeta.id}
                   label={kindMeta.label}
                   icon={kindMeta.icon}
-                  theme={EXPENSE_SUMMARY_THEMES[kindMeta.id]}
+                  gradient={EXPENSE_SUMMARY_GRADIENTS[kindMeta.id]}
                   value={formatFinanceExpenseAmount(kindTotalNis, 'ILS')}
-                  isZero={!kindTotalNis}
                   loading={loading && rows.length === 0}
-                  active={filterKind === kindMeta.id}
+                  active={filterKinds.includes(kindMeta.id)}
                   onClick={() =>
-                    setFilterKind((prev) => (prev === kindMeta.id ? '' : kindMeta.id))
+                    setFilterKinds((prev) =>
+                      prev.includes(kindMeta.id)
+                        ? prev.filter((kind) => kind !== kindMeta.id)
+                        : [...prev, kindMeta.id],
+                    )
                   }
                 />
               );
@@ -1094,84 +1653,55 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
           </div>
         ) : null}
 
-        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
-          <label className="form-control w-full min-w-0 max-w-xs sm:w-56 sm:max-w-none">
-            <span className="label py-1">
-              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Search</span>
-            </span>
-            <div className="relative">
-              <MagnifyingGlassIcon className="pointer-events-none absolute left-4 top-1/2 z-10 h-5 w-5 -translate-y-1/2 text-gray-400" />
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+          <div className={`${FILTER_INPUT_SHELL} w-full min-w-0 max-w-xs sm:w-56 sm:max-w-none`}>
+            <div className="relative flex items-center">
+              <MagnifyingGlassIcon className="pointer-events-none absolute left-1 h-4 w-4 text-slate-400" />
               <input
-                className="input input-bordered w-full rounded-full bg-white pl-11"
-                placeholder="Search..."
+                className={`${FINANCE_OUTLINED_CONTROL} pl-7`}
+                placeholder="Search"
+                aria-label="Search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
             </div>
-          </label>
+          </div>
 
-          <label className="form-control w-full sm:w-40">
-            <span className="label py-1">
-              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Kind</span>
-            </span>
-            <select
-              className="select select-bordered w-full bg-white"
-              value={filterKind}
-              onChange={(e) => setFilterKind((e.target.value || '') as FinanceExpenseKind | '')}
-            >
-              <option value="">All kinds</option>
-              {visibleKindTotals.map((kindMeta) => (
-                <option key={kindMeta.id} value={kindMeta.id}>
-                  {kindMeta.label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <FilterSearchSelect
+            className="sm:w-44"
+            label="Kind"
+            values={filterKinds}
+            allLabel="All kinds"
+            options={visibleKindTotals.map((kindMeta) => ({
+              value: kindMeta.id,
+              label: kindMeta.label,
+            }))}
+            onChange={(next) => setFilterKinds(next as FinanceExpenseKind[])}
+          />
 
-          <label className="form-control w-full sm:w-44">
-            <span className="label py-1">
-              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Category</span>
-            </span>
-            <select
-              className="select select-bordered w-full bg-white"
-              value={filterCategory}
-              onChange={(e) => setFilterCategory(e.target.value)}
-            >
-              <option value="">All categories</option>
-              {categoryOptions.map((label) => (
-                <option key={label} value={label}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <FilterSearchSelect
+            className="sm:w-48"
+            dropdownClassName="w-[28rem] sm:w-[32rem]"
+            label="Category"
+            values={filterCategories}
+            allLabel="All categories"
+            options={categoryOptions.map((label) => ({ value: label, label }))}
+            onChange={setFilterCategories}
+          />
 
-          <label className="form-control w-full sm:w-48">
-            <span className="label py-1">
-              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">
-                Vendor / firm
-              </span>
-            </span>
-            <select
-              className="select select-bordered w-full bg-white"
-              value={filterVendor}
-              onChange={(e) => setFilterVendor(e.target.value)}
-            >
-              <option value="">All vendors</option>
-              {vendorOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <FilterSearchSelect
+            className="sm:w-52"
+            label="Vendor / firm"
+            values={filterVendors}
+            allLabel="All vendors"
+            options={vendorOptions}
+            showImages
+            onChange={setFilterVendors}
+          />
 
-          <label className="form-control w-full sm:w-36">
-            <span className="label py-1">
-              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">Paid</span>
-            </span>
+          <FinanceOutlinedField label="Paid" className="w-full sm:w-36">
             <select
-              className="select select-bordered w-full bg-white"
+              className={FINANCE_OUTLINED_SELECT}
               value={filterPaid}
               onChange={(e) => setFilterPaid((e.target.value || '') as '' | 'paid' | 'unpaid')}
             >
@@ -1179,82 +1709,149 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
               <option value="paid">Paid</option>
               <option value="unpaid">Not paid</option>
             </select>
-          </label>
+          </FinanceOutlinedField>
 
-          <label className="form-control w-full sm:w-40">
-            <span className="label py-1">
-              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">From</span>
-            </span>
-            <input
-              type="date"
-              className="input input-bordered w-full bg-white"
-              value={dateFrom}
-              onChange={(e) => setDateFrom(e.target.value)}
-            />
-          </label>
+          <FinanceOutlinedField label="Recurring" className="w-full sm:w-40">
+            <select
+              className={FINANCE_OUTLINED_SELECT}
+              value={filterRecurring}
+              onChange={(e) =>
+                setFilterRecurring((e.target.value || '') as '' | 'recurring' | 'one_time')
+              }
+            >
+              <option value="">All</option>
+              <option value="recurring">Recurring</option>
+              <option value="one_time">Not recurring</option>
+            </select>
+          </FinanceOutlinedField>
 
-          <label className="form-control w-full sm:w-40">
-            <span className="label py-1">
-              <span className="label-text text-xs font-semibold uppercase tracking-wide text-gray-500">To</span>
-            </span>
-            <input
-              type="date"
-              className="input input-bordered w-full bg-white"
-              value={dateTo}
-              onChange={(e) => setDateTo(e.target.value)}
-            />
-          </label>
+          <FinanceOutlinedField label="Document type" className="w-full sm:w-48">
+            <select
+              className={FINANCE_OUTLINED_SELECT}
+              value={filterDocumentType}
+              onChange={(e) =>
+                setFilterDocumentType((e.target.value || '') as FinanceExpenseDocumentType | '')
+              }
+            >
+              <option value="">All types</option>
+              {FINANCE_EXPENSE_DOCUMENT_TYPES.map((type) => (
+                <option key={type} value={type}>
+                  {FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[type]}
+                </option>
+              ))}
+            </select>
+          </FinanceOutlinedField>
 
-          <button
-            type="button"
-            className="inline-flex h-12 items-center justify-center gap-1.5 rounded-full border-none bg-[#391BC8] px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#2f16aa]"
-            onClick={openCreate}
-          >
-            <PlusIcon className="h-4 w-4" />
-            Add expense
-          </button>
+          <div className="flex w-full flex-wrap items-end gap-2 sm:w-auto">
+            <div ref={dateBasisRef} className="relative self-end pb-0.5">
+              <button
+                type="button"
+                className={`inline-flex h-10 w-10 items-center justify-center rounded-xl border transition ${
+                  dateBasisOpen || dateBasis !== 'record'
+                    ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                    : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-700'
+                }`}
+                title={`Date range uses: ${FINANCE_EXPENSE_DATE_BASIS_LABEL[dateBasis]}`}
+                aria-label="Choose date range type"
+                aria-expanded={dateBasisOpen}
+                onClick={() => setDateBasisOpen((prev) => !prev)}
+              >
+                <AdjustmentsHorizontalIcon className="h-5 w-5" aria-hidden />
+              </button>
+              {dateBasisOpen ? (
+                <div className="absolute bottom-full left-0 z-40 mb-1 w-44 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-xl sm:bottom-auto sm:top-full sm:mb-0 sm:mt-1">
+                  <p className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    From / To by
+                  </p>
+                  {(Object.keys(FINANCE_EXPENSE_DATE_BASIS_LABEL) as FinanceExpenseDateBasis[]).map(
+                    (basis) => {
+                      const selected = dateBasis === basis;
+                      return (
+                        <button
+                          key={basis}
+                          type="button"
+                          className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm transition ${
+                            selected
+                              ? 'bg-indigo-50 font-semibold text-indigo-800'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                          onClick={() => {
+                            setDateBasis(basis);
+                            setDateBasisOpen(false);
+                          }}
+                        >
+                          <span>{FINANCE_EXPENSE_DATE_BASIS_LABEL[basis]}</span>
+                          {selected ? (
+                            <CheckIcon className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden />
+                          ) : null}
+                        </button>
+                      );
+                    },
+                  )}
+                </div>
+              ) : null}
+            </div>
+
+            <FinanceOutlinedField label="From" className="min-w-0 flex-1 sm:w-40 sm:flex-none">
+              <input
+                type="date"
+                className={FINANCE_OUTLINED_CONTROL}
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+              />
+            </FinanceOutlinedField>
+
+            <FinanceOutlinedField label="To" className="min-w-0 flex-1 sm:w-40 sm:flex-none">
+              <input
+                type="date"
+                className={FINANCE_OUTLINED_CONTROL}
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+              />
+            </FinanceOutlinedField>
+          </div>
         </div>
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[72rem] table-fixed border-separate border-spacing-0 text-base">
+        <table className="w-full min-w-[72rem] table-fixed border-separate border-spacing-0 text-sm">
           {TABLE_COLGROUP}
           <thead>
             <tr>
-              <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-left text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Created by
               </th>
-              <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-left text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Date
               </th>
-              <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-left text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Kind
               </th>
-              <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-left text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Vendor / related
               </th>
-              <th className="px-4 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-left text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Category
               </th>
-              <th className="px-4 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-right text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Amount
               </th>
-              <th className="px-4 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-right text-xs font-semibold uppercase tracking-wide text-gray-500">
                 VAT
               </th>
-              <th className="px-4 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="px-4 pb-2 pt-0 text-right text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Total NIS
               </th>
-              <th className="w-24 px-1 pb-2 pt-0 text-center text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="w-24 px-1 pb-2 pt-0 text-center text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Documents
               </th>
-              <th className="w-16 px-1 pb-2 pt-0 text-center text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="w-16 px-1 pb-2 pt-0 text-center text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Paid
               </th>
-              <th className="w-36 px-2 pb-2 pt-0 text-left text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="w-36 px-2 pb-2 pt-0 text-left text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Paid by
               </th>
-              <th className="w-12 px-1 pb-2 pt-0 text-right text-sm font-semibold uppercase tracking-wide text-gray-500">
+              <th className="w-12 px-1 pb-2 pt-0 text-right text-xs font-semibold uppercase tracking-wide text-gray-500">
                 <span className="sr-only">Actions</span>
               </th>
             </tr>
@@ -1273,7 +1870,7 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
               <tr>
                 <td
                   colSpan={12}
-                  className="rounded-2xl bg-white py-10 text-center text-base text-gray-500 shadow-sm"
+                  className="rounded-2xl bg-white py-10 text-center text-sm text-gray-500 shadow-sm"
                 >
                   {visibleRows.length === 0
                     ? 'No expenses for this date range.'
@@ -1298,15 +1895,10 @@ const FinanceExpensesTab: React.FC<{ canManageRestrictedKinds?: boolean }> = ({
                       <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-500 ${rowLine}`}>
                         <div className="leading-snug">
                           <div>{formatDate(row.expense_date)}</div>
-                          {row.due_date || row.recurrence_frequency ? (
-                            <div className="mt-0.5 text-xs text-slate-400">
-                              {row.due_date ? `Due ${formatDate(row.due_date)}` : null}
-                              {row.due_date && row.recurrence_frequency ? ' · ' : null}
-                              {row.recurrence_frequency
-                                ? FINANCE_EXPENSE_RECURRENCE_FREQUENCY_LABEL[row.recurrence_frequency]
-                                : null}
-                            </div>
-                          ) : null}
+                          <DueDateBadge
+                            dueDate={row.due_date}
+                            frequency={row.recurrence_frequency}
+                          />
                         </div>
                       </td>
                       <td className={`bg-white px-4 py-3 whitespace-nowrap text-gray-500 ${rowLine}`}>

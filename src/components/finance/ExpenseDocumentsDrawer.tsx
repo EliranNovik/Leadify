@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import ReactDOM from 'react-dom';
 import {
   DocumentPlusIcon,
@@ -12,8 +12,10 @@ import SavedDocumentPickerModal from './SavedDocumentPickerModal';
 import { ensureFinanceExpenseRegistry, type FinanceExpenseEntryRow } from '../../lib/financeExpenseCreate';
 import {
   FINANCE_EXPENSE_DOC_MAX_FILES,
+  FINANCE_EXPENSE_DOCUMENT_TYPES,
   FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL,
   fetchFinanceExpenseDocumentsForEntries,
+  guessFinanceExpenseDocumentTypeFromFileName,
   signFinanceExpenseDocuments,
   uploadFinanceExpenseDocuments,
   validateFinanceExpenseDocumentFile,
@@ -28,8 +30,6 @@ type Props = {
   onOpenDocument: (docs: DocumentViewerItem[], index: number) => void;
   onChanged?: () => void;
 };
-
-const DOC_TYPES: FinanceExpenseDocumentType[] = ['invoice', 'receipt', 'other'];
 
 type PendingDoc = {
   localId: string;
@@ -58,6 +58,8 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
   const [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [entryId, setEntryId] = useState<number | null>(null);
+  const [filterType, setFilterType] = useState<FinanceExpenseDocumentType | ''>('');
+  const [uploadType, setUploadType] = useState<FinanceExpenseDocumentType>('receipt');
 
   useEffect(() => {
     if (!open || !row) {
@@ -67,12 +69,15 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
       setSavedPickerOpen(false);
       setEntryId(null);
       setLoading(false);
+      setFilterType('');
+      setUploadType('receipt');
       return;
     }
     let cancelled = false;
     const initialId = row.id > 0 ? row.id : null;
     setEntryId(initialId);
     setPendingDocs([]);
+    setFilterType('');
     const source = row.documents || [];
     setSourceDocs(source);
     if (!source.length) {
@@ -103,7 +108,7 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
     setDocs(toViewerItems(signed));
   };
 
-  const addFiles = (fileList: FileList | File[]) => {
+  const addFiles = (fileList: FileList | File[], forcedType?: FinanceExpenseDocumentType) => {
     const incoming = Array.from(fileList);
     setPendingDocs((prev) => {
       const next = [...prev];
@@ -122,7 +127,10 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
         next.push({
           localId: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 7)}`,
           file,
-          documentType: file.name.toLowerCase().includes('receipt') ? 'receipt' : 'invoice',
+          documentType:
+            forcedType ||
+            guessFinanceExpenseDocumentTypeFromFileName(file.name) ||
+            uploadType,
         });
       }
       return next;
@@ -162,6 +170,17 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
     }
   };
 
+  const filteredDocs = useMemo(() => {
+    if (!filterType) return docs;
+    return docs.filter((doc) => {
+      const source = sourceDocs.find((d) => String(d.id) === doc.id);
+      return source?.document_type === filterType;
+    });
+  }, [docs, filterType, sourceDocs]);
+
+  const filteredViewerIndex = (docId: string) =>
+    filteredDocs.findIndex((d) => d.id === docId);
+
   if (!open || !row) return null;
 
   const subtitle = [row.vendor_label, row.lead_number, row.category_label].filter(Boolean).join(' · ');
@@ -181,16 +200,51 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
           </button>
         </div>
 
+        <div className="border-b border-slate-100 px-6 py-3">
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Filter</p>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                !filterType
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+              onClick={() => setFilterType('')}
+            >
+              All
+            </button>
+            {FINANCE_EXPENSE_DOCUMENT_TYPES.map((type) => (
+              <button
+                key={type}
+                type="button"
+                className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                  filterType === type
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+                onClick={() => setFilterType(type)}
+              >
+                {FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[type]}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="flex-1 overflow-y-auto px-6 py-4">
           {loading ? (
             <div className="flex justify-center py-12">
               <span className="loading loading-spinner loading-md text-blue-600" />
             </div>
-          ) : docs.length === 0 ? (
-            <p className="pb-4 text-center text-sm text-slate-500">No documents yet. Add a file below.</p>
+          ) : filteredDocs.length === 0 ? (
+            <p className="pb-4 text-center text-sm text-slate-500">
+              {docs.length === 0
+                ? 'No documents yet. Add a file below.'
+                : 'No documents for this filter.'}
+            </p>
           ) : (
             <ul className="space-y-2">
-              {docs.map((doc, index) => {
+              {filteredDocs.map((doc) => {
                 const source = sourceDocs.find((d) => String(d.id) === doc.id);
                 const typeLabel = source
                   ? FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[source.document_type]
@@ -200,7 +254,10 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
                     <button
                       type="button"
                       className="flex w-full items-center gap-3 rounded-xl border border-slate-200 bg-white px-3 py-3 text-left hover:border-blue-300 hover:bg-blue-50/50"
-                      onClick={() => onOpenDocument(docs, index)}
+                      onClick={() => {
+                        const idx = filteredViewerIndex(doc.id);
+                        if (idx >= 0) onOpenDocument(filteredDocs, idx);
+                      }}
                     >
                       <DocumentTextIcon className="h-6 w-6 shrink-0 text-blue-600" />
                       <div className="min-w-0 flex-1">
@@ -218,6 +275,25 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
             <label className="label py-1">
               <span className="label-text font-medium text-slate-700">Add documents</span>
             </label>
+            <label className="form-control mb-2 w-full">
+              <span className="label py-1">
+                <span className="label-text text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Document type
+                </span>
+              </span>
+              <select
+                className="select select-bordered w-full bg-white"
+                value={uploadType}
+                disabled={uploading}
+                onChange={(e) => setUploadType(e.target.value as FinanceExpenseDocumentType)}
+              >
+                {FINANCE_EXPENSE_DOCUMENT_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[t]}
+                  </option>
+                ))}
+              </select>
+            </label>
             <label
               className={`flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-center ${
                 remainingSlots > 0 && !uploading
@@ -230,7 +306,7 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
               onDrop={(e) => {
                 e.preventDefault();
                 if (remainingSlots > 0 && !uploading && e.dataTransfer.files?.length) {
-                  addFiles(e.dataTransfer.files);
+                  addFiles(e.dataTransfer.files, uploadType);
                 }
               }}
             >
@@ -246,7 +322,7 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
                 disabled={remainingSlots <= 0 || uploading}
                 accept="application/pdf,image/*,.doc,.docx,.xls,.xlsx"
                 onChange={(e) => {
-                  if (e.target.files?.length) addFiles(e.target.files);
+                  if (e.target.files?.length) addFiles(e.target.files, uploadType);
                   e.target.value = '';
                 }}
               />
@@ -274,7 +350,7 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
                       <p className="text-xs text-slate-500">{Math.round(doc.file.size / 1024)} KB</p>
                     </div>
                     <select
-                      className="select select-bordered select-xs w-28"
+                      className="select select-bordered select-xs min-w-[8.5rem]"
                       value={doc.documentType}
                       disabled={uploading}
                       onChange={(e) => {
@@ -284,7 +360,7 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
                         );
                       }}
                     >
-                      {DOC_TYPES.map((t) => (
+                      {FINANCE_EXPENSE_DOCUMENT_TYPES.map((t) => (
                         <option key={t} value={t}>
                           {FINANCE_EXPENSE_DOCUMENT_TYPE_LABEL[t]}
                         </option>
@@ -328,7 +404,7 @@ const ExpenseDocumentsDrawer: React.FC<Props> = ({ open, row, onClose, onOpenDoc
           onClose={() => setSavedPickerOpen(false)}
           leadNumber={row.lead_number}
           roomLeft={remainingSlots}
-          onAttach={addFiles}
+          onAttach={(files) => addFiles(files, uploadType)}
         />
       </div>
     </div>,

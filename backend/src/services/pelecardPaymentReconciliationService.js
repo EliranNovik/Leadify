@@ -19,6 +19,7 @@ const {
   clipParamX,
   readStoredParamX,
   parseLeadContactParamX,
+  parseLeadPlanInstallmentParamX,
 } = require('../lib/pelecardParamX');
 const { pelecardChargeBelongsToPayment } = require('../lib/pelecardChargeMatch');
 
@@ -118,7 +119,10 @@ async function fetchPaymentByToken(secureToken) {
 
 /**
  * Resolve payment from Pelecard ParamX / paymentId (exact, stored ParamX,
- * leadNumber-planContactId, or truncated secure_token prefix).
+ * installment-unique lead-n/l-planId, legacy shared lead-contact, or truncated token).
+ *
+ * Never guesses among sibling installments: if more than one unpaid link could match,
+ * return null so the charge is not credited to the wrong payment_plans row.
  */
 async function fetchPaymentByCallbackRef(ref) {
   const value = String(ref || '').trim();
@@ -133,7 +137,7 @@ async function fetchPaymentByCallbackRef(ref) {
     if (exactClipped) return exactClipped;
   }
 
-  // Stored ParamX on pelecard_raw_response (lead-contact or legacy short codes)
+  // Stored ParamX on pelecard_raw_response (installment-unique or older shared codes)
   if (clipped) {
     const { data: byParamRows, error: byParamError } = await supabase
       .from('payment_links')
@@ -146,11 +150,50 @@ async function fetchPaymentByCallbackRef(ref) {
     } else if (byParamRows?.length === 1) {
       return fetchPaymentByToken(byParamRows[0].secure_token);
     } else if (byParamRows?.length > 1) {
-      console.warn('[Pelecard] Ambiguous paramX match', { paramX: clipped, count: byParamRows.length });
+      console.error('[Pelecard] Ambiguous paramX match — refusing to guess sibling installment', {
+        paramX: clipped,
+        count: byParamRows.length,
+      });
+      return null;
     }
   }
 
-  // ParamX format: {leadNumber}-{plan_contact_id}
+  // Installment-unique ParamX: {lead}-n{planId} / {lead}-l{planId}
+  const installment = parseLeadPlanInstallmentParamX(clipped || value);
+  if (installment) {
+    let query = supabase
+      .from('payment_links')
+      .select('secure_token, status, created_at, is_legacy_payment_plan')
+      .eq('payment_plan_id', installment.paymentPlanId)
+      .order('created_at', { ascending: false })
+      .limit(5);
+    if (installment.isLegacyPaymentPlan) {
+      query = query.eq('is_legacy_payment_plan', true);
+    } else {
+      query = query.or('is_legacy_payment_plan.is.null,is_legacy_payment_plan.eq.false');
+    }
+    const { data: byPlanRows, error: byPlanError } = await query;
+    if (byPlanError) {
+      logSupabaseError('fetchPaymentByCallbackRef payment_plan_id lookup failed', byPlanError);
+    } else if (byPlanRows?.length) {
+      const live = byPlanRows.filter((r) =>
+        ['processing', 'pending', 'failed'].includes(String(r.status)),
+      );
+      const preferred = live.length === 1 ? live[0] : byPlanRows.length === 1 ? byPlanRows[0] : null;
+      if (!preferred) {
+        console.error('[Pelecard] Ambiguous payment_plan_id match — refusing to guess', {
+          paramX: clipped,
+          paymentPlanId: installment.paymentPlanId,
+          isLegacy: installment.isLegacyPaymentPlan,
+          candidates: byPlanRows.length,
+        });
+        return null;
+      }
+      return fetchPaymentByToken(preferred.secure_token);
+    }
+  }
+
+  // Older shared ParamX: {leadNumber}-{plan_contact_id} — only safe when exactly one live link.
   const leadContact = parseLeadContactParamX(clipped || value);
   if (leadContact) {
     const { data: byContactRows, error: byContactError } = await supabase
@@ -158,23 +201,32 @@ async function fetchPaymentByCallbackRef(ref) {
       .select('secure_token, status, created_at')
       .eq('plan_contact_id', leadContact.planContactId)
       .order('created_at', { ascending: false })
-      .limit(5);
+      .limit(10);
     if (byContactError) {
       logSupabaseError('fetchPaymentByCallbackRef plan_contact_id lookup failed', byContactError);
     } else if (byContactRows?.length) {
-      const preferred =
-        byContactRows.find((r) => ['processing', 'pending', 'failed'].includes(String(r.status))) ||
-        byContactRows[0];
-      if (byContactRows.length > 1) {
-        console.info('[Pelecard] Resolved ParamX via plan_contact_id', {
+      const live = byContactRows.filter((r) =>
+        ['processing', 'pending', 'failed'].includes(String(r.status)),
+      );
+      if (live.length === 1) {
+        console.info('[Pelecard] Resolved legacy shared ParamX via unique live plan_contact_id link', {
           paramX: clipped,
           planContactId: leadContact.planContactId,
           leadNumber: leadContact.leadNumber,
-          candidates: byContactRows.length,
-          chosenStatus: preferred.status,
         });
+        return fetchPaymentByToken(live[0].secure_token);
       }
-      return fetchPaymentByToken(preferred.secure_token);
+      console.error(
+        '[Pelecard] Refusing legacy shared ParamX — multiple installment links share this contact',
+        {
+          paramX: clipped,
+          planContactId: leadContact.planContactId,
+          leadNumber: leadContact.leadNumber,
+          liveCandidates: live.length,
+          totalCandidates: byContactRows.length,
+        },
+      );
+      return null;
     }
   }
 
@@ -191,10 +243,11 @@ async function fetchPaymentByCallbackRef(ref) {
     } else if (prefixRows?.length === 1) {
       return fetchPaymentByToken(prefixRows[0].secure_token);
     } else if (prefixRows?.length > 1) {
-      console.warn('[Pelecard] Ambiguous secure_token prefix match', {
+      console.error('[Pelecard] Ambiguous secure_token prefix match — refusing to guess', {
         prefix: clipped,
         count: prefixRows.length,
       });
+      return null;
     }
   }
 
@@ -958,9 +1011,10 @@ async function tryReconcilePaymentLink(payment, options = {}) {
 
     for (const paramX of uniqueParams) {
       /*
-       * A ParamX of `{leadNumber}-{plan_contact_id}` is shared by every installment on the case, so
-       * asking Pelecard about it answers for whichever installment was charged most recently — not
-       * necessarily this one. Only recover through a reference that points at a single link.
+       * Older ParamX values of `{leadNumber}-{plan_contact_id}` are shared by every installment on
+       * the case, so asking Pelecard about them answers for whichever installment was charged most
+       * recently — not necessarily this one. New sessions use installment-unique ParamX
+       * (`{lead}-n|l{planId}`). Only recover through a reference that points at a single link.
        */
       if (!(await isParamXUniqueToPayment(paramX, full.id))) {
         console.warn('[Pelecard] Skipping ParamX recovery — reference is shared by several links', {

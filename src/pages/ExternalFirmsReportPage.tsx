@@ -146,6 +146,7 @@ type FirmManagementCostRow = {
   payment_confirmation: string | null;
   tax_receipt: string | null;
   expense_type_id: string | null;
+  created_by?: string | null;
   expense_types?: { label: string } | { label: string }[] | null;
   created_at: string | null;
   updated_at: string | null;
@@ -2374,7 +2375,7 @@ export default function ExternalFirmsReportPage() {
   };
 
   const COST_ROW_SELECT =
-    'id, firm_id, billing_month, amount, currency, notes, payment_confirmation, tax_receipt, expense_type_id, expense_types ( label ), created_at, updated_at';
+    'id, firm_id, billing_month, amount, currency, notes, payment_confirmation, tax_receipt, expense_type_id, expense_types ( label ), created_by, created_at, updated_at';
 
   const submitCostModal = async () => {
     if (!costModalFirmId) return;
@@ -2400,6 +2401,9 @@ export default function ExternalFirmsReportPage() {
       const firm = firms.find((f) => f.id === costModalFirmId);
       let costs = [...(firm?.firm_management_costs || [])];
       let documents = [...(firm?.firm_management_cost_documents || [])];
+      const {
+        data: { user: authUser },
+      } = await supabase.auth.getUser();
 
       if (costId) {
         const { error } = await supabase
@@ -2433,20 +2437,30 @@ export default function ExternalFirmsReportPage() {
         costRow = costs.find((r) => r.id === costId) ?? null;
         toast.success('Management cost updated');
       } else {
-        const { data, error } = await supabase
+        const insertPayload: Record<string, unknown> = {
+          firm_id: costModalFirmId,
+          billing_month,
+          amount: amt,
+          currency: FIRM_MONEY_CURRENCY,
+          notes,
+          expense_type_id,
+          created_by: authUser?.id || null,
+        };
+        let { data, error } = await supabase
           .from('firm_management_costs')
-          .insert([
-            {
-              firm_id: costModalFirmId,
-              billing_month,
-              amount: amt,
-              currency: FIRM_MONEY_CURRENCY,
-              notes,
-              expense_type_id,
-            },
-          ])
+          .insert([insertPayload])
           .select(COST_ROW_SELECT)
           .single();
+        if (error && /created_by|schema cache|column/i.test(error.message || '')) {
+          delete insertPayload.created_by;
+          ({ data, error } = await supabase
+            .from('firm_management_costs')
+            .insert([insertPayload])
+            .select(
+              'id, firm_id, billing_month, amount, currency, notes, payment_confirmation, tax_receipt, expense_type_id, expense_types ( label ), created_at, updated_at',
+            )
+            .single());
+        }
         if (error) throw error;
         costRow = data as FirmManagementCostRow;
         costId = costRow.id;

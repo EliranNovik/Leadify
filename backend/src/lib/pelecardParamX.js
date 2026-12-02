@@ -2,14 +2,17 @@
  * Pelecard ParamX is free text capped at ~19 characters (AdditionalDetailsParamX /
  * “more information” in the merchant UI).
  *
- * Preferred value: `{leadNumber}-{plan_contact_id}` from payment_links
- * (e.g. `12345-678` or `12345.2-678` for subleads).
+ * Installment-unique value (preferred):
+ *   `{leadNumber}-n{payment_plan_id}`  — new payment_plans row
+ *   `{leadNumber}-l{payment_plan_id}`  — legacy finances_paymentplanrow
+ * Lead is truncated if needed; the `-n`/`-l` + plan id is never truncated so siblings
+ * with the same amount cannot share a Pelecard reference.
  *
- * Lead number sources:
- * - New leads: `leads.lead_number` via payment_links.client_id → leads.id
- * - Legacy leads: payment_links.legacy_id (= leads_lead.id), which is the display lead number
+ * Legacy shared value (older sessions only):
+ *   `{leadNumber}-{plan_contact_id}` — same for every installment on a contact.
+ * Callbacks still parse this, but reconciliation must not guess among siblings.
  *
- * Fallback: short random code when lead/contact are missing.
+ * Fallback: short random code when plan id is missing.
  */
 
 const PELECARD_PARAM_X_MAX = 19;
@@ -43,6 +46,15 @@ function parseLegacyNumericId(raw) {
   if (!/^\d+$/.test(digits)) return null;
   const n = parseInt(digits, 10);
   return Number.isFinite(n) ? n : null;
+}
+
+function paymentPlanIdForParamX(payment) {
+  if (payment?.payment_plan_id == null || String(payment.payment_plan_id).trim() === '') {
+    return null;
+  }
+  const digits = String(payment.payment_plan_id).trim();
+  if (!/^\d+$/.test(digits)) return null;
+  return digits;
 }
 
 /**
@@ -135,8 +147,31 @@ async function ensureLeadNumberForParamX(payment, supabase) {
 }
 
 /**
- * Build ParamX as leadNumber-planContactId within the 19-char Pelecard limit.
- * Returns null when either part is missing.
+ * Unique ParamX for one installment: lead (when it fits) + n/l + payment_plan_id.
+ * Returns null when payment_plan_id is missing.
+ */
+function buildLeadPlanInstallmentParamX(payment) {
+  const planId = paymentPlanIdForParamX(payment);
+  if (!planId) return null;
+
+  const kind = isLegacyPaymentLink(payment) ? 'l' : 'n';
+  const suffix = `-${kind}${planId}`;
+  if (suffix.length > PELECARD_PARAM_X_MAX) {
+    // Plan id alone still uniquely identifies the installment within new vs legacy.
+    return clipParamX(`${kind}${planId}`);
+  }
+
+  const lead = resolveLeadNumberForParamX(payment);
+  if (!lead) return clipParamX(`${kind}${planId}`);
+
+  const maxLead = PELECARD_PARAM_X_MAX - suffix.length;
+  if (maxLead < 1) return clipParamX(`${kind}${planId}`);
+  return clipParamX(`${lead.slice(0, maxLead)}${suffix}`);
+}
+
+/**
+ * Older shared format: leadNumber-planContactId (same for every installment on a contact).
+ * Kept for parsing historical Pelecard callbacks only — do not use for new sessions.
  */
 function buildLeadContactParamX(payment) {
   const contactId = payment?.plan_contact_id;
@@ -156,15 +191,52 @@ function buildLeadContactParamX(payment) {
   return clipParamX(`${leadPart}${sep}${contactPart}`);
 }
 
-/** @deprecated Use buildLeadContactParamX */
+/** @deprecated Use buildLeadPlanInstallmentParamX */
 function buildLeadPlanParamX(payment) {
-  return buildLeadContactParamX(payment);
+  return buildLeadPlanInstallmentParamX(payment);
 }
 
 /**
- * Parse `{lead}-{planContactId}` ParamX. Contact id is the trailing numeric segment.
+ * Parse installment-unique ParamX: `{lead}-n{planId}` / `{lead}-l{planId}` / `n{planId}` / `l{planId}`.
+ */
+function parseLeadPlanInstallmentParamX(raw) {
+  const value = clipParamX(raw);
+  if (!value) return null;
+
+  const withLead = value.match(/^(.*)-(n|l)(\d+)$/i);
+  if (withLead) {
+    const leadNumber = String(withLead[1] || '').trim();
+    const kind = String(withLead[2] || '').toLowerCase();
+    const paymentPlanId = Number(withLead[3]);
+    if (!Number.isFinite(paymentPlanId)) return null;
+    return {
+      leadNumber: leadNumber || null,
+      paymentPlanId,
+      isLegacyPaymentPlan: kind === 'l',
+    };
+  }
+
+  const bare = value.match(/^(n|l)(\d+)$/i);
+  if (bare) {
+    const kind = String(bare[1] || '').toLowerCase();
+    const paymentPlanId = Number(bare[2]);
+    if (!Number.isFinite(paymentPlanId)) return null;
+    return {
+      leadNumber: null,
+      paymentPlanId,
+      isLegacyPaymentPlan: kind === 'l',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Parse older `{lead}-{planContactId}` ParamX. Contact id is the trailing numeric segment.
+ * Must run only after installment-unique parse fails (that format also ends in digits).
  */
 function parseLeadContactParamX(raw) {
+  if (parseLeadPlanInstallmentParamX(raw)) return null;
   const value = clipParamX(raw);
   if (!value) return null;
   const match = value.match(/^(.*)-(\d+)$/);
@@ -175,8 +247,17 @@ function parseLeadContactParamX(raw) {
   return { leadNumber, planContactId };
 }
 
-/** @deprecated Use parseLeadContactParamX */
+/** @deprecated Use parseLeadContactParamX / parseLeadPlanInstallmentParamX */
 function parseLeadPlanParamX(raw) {
+  const installment = parseLeadPlanInstallmentParamX(raw);
+  if (installment) {
+    return {
+      leadNumber: installment.leadNumber,
+      paymentPlanId: installment.paymentPlanId,
+      planContactId: null,
+      isLegacyPaymentPlan: installment.isLegacyPaymentPlan,
+    };
+  }
   const parsed = parseLeadContactParamX(raw);
   if (!parsed) return null;
   return {
@@ -200,10 +281,14 @@ function readStoredParamX(payment) {
 }
 
 /**
- * Prefer lead number + plan_contact_id; never send a long secure_token
+ * Prefer installment-unique lead+plan id. Never send a long secure_token
  * (Pelecard truncates ~19 and used to show clipped `payment_176…` values).
  */
 function resolvePelecardParamX(payment, secureToken) {
+  const fromInstallment = buildLeadPlanInstallmentParamX(payment);
+  if (fromInstallment) return fromInstallment;
+
+  // Only if payment_plan_id is missing — last resort shared contact format / stored / random.
   const fromLeadContact = buildLeadContactParamX(payment);
   if (fromLeadContact) return fromLeadContact;
 
@@ -235,8 +320,10 @@ module.exports = {
   sanitizeLeadNumberForParamX,
   resolveLeadNumberForParamX,
   ensureLeadNumberForParamX,
+  buildLeadPlanInstallmentParamX,
   buildLeadContactParamX,
   buildLeadPlanParamX,
+  parseLeadPlanInstallmentParamX,
   parseLeadContactParamX,
   parseLeadPlanParamX,
   generatePelecardParamX,

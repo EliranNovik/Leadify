@@ -1,13 +1,10 @@
 /**
  * Does this Pelecard charge belong to this payment link?
  *
- * Pelecard identifies a charge by ParamX, which we build as `{leadNumber}-{plan_contact_id}` — the
- * same string for every installment on a case. So "is there an approved charge under this
- * reference?" can answer yes about a *sibling* installment, and the row being reconciled would adopt
- * a charge it never had. That is how an uncharged installment reached `status = 'paid'` carrying
- * another row's approval number and amount.
- *
- * The amount is the one piece of the charge that is specific to the row, so it is what decides.
+ * New sessions send an installment-unique ParamX (`{lead}-n|l{payment_plan_id}`). Older sessions
+ * used `{leadNumber}-{plan_contact_id}`, which is the same for every installment on a case — so a
+ * charge under that reference could be adopted by a sibling link. Amount matching remains a
+ * defense-in-depth gate for those older shared references (and any future mis-resolution).
  */
 
 const { extractTransactionTotalAgorot } = require('./pelecardTransactionFields');

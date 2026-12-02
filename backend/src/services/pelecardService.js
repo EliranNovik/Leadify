@@ -514,6 +514,7 @@ async function createPaymentSession(payment, secureToken, profile = 'production'
     profile: config.profile,
     terminal: config.terminal,
     ParamX: paymentRef,
+    paymentPlanId: paymentWithLead?.payment_plan_id ?? null,
     planContactId: paymentWithLead?.plan_contact_id ?? null,
     leadNumber: resolveLeadNumberForParamX(paymentWithLead),
     isLegacyLead: Boolean(

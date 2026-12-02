@@ -1,9 +1,9 @@
 import type { DocumentViewerItem } from '../components/DocumentViewerModal';
 import {
   fetchFinanceExpenseDocumentsForEntries,
+  normalizeFinanceExpenseDocumentType,
   signFinanceExpenseDocuments,
   type FinanceExpenseDocumentRow,
-  type FinanceExpenseDocumentType,
 } from './financeExpenseDocuments';
 import { supabase } from './supabase';
 
@@ -29,11 +29,10 @@ function parseDocRows(raw: unknown): FinanceExpenseDocumentRow[] {
       const entryId = Number(row?.entry_id);
       const storagePath = String(row?.storage_path || '').trim();
       if (!Number.isFinite(id) || !storagePath) return null;
-      const documentType = String(row?.document_type || 'invoice') as FinanceExpenseDocumentType;
       return {
         id,
         entry_id: Number.isFinite(entryId) ? entryId : 0,
-        document_type: documentType === 'receipt' || documentType === 'other' ? documentType : 'invoice',
+        document_type: normalizeFinanceExpenseDocumentType(row?.document_type),
         file_name: String(row?.file_name || 'file'),
         mime_type: row?.mime_type != null ? String(row.mime_type) : null,
         storage_path: storagePath,
