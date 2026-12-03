@@ -585,7 +585,7 @@ const PortalDashboardTab: React.FC<Props> = ({
   }
 
   const lead = summary.lead;
-  const coverKey = `case::${lead.lead_number}::${lead.display_name}`;
+  const coverKey = `case::${lead.lead_number ?? ''}::${lead.display_name ?? ''}`;
   const preferHebrewName = locale.toLowerCase().startsWith('he');
   const pickTeamName = (en: string | null | undefined, he: string | null | undefined) => {
     const english = en?.trim() || '';
@@ -624,23 +624,28 @@ const PortalDashboardTab: React.FC<Props> = ({
       department: summary.department_manager_department || summary.main_category_name,
     },
   ].filter((role) => {
-    const displayName = role.name?.trim() || '';
+    const displayName = String(role.name ?? '').trim();
     return Boolean(displayName) && displayName !== '—' && displayName !== 'Not assigned';
   });
 
   // Same employee in multiple roles → show once, preferring Case Handler over Legal Assistant.
   const preferredRoleByName = new Map<string, (typeof rolesWithPeople)[number]>();
   for (const role of rolesWithPeople) {
-    const nameKey = (role.lookupName || role.name!).trim().toLowerCase();
+    const nameKey = String(role.lookupName || role.name || '')
+      .trim()
+      .toLowerCase();
+    if (!nameKey) continue;
     const existing = preferredRoleByName.get(nameKey);
     if (!existing || ROLE_PRIORITY[role.key] < ROLE_PRIORITY[existing.key]) {
       preferredRoleByName.set(nameKey, role);
     }
   }
-  const roles = rolesWithPeople.filter(
-    (role) =>
-      preferredRoleByName.get((role.lookupName || role.name!).trim().toLowerCase()) === role,
-  );
+  const roles = rolesWithPeople.filter((role) => {
+    const nameKey = String(role.lookupName || role.name || '')
+      .trim()
+      .toLowerCase();
+    return Boolean(nameKey) && preferredRoleByName.get(nameKey) === role;
+  });
 
   const rolePhotoByName = new Map<string, string>();
   for (const role of roles) {
@@ -915,8 +920,9 @@ const PortalDashboardTab: React.FC<Props> = ({
         </div>
         <div className={TEAM_ROW_CLASS}>
             {roles.map((role) => {
-              const displayName = role.name!.trim();
-              const lookupName = (role.lookupName || displayName).trim();
+              const displayName = String(role.name ?? '').trim();
+              if (!displayName) return null;
+              const lookupName = String(role.lookupName || displayName).trim() || displayName;
               const photoUrl =
                 role.photo?.trim() ||
                 rolePhotoByName.get(lookupName.toLowerCase()) ||

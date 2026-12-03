@@ -328,7 +328,18 @@ export async function portalGetClientNeededDocuments(): Promise<PortalNeededDocu
     p_token: tokenOrThrow(),
   });
   if (error) {
-    if (error.code === '42883' || error.code === 'PGRST202') return [];
+    // Missing RPC in a given env (404 / undefined_function) must not break the portal.
+    const code = String(error.code || '');
+    const message = String(error.message || '').toLowerCase();
+    if (
+      code === '42883' ||
+      code === 'PGRST202' ||
+      code === 'PGRST204' ||
+      message.includes('could not find the function') ||
+      message.includes('does not exist')
+    ) {
+      return [];
+    }
     throw error;
   }
   if (!data || data.ok === false) return [];

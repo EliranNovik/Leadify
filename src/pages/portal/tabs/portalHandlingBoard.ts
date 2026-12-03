@@ -52,8 +52,9 @@ function pickName(
   return en || he;
 }
 
-function usableName(name: string): string | null {
-  const trimmed = name.trim();
+function usableName(name: string | null | undefined): string | null {
+  if (name == null) return null;
+  const trimmed = String(name).trim();
   if (!trimmed || trimmed === '—' || trimmed === 'Not assigned' || trimmed === '---') return null;
   return trimmed;
 }

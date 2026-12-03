@@ -77,8 +77,16 @@ const PortalHandlingJourney: React.FC<{ board: PortalHandlingBoard }> = ({ board
   const lineFill = board.activeStageId <= 1 ? '0%' : board.activeStageId === 2 ? '50%' : '100%';
   const team: Array<{ person: PortalHandlingPerson; lines: string[] }> = [];
   const addTeamLine = (person: PortalHandlingPerson, line: string) => {
-    const key = person.name.trim().toLowerCase();
-    const existing = team.find((member) => member.person.name.trim().toLowerCase() === key);
+    const key = String(person.name ?? '')
+      .trim()
+      .toLowerCase();
+    if (!key) return;
+    const existing = team.find(
+      (member) =>
+        String(member.person.name ?? '')
+          .trim()
+          .toLowerCase() === key,
+    );
     if (!existing) {
       team.push({ person, lines: [line] });
       return;
