@@ -2,10 +2,14 @@
   "nav": {
     "dashboard": "לוח בקרה",
     "caseStatus": "סטטוס התיק",
-    "finance": "כספים",
+    "finance": "תשלומים",
+    "payments": "תשלומים",
     "documents": "מסמכים",
-    "myContacts": "אנשי הקשר שלי",
-    "meetings": "פגישות",
+    "myContacts": "אנשי קשר",
+    "contacts": "אנשי קשר",
+    "meetings": "תורים",
+    "appointments": "תורים",
+    "expert": "מומחה",
     "ariaCaseSections": "אזורי התיק",
     "actions": {
       "meetings": {
@@ -26,7 +30,9 @@
   "layout": {
     "logoAlt": "משרד עורכי דין Decker Pex & Co",
     "menuOpen": "פתיחת תפריט",
-    "menuClose": "סגירת תפריט"
+    "menuClose": "סגירת תפריט",
+    "menuKicker": "תפריט",
+    "menuCase": "תיק"
   },
   "profile": {
     "caseNumber": "תיק מס׳ {{leadNumber}}",
@@ -461,7 +467,7 @@
     }
   },
   "finance": {
-    "title": "כספים",
+    "title": "תשלומים",
     "subtitle": "תשלומים ממתינים, חשבוניות והיסטוריית תשלומים.",
     "filtersAria": "מסנני כספים",
     "filters": {
@@ -565,9 +571,77 @@
     },
     "toastUploadError": "{{fileName}}: {{message}}"
   },
+  "germanDashboard": {
+    "kicker": "התיק שלך",
+    "caseType": "אזרחות גרמנית",
+    "fileNumber": "מספר תיק פנימי",
+    "applicants": "מספר המבקשים בתיק המשפחה",
+    "aktenzeichen": "מספרי תיק רשמיים (Aktenzeichen)",
+    "aktenzeichenPending": "טרם הונפק",
+    "progressTitle": "התקדמות הבקשה",
+    "progressCount": "שלב {{current}} מתוך {{total}}",
+    "youAreHere": "השלב הנוכחי",
+    "closingTitle": "יעד אחד. דרכון גרמני.",
+    "closingLine": "Decker Pex & Co. מלווים את המשפחה שלכם מהמסמך הראשון ועד האזרחות."
+  },
+  "austrianDashboard": {
+    "kicker": "התיק שלך",
+    "caseType": "אזרחות אוסטרית",
+    "fileNumber": "מספר תיק פנימי",
+    "applicants": "מספר המבקשים בתיק המשפחה",
+    "aktenzeichen": "מספרי תיק רשמיים (Geschäftszahl)",
+    "aktenzeichenPending": "טרם הונפק",
+    "progressTitle": "התקדמות הבקשה",
+    "progressCount": "שלב {{current}} מתוך {{total}}",
+    "youAreHere": "השלב הנוכחי",
+    "closingTitle": "יעד אחד. דרכון אוסטרי.",
+    "closingLine": "Decker Pex & Co. מלווים את המשפחה שלכם מהמסמך הראשון ועד האזרחות."
+  },
+  "staffEdit": {
+    "edit": "עריכה",
+    "editAria": "עריכת {{field}}",
+    "save": "שמירה",
+    "cancel": "ביטול",
+    "saved": "נשמר",
+    "saveFailed": "לא ניתן לשמור",
+    "progressHint": "לחצו על שלב כדי להעביר את התיק לשם.",
+    "progressClick": "לחצו כדי לקבוע שלב זה",
+    "progressConfirmTitle": "להעביר את התקדמות הבקשה?",
+    "progressConfirmBody": "לקבוע את השלב הנוכחי ל-“{{stage}}”?",
+    "progressConfirm": "אישור",
+    "progressSaved": "ההתקדמות עודכנה",
+    "progressFailed": "לא ניתן לעדכן את ההתקדמות"
+  },
+  "expertTab": {
+    "title": "מומחה",
+    "subtitle": "זכאות, חוות דעת המומחה ומסמכים שהוכנו לתיק.",
+    "eligibilityTitle": "זכאות",
+    "eligibility": {
+      "feasibleNoCheck": "זכאים",
+      "feasibleCheck": "זכאים, נדרשת בדיקה נוספת",
+      "notFeasible": "לא זכאים",
+      "pending": "הזכאות טרם נקבעה"
+    },
+    "sections": {
+      "s116": "אזרחות גרמנית § 116",
+      "s15": "אזרחות גרמנית § 15",
+      "s5": "אזרחות גרמנית § 5",
+      "s58c": "אזרחות אוסטרית § 58c"
+    },
+    "sectionPending": "סעיף האזרחות טרם נקבע.",
+    "opinionTitle": "חוות דעת מומחה",
+    "assignedExpert": "המומחה המשויך",
+    "unassigned": "טרם שויך",
+    "opinionEmpty": "חוות הדעת תופיע כאן לאחר שתיכתב.",
+    "documentsTitle": "מסמכי מומחה",
+    "documentsCount": "{{count}} קבצים",
+    "documentsEmpty": "עדיין לא הועלו מסמכי מומחה."
+  },
   "contacts": {
-    "title": "אנשי הקשר שלי",
-    "subtitle": "אנשים הקשורים לתיק שלכם. עדכון פרטים או תמונות פרופיל כאן.",
+    "title": "אנשי קשר",
+    "subtitle": "אנשים הקשורים לתיק שלכם, וחברי הצוות שמלווים אתכם.",
+    "assignedTeam": "הצוות המשויך",
+    "assignedTeamEmpty": "חברי הצוות יופיעו כאן לאחר שישויכו לתיק.",
     "fields": {
       "email": "דוא״ל",
       "phone": "טלפון",
@@ -602,7 +676,7 @@
     }
   },
   "meetings": {
-    "title": "פגישות",
+    "title": "תורים",
     "subtitle": "קביעת תורים וצפייה בפגישות הקרובות.",
     "joinMeeting": "הצטרפות לפגישה",
     "meetingTitleFallback": "פגישה",

@@ -73,12 +73,9 @@ export function getPortalRequestLeadNumber(req: PortalMeetingRequest): string {
       if (isSuccess && !raw.startsWith('C')) return `C${raw}`;
       return raw;
     }
+    // Without a sibling-index lookup we cannot invent master/suffix; prefer the stable row id.
     const id = String(ll.id);
-    const masterId = ll.master_id?.toString().trim();
-    if (!masterId) {
-      return ll.stage === 100 ? `C${id}` : id;
-    }
-    return `${masterId}/?`;
+    return ll.stage === 100 ? `C${id}` : id;
   }
 
   if (req.new_lead_id) return 'Unknown lead';

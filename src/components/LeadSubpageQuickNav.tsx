@@ -396,6 +396,7 @@ export default function LeadSubpageQuickNav({
           open={portalOpen}
           onOpenChange={setPortalOpen}
           showTrigger={false}
+          lead={{ id: clientId, category_id: categoryId, lead_type: leadType }}
         />
       ) : null}
     </>

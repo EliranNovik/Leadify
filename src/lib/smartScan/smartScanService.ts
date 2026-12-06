@@ -64,12 +64,16 @@ function matchesSearch(item: SmartScanItem, search?: string): boolean {
     item.lead?.leadNumber,
     item.lead?.name,
     item.detectedPersonName,
+    ...(item.applicantNames || []),
+    ...(item.applicantStatuses || []).map((row) => [row.name, row.status].filter(Boolean).join(' ')),
     item.title,
     item.documentType,
     item.suggestedDocumentType,
     item.suggestedFilename,
     item.originalFilename,
     item.batchId,
+    item.referenceNumber,
+    item.eligibilitySection,
   ]
     .filter(Boolean)
     .join(' ')

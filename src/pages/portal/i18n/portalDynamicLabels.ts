@@ -747,6 +747,13 @@ const PORTAL_HE_DESCRIPTIONS: Record<string, string> = {
   "meeting scheduled stage syncs to graph calendar creates teams meeting when online and notifies client via approved whatsapp template": "שלב נקבעה פגישה מסונכרן ליומן Graph, יוצר פגישת Teams אם מקוון ומודיע ללקוח בתבנית WhatsApp מאושרת."
 };
 
+function clientFacingRetentionLabel(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return trimmed;
+  if (/^retention$/i.test(trimmed)) return 'Ongoing support';
+  return trimmed.replace(/\bRetention\b/g, 'Ongoing support');
+}
+
 export function translatePortalDynamicLabel(
   locale: string | undefined,
   value: string | null | undefined,
@@ -754,13 +761,19 @@ export function translatePortalDynamicLabel(
 ): string {
   const raw = (value || '').trim();
   const hebrew = (hebrewValue || '').trim();
+  const english = clientFacingRetentionLabel(raw);
   if ((locale || 'en').toLowerCase().startsWith('he')) {
-    if (hebrew) return hebrew;
+    if (hebrew) {
+      return hebrew.replace(/\bשימור\b/g, 'ליווי מתמשך');
+    }
     if (!raw) return raw;
     const translated = PORTAL_HE_LABELS[normalizePortalLabelKey(raw)];
-    if (translated) return translated;
+    if (translated) {
+      return translated === 'שימור' ? 'ליווי מתמשך' : translated.replace(/\bשימור\b/g, 'ליווי מתמשך');
+    }
+    if (english !== raw) return 'ליווי מתמשך';
   }
-  return raw;
+  return english;
 }
 
 export function translatePortalDynamicDescription(

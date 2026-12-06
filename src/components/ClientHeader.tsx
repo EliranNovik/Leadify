@@ -7302,6 +7302,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                     open={clientPortalModalOpen}
                     onOpenChange={setClientPortalModalOpen}
                     showTrigger={false}
+                    lead={selectedClient}
                 />
             )}
             {selectedClient && (subEffortsStageFlags.fetchLeadSubEffortRows || isSubEffortsModalOpen) && (

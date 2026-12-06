@@ -2,10 +2,14 @@
   "nav": {
     "dashboard": "Dashboard",
     "caseStatus": "Case Status",
-    "finance": "Finance",
+    "finance": "Payments",
+    "payments": "Payments",
     "documents": "Documents",
-    "myContacts": "My contacts",
-    "meetings": "Meetings",
+    "myContacts": "Contacts",
+    "contacts": "Contacts",
+    "meetings": "Appointments",
+    "appointments": "Appointments",
+    "expert": "Expert",
     "ariaCaseSections": "Case sections",
     "actions": {
       "meetings": {
@@ -26,7 +30,9 @@
   "layout": {
     "logoAlt": "Decker Pex & Co Law Offices",
     "menuOpen": "Open menu",
-    "menuClose": "Close menu"
+    "menuClose": "Close menu",
+    "menuKicker": "Menu",
+    "menuCase": "Case"
   },
   "profile": {
     "caseNumber": "Case #{{leadNumber}}",
@@ -460,7 +466,7 @@
     }
   },
   "finance": {
-    "title": "Finance",
+    "title": "Payments",
     "subtitle": "Outstanding payments, invoices, and payment history.",
     "filtersAria": "Finance filters",
     "filters": {
@@ -564,9 +570,77 @@
     },
     "toastUploadError": "{{fileName}}: {{message}}"
   },
+  "germanDashboard": {
+    "kicker": "Your case",
+    "caseType": "German Citizenship",
+    "fileNumber": "Internal file number",
+    "applicants": "Applicants in this family file",
+    "aktenzeichen": "Official reference numbers (Aktenzeichen)",
+    "aktenzeichenPending": "Not issued yet",
+    "progressTitle": "Application progress",
+    "progressCount": "Stage {{current}} of {{total}}",
+    "youAreHere": "Current stage",
+    "closingTitle": "One destination. A German passport.",
+    "closingLine": "Decker Pex & Co. is with your family from the first document to citizenship."
+  },
+  "austrianDashboard": {
+    "kicker": "Your case",
+    "caseType": "Austrian Citizenship",
+    "fileNumber": "Internal file number",
+    "applicants": "Applicants in this family file",
+    "aktenzeichen": "Official reference numbers (Geschäftszahl)",
+    "aktenzeichenPending": "Not issued yet",
+    "progressTitle": "Application progress",
+    "progressCount": "Stage {{current}} of {{total}}",
+    "youAreHere": "Current stage",
+    "closingTitle": "One destination. An Austrian passport.",
+    "closingLine": "Decker Pex & Co. is with your family from the first document to citizenship."
+  },
+  "staffEdit": {
+    "edit": "Edit",
+    "editAria": "Edit {{field}}",
+    "save": "Save",
+    "cancel": "Cancel",
+    "saved": "Saved",
+    "saveFailed": "Could not save",
+    "progressHint": "Click a stage to move this file there.",
+    "progressClick": "Click to set this stage",
+    "progressConfirmTitle": "Move application progress?",
+    "progressConfirmBody": "Set the current stage to “{{stage}}”?",
+    "progressConfirm": "Confirm",
+    "progressSaved": "Progress updated",
+    "progressFailed": "Could not update progress"
+  },
+  "expertTab": {
+    "title": "Expert",
+    "subtitle": "Eligibility, expert opinion, and documents prepared for your file.",
+    "eligibilityTitle": "Eligibility",
+    "eligibility": {
+      "feasibleNoCheck": "Eligible",
+      "feasibleCheck": "Eligible, further review needed",
+      "notFeasible": "Not eligible",
+      "pending": "Eligibility has not been set yet"
+    },
+    "sections": {
+      "s116": "German Citizenship § 116",
+      "s15": "German Citizenship § 15",
+      "s5": "German Citizenship § 5",
+      "s58c": "Austrian Citizenship § 58c"
+    },
+    "sectionPending": "The citizenship section has not been set yet.",
+    "opinionTitle": "Expert opinion",
+    "assignedExpert": "Assigned expert",
+    "unassigned": "Not assigned yet",
+    "opinionEmpty": "The expert opinion will appear here once it is written.",
+    "documentsTitle": "Expert documents",
+    "documentsCount": "{{count}} files",
+    "documentsEmpty": "No expert documents have been uploaded yet."
+  },
   "contacts": {
-    "title": "My contacts",
-    "subtitle": "People linked to your case. Update details or profile photos here.",
+    "title": "Contacts",
+    "subtitle": "People linked to your case, and the team members assigned to you.",
+    "assignedTeam": "Assigned team",
+    "assignedTeamEmpty": "Your assigned team will appear here once they are set on the file.",
     "fields": {
       "email": "Email",
       "phone": "Phone",
@@ -601,7 +675,7 @@
     }
   },
   "meetings": {
-    "title": "Meetings",
+    "title": "Appointments",
     "subtitle": "Schedule appointments and view your upcoming meetings.",
     "joinMeeting": "Join meeting",
     "meetingTitleFallback": "Meeting",

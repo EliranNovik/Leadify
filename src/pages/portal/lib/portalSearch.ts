@@ -1,7 +1,7 @@
 import type { PortalPaymentRow } from '../../../lib/portalApi';
 import { buildPaymentPagePath } from '../../../lib/proformaPaymentLink';
 
-export type PortalSearchTab = 'summary' | 'stages' | 'finance' | 'documents' | 'contacts' | 'meetings';
+export type PortalSearchTab = 'summary' | 'stages' | 'finance' | 'documents' | 'contacts' | 'meetings' | 'expert';
 
 export type PortalSearchAction =
   | { type: 'navigate'; tab: PortalSearchTab }
@@ -20,6 +20,8 @@ export type PortalSearchEntry = {
 export type PortalSearchResult = PortalSearchEntry & { score: number };
 
 export type PortalSearchData = {
+  germanCitizenship?: boolean;
+  austrianCitizenship?: boolean;
   lead?: {
     display_name: string;
     lead_number: string;
@@ -62,7 +64,7 @@ const PAGE_ENTRIES: PortalSearchEntry[] = [
   },
   {
     id: 'page-finance',
-    title: 'Finance',
+    title: 'Payments',
     subtitle: 'Payments, invoices, and balances',
     category: 'Page',
     keywords: ['finance', 'payment', 'payments', 'pay', 'invoice', 'invoices', 'proforma', 'money', 'balance', 'due', 'overdue', 'bill'],
@@ -78,7 +80,7 @@ const PAGE_ENTRIES: PortalSearchEntry[] = [
   },
   {
     id: 'page-contacts',
-    title: 'My contacts',
+    title: 'Contacts',
     subtitle: 'People on your case',
     category: 'Page',
     keywords: [
@@ -124,11 +126,19 @@ const PAGE_ENTRIES: PortalSearchEntry[] = [
   },
   {
     id: 'page-meetings',
-    title: 'Meetings',
+    title: 'Appointments',
     subtitle: 'Schedule appointments and view upcoming meetings',
     category: 'Page',
     keywords: ['meetings', 'meeting', 'schedule', 'appointment', 'calendar', 'video', 'teams', 'zoom'],
     action: { type: 'navigate', tab: 'meetings' },
+  },
+  {
+    id: 'page-expert',
+    title: 'Expert',
+    subtitle: 'Eligibility, expert opinion, and expert documents',
+    category: 'Page',
+    keywords: ['expert', 'eligibility', 'opinion', 'section', 'citizenship'],
+    action: { type: 'navigate', tab: 'expert' },
   },
   {
     id: 'action-schedule-meeting',
@@ -182,7 +192,13 @@ function scoreEntry(entry: PortalSearchEntry, query: string, tokens: string[]): 
 }
 
 export function buildPortalSearchIndex(data: PortalSearchData): PortalSearchEntry[] {
-  const entries: PortalSearchEntry[] = [...PAGE_ENTRIES];
+  const citizenshipDashboard = Boolean(data.germanCitizenship || data.austrianCitizenship);
+  const entries: PortalSearchEntry[] = PAGE_ENTRIES.filter((entry) => {
+    if (entry.action.type !== 'navigate') return true;
+    if (entry.action.tab === 'stages') return !citizenshipDashboard;
+    if (entry.action.tab === 'expert') return citizenshipDashboard;
+    return true;
+  });
 
   if (data.lead) {
     entries.push({
@@ -200,7 +216,7 @@ export function buildPortalSearchIndex(data: PortalSearchData): PortalSearchEntr
       action: { type: 'navigate', tab: 'summary' },
     });
 
-    if (data.lead.stage_name) {
+    if (data.lead.stage_name && !citizenshipDashboard) {
       entries.push({
         id: 'case-stage',
         title: data.lead.stage_name,
@@ -235,17 +251,19 @@ export function buildPortalSearchIndex(data: PortalSearchData): PortalSearchEntr
     });
   }
 
-  for (const effort of data.subEfforts ?? []) {
-    const name = effort.sub_effort_name?.trim();
-    if (!name) continue;
-    entries.push({
-      id: `stage-${name}`,
-      title: name,
-      subtitle: 'Case milestone',
-      category: 'Case Status',
-      keywords: ['stage', 'milestone', 'status', 'progress'],
-      action: { type: 'navigate', tab: 'stages' },
-    });
+  if (!citizenshipDashboard) {
+    for (const effort of data.subEfforts ?? []) {
+      const name = effort.sub_effort_name?.trim();
+      if (!name) continue;
+      entries.push({
+        id: `stage-${name}`,
+        title: name,
+        subtitle: 'Case milestone',
+        category: 'Case Status',
+        keywords: ['stage', 'milestone', 'status', 'progress'],
+        action: { type: 'navigate', tab: 'stages' },
+      });
+    }
   }
 
   for (const doc of data.documents ?? []) {
@@ -267,7 +285,7 @@ export function buildPortalSearchIndex(data: PortalSearchData): PortalSearchEntr
       title: name,
       subtitle: member.role,
       category: 'Team',
-      keywords: ['team', 'handler', member.role.toLowerCase(), name],
+      keywords: ['team', 'handler', String(member.role ?? '').toLowerCase(), name],
       action: { type: 'navigate', tab: 'summary' },
     });
   }

@@ -31,6 +31,8 @@ const ALLOWED_TYPES = [
   'Naturalization Certificate',
   'Military Records',
   'Dissolution Hearing Summons',
+  'Application',
+  'Ermittlungsschreiben',
   'Other',
   'Unknown',
 ] as const;
@@ -51,6 +53,11 @@ type AiDocument = {
   expiryDate: string | null;
   summary: string;
   confidence: number;
+  referenceNumber: string | null;
+  eligibilitySection: string | null;
+  applicantNames: string[] | null;
+  applicantStatuses: { name: string; status: string }[] | null;
+  addresseeName: string | null;
 };
 
 type AiResult = {
@@ -145,9 +152,141 @@ function matchHebrewDocumentType(raw: string): AllowedType | null {
   return null;
 }
 
+const AKTE_RE =
+  /(?<![A-Z0-9])([A-ZÄÖÜ]{3,})\s*[-–_]?\s*(\d{8,})\s*[-–_]?\s*E\s*[-–_]?\s*(15|116)(?![A-Z0-9])/gi;
+
+function extractAktenzeichen(...texts: Array<string | null | undefined>): string | null {
+  const blob = texts.filter(Boolean).join('\n');
+  if (!blob.trim()) return null;
+  const counts = new Map<string, number>();
+  const re = new RegExp(AKTE_RE.source, 'gi');
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(blob))) {
+    const letters = String(match[1] || '').toUpperCase().replace(/[^A-ZÄÖÜ]/g, '');
+    const nums = String(match[2] || '').replace(/\D/g, '');
+    const sec = String(match[3] || '').replace(/\D/g, '');
+    if (letters.length < 3 || nums.length < 8 || (sec !== '15' && sec !== '116')) continue;
+    const normalized = `${letters}-${nums}-E${sec}`;
+    counts.set(normalized, (counts.get(normalized) || 0) + 1);
+  }
+  if (!counts.size) return null;
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+}
+
+function eligibilityFromAktenzeichen(value?: string | null): string | null {
+  const compact = String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (compact.endsWith('E116')) return 'E116';
+  if (compact.endsWith('E15')) return 'E15';
+  return null;
+}
+
+function looksLikeErmittlungsschreiben(...texts: Array<string | null | undefined>): boolean {
+  const blob = texts.filter(Boolean).join('\n');
+  if (/ermittlungsschreiben/i.test(blob)) return true;
+  return /bundesverwaltungsamt|bva\.bund\.de/i.test(blob) && Boolean(extractAktenzeichen(blob));
+}
+
+function parsePersonNames(value: unknown): string[] {
+  const parts: string[] = [];
+  const push = (raw: unknown) => {
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (text.length >= 2) parts.push(text);
+  };
+  if (Array.isArray(value)) value.forEach(push);
+  else if (typeof value === 'string' && value.trim()) {
+    value.split(/\n|;|(?:\s*,\s*)|(?:\s+und\s+)|(?:\s+and\s+)|(?:\s+&\s+)/i).forEach(push);
+  }
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const name of parts) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(name);
+  }
+  return unique;
+}
+
+function parseApplicantStatuses(
+  value: unknown,
+  fallbackNames?: unknown,
+): { name: string; status: string }[] {
+  const rows: { name: string; status: string }[] = [];
+  const seen = new Set<string>();
+  const push = (name: unknown, status: unknown) => {
+    const n = String(name || '').replace(/\s+/g, ' ').trim();
+    if (n.length < 2) return;
+    const key = n.toLowerCase();
+    const nextStatus = String(status || '').replace(/\s+/g, ' ').trim();
+    if (seen.has(key)) {
+      const existing = rows.find((row) => row.name.toLowerCase() === key);
+      if (existing && !existing.status && nextStatus) existing.status = nextStatus;
+      return;
+    }
+    seen.add(key);
+    rows.push({ name: n, status: nextStatus });
+  };
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') push(item, '');
+      else if (item && typeof item === 'object') {
+        const row = item as Record<string, unknown>;
+        push(row.name || row.applicantName || row.fullName, row.status || row.role || row.applicationStatus || row.note);
+      }
+    }
+  }
+  for (const name of parsePersonNames(fallbackNames)) {
+    if (!seen.has(name.toLowerCase())) push(name, '');
+  }
+  return rows;
+}
+
+function formatApplicantStatusSummary(
+  statuses: { name: string; status: string }[] | null | undefined,
+  names?: string[] | null,
+): string {
+  const rows = parseApplicantStatuses(statuses, names);
+  if (!rows.length) return '';
+  return [
+    'Applicants:',
+    ...rows.map((row) => (row.status ? `- ${row.name} — ${row.status}` : `- ${row.name}`)),
+  ].join('\n');
+}
+
+function looksLikeAddresseeSummary(summary: string): boolean {
+  const text = String(summary || '').trim();
+  if (!text) return false;
+  if (/\b(applicant|hier:|antragsteller|aktenzeichen)\b/i.test(text)) return false;
+  return /bundesverwaltungsamt|law office|kanzlei|rechtsanwalt|rechtsanwältin|law firm/i.test(text);
+}
+
+function withAktenzeichenSummary(
+  summary: string,
+  referenceNumber: string | null,
+  eligibilitySection: string | null,
+  applicantNames?: string[] | null,
+  applicantStatuses?: { name: string; status: string }[] | null,
+): string {
+  const current = looksLikeAddresseeSummary(summary) ? '' : String(summary || '').trim();
+  const lines: string[] = [];
+  if (referenceNumber && !/aktenzeichen/i.test(current)) lines.push(`Aktenzeichen: ${referenceNumber}`);
+  const applicantBlock = formatApplicantStatusSummary(applicantStatuses, applicantNames);
+  if (applicantBlock && !/\bapplicants?\b|hier:/i.test(current)) {
+    lines.push(applicantBlock);
+  }
+  if (eligibilitySection === 'E116' && !/E116|§\s*116/.test(current)) {
+    lines.push('Eligibility: German Citizenship § 116 (E116)');
+  } else if (eligibilitySection === 'E15' && !/E15|§\s*15/.test(current)) {
+    lines.push('Eligibility: German Citizenship § 15 (E15)');
+  }
+  if (!lines.length) return current;
+  return [lines.join('\n'), current].filter(Boolean).join('\n\n');
+}
+
 function normalizeType(value: string | null | undefined): AllowedType {
   const raw = String(value || '').trim();
   if (!raw) return 'Unknown';
+  if (looksLikeErmittlungsschreiben(raw)) return 'Ermittlungsschreiben';
   const hebrew = matchHebrewDocumentType(raw);
   if (hebrew) return hebrew;
   const exact = ALLOWED_TYPES.find((type) => type.toLowerCase() === raw.toLowerCase());
@@ -188,6 +327,9 @@ function normalizeType(value: string | null | undefined): AllowedType {
     dissolutionsummons: 'Dissolution Hearing Summons',
     windingupsummons: 'Dissolution Hearing Summons',
     corporationsauthoritysummons: 'Dissolution Hearing Summons',
+    application: 'Application',
+    ermittlungsschreiben: 'Ermittlungsschreiben',
+    ermittlung: 'Ermittlungsschreiben',
     other: 'Other',
   };
   return aliases[compact] || 'Other';
@@ -235,18 +377,64 @@ function parseModelJson(text: string): AiResult {
   return {
     documents: docs.map((row) => {
       const item = (row && typeof row === 'object' ? row : {}) as Record<string, unknown>;
+      const title = String(item.title || item.documentType || 'Document');
+      const suggestedFilename = String(item.suggestedFilename || '');
+      const summary = String(item.summary || '').trim();
+      const referenceNumber = extractAktenzeichen(
+        item.referenceNumber ? String(item.referenceNumber) : '',
+        item.aktenzeichen ? String(item.aktenzeichen) : '',
+        title,
+        summary,
+        suggestedFilename,
+      );
+      const eligibilitySection =
+        (String(item.eligibilitySection || '').toUpperCase().includes('116')
+          ? 'E116'
+          : String(item.eligibilitySection || '').toUpperCase().includes('15')
+            ? 'E15'
+            : null) || eligibilityFromAktenzeichen(referenceNumber);
+      const documentType = looksLikeErmittlungsschreiben(
+        String(item.documentType || ''),
+        title,
+        summary,
+        suggestedFilename,
+        referenceNumber,
+      )
+        ? 'Ermittlungsschreiben'
+        : String(item.documentType || 'Unknown');
+      const applicantNames = parsePersonNames(item.applicantNames);
+      const applicantStatuses = parseApplicantStatuses(item.applicantStatuses, applicantNames);
+      const addresseeName = item.addresseeName ? String(item.addresseeName).trim() : null;
+      let detectedPersonName = item.detectedPersonName ? String(item.detectedPersonName).trim() : null;
+      if (documentType === 'Ermittlungsschreiben') {
+        if (applicantNames.length) detectedPersonName = applicantNames[0];
+        else if (detectedPersonName && addresseeName && detectedPersonName.toLowerCase() === addresseeName.toLowerCase()) {
+          detectedPersonName = null;
+        }
+      }
       return {
         pageStart: Number(item.pageStart) || 1,
         pageEnd: Number(item.pageEnd) || Number(item.pageStart) || 1,
-        documentType: String(item.documentType || 'Unknown'),
-        title: String(item.title || item.documentType || 'Document'),
-        suggestedFilename: String(item.suggestedFilename || ''),
-        detectedPersonName: item.detectedPersonName ? String(item.detectedPersonName) : null,
+        documentType,
+        title,
+        suggestedFilename,
+        detectedPersonName,
         detectedCountry: item.detectedCountry ? String(item.detectedCountry) : null,
         documentDate: isoDate(item.documentDate),
         expiryDate: isoDate(item.expiryDate),
-        summary: String(item.summary || '').trim(),
+        summary: withAktenzeichenSummary(
+          summary,
+          referenceNumber,
+          eligibilitySection,
+          applicantNames,
+          applicantStatuses,
+        ),
         confidence: clampConfidence(item.confidence),
+        referenceNumber,
+        eligibilitySection,
+        applicantNames: applicantNames.length ? applicantNames : null,
+        applicantStatuses: applicantStatuses.length ? applicantStatuses : null,
+        addresseeName,
       };
     }),
     splitUncertain: parsed.splitUncertain === true,
@@ -276,6 +464,11 @@ function normalizeRanges(docs: AiDocument[], pageCount: number): AiDocument[] {
       expiryDate: null,
       summary: '',
       confidence: 0,
+      referenceNumber: null,
+      eligibilitySection: null,
+      applicantNames: null,
+      applicantStatuses: null,
+      addresseeName: null,
     }];
   }
   const clamped = docs
@@ -301,10 +494,14 @@ function classifyPrompt(fileName: string, pageCount: number) {
     'תמצית רישום / תמצית רישום ממרשם האוכלוסין / Ministry of Interior population extract = Population Registry Extract (not Unknown, not Other).',
     'תעודת זהות = ID Card Copy. תעודת לידה = Birth Certificate. תעודת נישואין = Marriage Certificate. תעודת פטירה = Death Certificate. תעודת גירושין = Divorce Certificate. דרכון = Passport. ייפוי כוח = Power of Attorney.',
     'רשות התאגידים / Israeli Corporations Authority / יחידת אכיפה ובקרה letter titled זימון לדיון or בקשת פירוק (association or company winding-up hearing summons) = Dissolution Hearing Summons (not Other, not Contract, not Unknown). Use the letter date as documentDate. Put hearing date, court, case number, and association/company name in summary.',
-    'suggestedFilename: PersonName_DocumentType_YYYY-MM-DD.pdf using underscores. Use undated if no date.',
+    'A German authority Ermittlungsschreiben (Bundesverwaltungsamt / BVA letter confirming receipt of a citizenship request) = Ermittlungsschreiben (not Application, not Other, not Contract). The Aktenzeichen appears several times but is always the same: capital letters, then digits, then E15 or E116, often hyphenated like TSIITF-202406140192-E15. Put that value in referenceNumber. Set eligibilitySection to "E15" or "E116". Use the letter date as documentDate.',
+    'Ermittlungsschreiben names: the address block at the TOP is who the letter is written TO (lawyer, law firm, or office staff). NEVER use that addressee as detectedPersonName, never put them in applicantNames, and never put them in summary. The applicants are listed after the German heading "hier:" (sometimes "Betrifft:" or "in Sachen:"). Those are the clients. Put every applicant full name in applicantNames, in letter order. Set detectedPersonName to ONLY the first applicant under hier:. If hier: is missing, leave detectedPersonName null rather than using the addressee. Put addresseeName for the top recipient so it is not used for matching.',
+    'Ermittlungsschreiben applicantStatuses: for each hier: person, {name, status} with short English status from the letter — role (main applicant / spouse / child / included family member), birth date if given, whether the application was received, documents requested for them, or any other status the letter states.',
+    'Ermittlungsschreiben summary MUST list every hier: applicant and that status, one person per line, in English. Example:\nApplicants:\n- First Last — Main applicant; application received; missing documents requested\n- Other Name — Included as spouse\nDo not put the law firm, addressee, or Bundesverwaltungsamt in summary.',
+    'suggestedFilename: PersonName_DocumentType_YYYY-MM-DD.pdf using underscores. Use the first hier: applicant, never the addressee. Use undated if no date.',
     'confidence is 0 to 1. Set splitUncertain true if boundaries are unclear.',
     'Return JSON only, no markdown:',
-    '{"documents":[{"pageStart":1,"pageEnd":1,"documentType":"Passport","title":"","suggestedFilename":"","detectedPersonName":null,"detectedCountry":null,"documentDate":null,"expiryDate":null,"summary":"","confidence":0.0}],"splitUncertain":false,"notes":""}',
+    '{"documents":[{"pageStart":1,"pageEnd":1,"documentType":"Passport","title":"","suggestedFilename":"","detectedPersonName":null,"detectedCountry":null,"documentDate":null,"expiryDate":null,"summary":"","confidence":0.0,"referenceNumber":null,"eligibilitySection":null,"applicantNames":[],"applicantStatuses":[{"name":"","status":""}],"addresseeName":null}],"splitUncertain":false,"notes":""}',
   ].join('\n');
 }
 
@@ -579,7 +776,38 @@ serve(async (req) => {
       throw new Error(`Unsupported scan type: ${mime}`);
     }
 
-    let documents = normalizeRanges(ai.documents, pageCount);
+    let documents = normalizeRanges(ai.documents, pageCount).map((doc) => {
+      const referenceNumber = extractAktenzeichen(
+        doc.referenceNumber,
+        doc.summary,
+        doc.title,
+        doc.suggestedFilename,
+        fileName,
+      );
+      const eligibilitySection = doc.eligibilitySection || eligibilityFromAktenzeichen(referenceNumber);
+      const documentType = looksLikeErmittlungsschreiben(
+        doc.documentType,
+        fileName,
+        doc.title,
+        doc.summary,
+        referenceNumber,
+      )
+        ? 'Ermittlungsschreiben'
+        : doc.documentType;
+      return {
+        ...doc,
+        documentType,
+        referenceNumber,
+        eligibilitySection,
+        summary: withAktenzeichenSummary(
+          doc.summary,
+          referenceNumber,
+          eligibilitySection,
+          doc.applicantNames,
+          doc.applicantStatuses,
+        ),
+      };
+    });
     const wantsSplit = isPdfMime(mime, fileName) && documents.length > 1;
     if (wantsSplit) {
       try {
@@ -595,11 +823,25 @@ serve(async (req) => {
     const shouldSplit = Boolean(bytes) && wantsSplit && documents.length > 1 && pageCount > 1;
     await deleteChildren(src.id);
 
+    const referenceNumber = documents.map((row) => row.referenceNumber).find(Boolean) || null;
+    const eligibilitySection = documents.map((row) => row.eligibilitySection).find(Boolean) || null;
+    const applicantNames = documents.map((row) => row.applicantNames).find((names) => Array.isArray(names) && names.length) || null;
+    const applicantStatuses =
+      documents.map((row) => row.applicantStatuses).find((rows) => Array.isArray(rows) && rows.length) || null;
+    const addresseeName = documents.map((row) => row.addresseeName).find(Boolean) || null;
     const shared = {
       source_email_id: src.source_email_id,
       source_graph_attachment_id: src.source_graph_attachment_id,
       original_filename: fileName,
-      ai_raw: ai,
+      ai_raw: {
+        ...ai,
+        documents,
+        referenceNumber,
+        eligibilitySection,
+        applicantNames,
+        applicantStatuses,
+        addresseeName,
+      },
       processed_at: nowIso(),
       updated_at: nowIso(),
       error: null,

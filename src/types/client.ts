@@ -23,14 +23,20 @@ export interface Client extends Lead {
   proposal_total?: number;
   proposal_currency?: string;
   case_manager?: string;
+  special_notes_created_by?: string;
+  special_notes_created_at?: string;
   special_notes_last_edited_by?: string;
   special_notes_last_edited_at?: string;
+  general_notes_created_by?: string;
+  general_notes_created_at?: string;
   general_notes_last_edited_by?: string;
   general_notes_last_edited_at?: string;
   tags_last_edited_by?: string;
   tags_last_edited_at?: string;
   anchor_last_edited_by?: string;
   anchor_last_edited_at?: string;
+  facts_created_by?: string;
+  facts_created_at?: string;
   facts_last_edited_by?: string;
   facts_last_edited_at?: string;
   last_stage_changed_by?: string;
@@ -41,6 +47,8 @@ export interface Client extends Lead {
   lead_type?: 'legacy' | 'new';
   handler?: string;
   file_id?: string | null;
+  /** German authority Aktenzeichen from Ermittlungsschreiben. */
+  reference_number?: string | null;
   // Legacy lead role fields
   meeting_scheduler_id?: string;
   meeting_manager_id?: string;

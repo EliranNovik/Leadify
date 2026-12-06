@@ -1,5 +1,11 @@
 import { supabase } from "./supabase";
-import { containsArabic, containsHebrew, generateFuzzyNameVariants, generateSearchVariants } from "./transliteration";
+import {
+  containsArabic,
+  containsHebrew,
+  generateFuzzyNameVariants,
+  generateSearchVariants,
+  nameMatchesCrossLanguage,
+} from "./transliteration";
 import {
   buildPhoneSearchOrClause,
   looksLikePhoneSearchQuery,
@@ -59,12 +65,15 @@ export interface CombinedLead {
     | null;
   /** Short subtitle for Header dropdown (e.g. Applicant: … / Doc: …). */
   searchMatchHint?: string | null;
+  /** German BVA Aktenzeichen (Ermittlungsschreiben file reference). */
+  reference_number?: string | null;
 }
 
 type SearchIntent =
   | { kind: "email"; email: string }
   | { kind: "lead"; raw: string; digits: string; hasPrefix: boolean; master: number | null; suffix: number | null }
   | { kind: "phone"; digits: string; raw: string }
+  | { kind: "reference"; raw: string }
   | { kind: "name"; raw: string; variants: string[] };
 
 type SearchOptions = {
@@ -118,21 +127,44 @@ function nameQueryTokens(rawQuery: string): string[] {
     .filter((t) => t.length >= 2 && !t.includes("@"));
 }
 
-function nameTokenMatchOrClause(token: string): string {
-  const t = token.replace(/%/g, "");
+function nameTokenMatchOrClause(token: string, mode: "broad" | "strict" = "broad"): string {
+  const t = token.replace(/%/g, "").trim().toLowerCase();
   if (t.length < 2) return "";
-  const parts = [`name.ilike.${quoteFilterValue(`${t}%`)}`];
-  if (t.length >= 3) parts.push(`name.ilike.${quoteFilterValue(`% ${t}%`)}`);
-  return parts.join(",");
+  const terms = new Set<string>([t]);
+  if (t.length >= 3) {
+    for (const variant of generateSearchVariants(t)) {
+      const value = String(variant || "").trim();
+      if (value.length < 3) continue;
+      if (containsArabic(value)) continue;
+      if (!containsHebrew(value) && value !== t) continue;
+      terms.add(value);
+      if (terms.size >= (mode === "strict" ? 4 : 6)) break;
+    }
+  }
+  const parts: string[] = [];
+  for (const term of terms) {
+    parts.push(`name.ilike.${quoteFilterValue(`${term}%`)}`);
+    parts.push(`name.ilike.${quoteFilterValue(`% ${term}%`)}`);
+    if (mode === "broad" && containsHebrew(term) && term.length >= 4) {
+      parts.push(`name.ilike.${quoteFilterValue(`%${term}%`)}`);
+    }
+  }
+  return Array.from(new Set(parts)).join(",");
 }
 
 function nameHayMatchesTokens(name: string, contactName: string, rawQuery: string): boolean {
   const tokens = nameQueryTokens(rawQuery);
-  if (tokens.length < 2) return true;
   const hay = `${name} ${contactName}`.toLowerCase();
   if (!hay.trim()) return false;
   const parts = hay.split(/[\s,./@+-]+/);
-  return tokens.every((t) => hay.includes(t) || parts.some((p) => p.startsWith(t)));
+  if (tokens.length < 2) {
+    const q = lower(rawQuery);
+    if (hay.includes(q) || parts.some((part) => part.startsWith(q))) return true;
+    return nameMatchesCrossLanguage(hay, rawQuery);
+  }
+  const latinOk = tokens.every((token) => hay.includes(token) || parts.some((part) => part.startsWith(token)));
+  if (latinOk) return true;
+  return tokens.every((token) => nameMatchesCrossLanguage(hay, token));
 }
 
 /**
@@ -147,21 +179,23 @@ function buildNameSearchOrFilter(variants: string[], rawQuery: string): string {
       [primary, ...variants.map((v) => String(v || "").trim().toLowerCase().replace(/%/g, ""))]
         .filter((v) => v.length >= 2),
     ),
-  ).slice(0, 4);
+  ).slice(0, 8);
 
   if (terms.length === 0) return "";
 
-  const nonLatin = containsHebrew(rawQuery) || containsArabic(rawQuery);
   const parts: string[] = [];
 
   for (const term of terms) {
     parts.push(`name.ilike.${quoteFilterValue(`${term}%`)}`);
-    if (term.length >= 3 && !term.includes(" ")) {
+    if (term.length >= 2 && !term.includes(" ")) {
       parts.push(`name.ilike.${quoteFilterValue(`% ${term}%`)}`);
+    }
+    if (containsHebrew(term) || containsArabic(term)) {
+      parts.push(`name.ilike.${quoteFilterValue(`%${term}%`)}`);
     }
   }
 
-  if (nonLatin && primary.length >= 2) {
+  if ((containsHebrew(rawQuery) || containsArabic(rawQuery)) && primary.length >= 2) {
     parts.push(`name.ilike.${quoteFilterValue(`%${primary}%`)}`);
   }
 
@@ -179,8 +213,16 @@ function applyNameSearchFilter(
   const tokens = nameQueryTokens(rawQuery);
   if (tokens.length >= 2) {
     let next = qb;
+    const phrase = tokens.join(" ");
+    next = next.or(
+      [
+        `name.ilike.${quoteFilterValue(`${phrase}%`)}`,
+        `name.ilike.${quoteFilterValue(`% ${phrase}%`)}`,
+        `name.ilike.${quoteFilterValue(`${tokens[0]}%${tokens[1]}%`)}`,
+      ].join(","),
+    );
     for (const token of tokens.slice(0, 3)) {
-      const clause = nameTokenMatchOrClause(token);
+      const clause = nameTokenMatchOrClause(token, "strict");
       if (!clause) continue;
       next = next.or(clause);
     }
@@ -317,8 +359,43 @@ function collectNameVariants(raw: string): string[] {
     ordered.push(full);
   }
   for (const v of generated) ordered.push(v);
-  const variantCap = full.length <= 5 && tokens.length < 2 ? 1 : 4;
-  return Array.from(new Set(ordered.filter(Boolean))).slice(0, variantCap);
+  const unique = Array.from(new Set(ordered.filter(Boolean)));
+  const crossScript = unique.filter((value) => containsHebrew(value) || containsArabic(value));
+  const latin = unique.filter((value) => !containsHebrew(value) && !containsArabic(value));
+  const latinCap = full.length <= 5 && tokens.length < 2 ? 1 : 4;
+  return [...crossScript, ...latin.slice(0, latinCap)].slice(0, 8);
+}
+
+function compactReferenceQuery(raw: string): string {
+  return String(raw || "")
+    .toUpperCase()
+    .replace(/[^A-ZÄÖÜ0-9]/g, "");
+}
+
+/** TSIITF-202406140192-E15 and partials like TSIITF-2024 or TSIITF202406140192E15. */
+export function looksLikeAktenzeichenQuery(raw: string): boolean {
+  const t = String(raw || "").trim();
+  if (t.length < 4) return false;
+  const compact = compactReferenceQuery(t);
+  if (compact.length < 4) return false;
+  if (/^[A-ZÄÖÜ]{3,}\d{4,}/.test(compact)) return true;
+  return /[A-ZÄÖÜ]{3,}/i.test(t) && /\d{2,}/.test(t) && /[-–_]/.test(t);
+}
+
+function aktenzeichenIlikePattern(raw: string): string {
+  const parts = compactReferenceQuery(raw).match(/[A-ZÄÖÜ]+|\d+/g) || [];
+  if (!parts.length) return "";
+  return `%${parts.join("%")}%`;
+}
+
+function referenceFieldMatchesQuery(value: string | null | undefined, query: string): boolean {
+  const stored = String(value || "").trim();
+  const q = String(query || "").trim();
+  if (!stored || !q) return false;
+  if (stored.toLowerCase().includes(q.toLowerCase())) return true;
+  const storedCompact = compactReferenceQuery(stored);
+  const qCompact = compactReferenceQuery(q);
+  return Boolean(qCompact) && storedCompact.includes(qCompact);
 }
 
 function detectIntent(query: string): SearchIntent | null {
@@ -327,6 +404,10 @@ function detectIntent(query: string): SearchIntent | null {
 
   if (looksLikeEmail(raw)) {
     return { kind: "email", email: lower(raw) };
+  }
+
+  if (looksLikeAktenzeichenQuery(raw)) {
+    return { kind: "reference", raw };
   }
 
   const d = digitsOnly(raw);
@@ -531,7 +612,7 @@ async function trySearchLeadsHeaderRpc(
           p_limit: limit,
         };
         if (variants && variants.length > 0) {
-          payload.p_variants = variants.slice(0, 4);
+          payload.p_variants = variants.slice(0, 8);
         }
 
         let rpcCall = supabase.rpc("search_leads_header", payload) as any;
@@ -752,6 +833,10 @@ async function searchNewLeads(intent: SearchIntent, opts: ResolvedSearchOptions)
     const filtered = applyNameSearchFilter(qb, intent.variants, intent.raw);
     if (!filtered) return [];
     qb = filtered;
+  } else if (intent.kind === "reference") {
+    const pattern = aktenzeichenIlikePattern(intent.raw);
+    if (!pattern) return [];
+    qb = qb.ilike("reference_number", pattern);
   }
 
   const executeStartTime = performance.now();
@@ -782,6 +867,49 @@ async function searchNewLeads(intent: SearchIntent, opts: ResolvedSearchOptions)
   return data;
 }
 
+async function expandLegacyFamilyLeads(
+  rows: any[],
+  opts: ResolvedSearchOptions,
+): Promise<any[]> {
+  const list = Array.isArray(rows) ? rows : [];
+  const masterIds = Array.from(
+    new Set(
+      list
+        .filter((row) => row?.id != null && (row.master_id == null || String(row.master_id).trim() === ""))
+        .map((row) => Number(row.id))
+        .filter((id) => Number.isFinite(id) && id > 0),
+    ),
+  );
+  if (!masterIds.length) return list;
+
+  const { data } = await withTimeout(
+    attachAbortSignal(
+      supabase
+        .from("leads_lead")
+        .select(LEGACY_LEAD_SEARCH_SELECT)
+        .in("master_id", masterIds)
+        .not("master_id", "is", null)
+        .limit(80),
+      opts.signal,
+    ),
+    opts.timeoutMs,
+    "legacy family expand timeout",
+    opts.signal,
+  ).catch(() => ({ data: [] as any[] }));
+
+  const parentById = new Map(list.map((row) => [Number(row.id), row]));
+  const children = (data || []).map((child) => {
+    const parent = parentById.get(Number(child.master_id));
+    if (!parent) return child;
+    return {
+      ...child,
+      name: String(child.name || "").trim() || parent.name,
+    };
+  });
+
+  return mergeRowsById(list, children);
+}
+
 async function searchLegacyLeads(intent: SearchIntent, opts: ResolvedSearchOptions): Promise<any[]> {
   if (intent.kind === "lead") return [];
 
@@ -809,6 +937,10 @@ async function searchLegacyLeads(intent: SearchIntent, opts: ResolvedSearchOptio
       if (!filtered) return [];
       qb = filtered;
     }
+  } else if (intent.kind === "reference") {
+    const pattern = aktenzeichenIlikePattern(intent.raw);
+    if (!pattern) return [];
+    qb = qb.ilike("reference_number", pattern);
   }
 
   const { data, error } = await withTimeout(
@@ -1241,6 +1373,7 @@ function mapNewLeadRow(row: any): CombinedLead {
     status: row.status ?? null,
     master_id: row.master_id ?? null,
     linked_master_lead: row.linked_master_lead ?? null,
+    reference_number: row.reference_number != null ? String(row.reference_number).trim() : "",
   };
 }
 
@@ -1289,6 +1422,7 @@ function mapLegacyLeadRow(row: any, formattedLeadNumber?: string): CombinedLead 
     status: row.status ?? null,
     master_id: row.master_id ?? null,
     linked_master_lead: row.linked_master_lead ?? null,
+    reference_number: row.reference_number != null ? String(row.reference_number).trim() : "",
   };
 }
 
@@ -1347,6 +1481,14 @@ function scoreResult(intent: SearchIntent, r: CombinedLead): number {
       else if (pd.endsWith(qDigits) || md.endsWith(qDigits) || qDigits.endsWith(pd) || qDigits.endsWith(md)) s += 70;
       else s += 40;
     }
+  } else if (intent.kind === "reference") {
+    const ref = compactReferenceQuery(r.reference_number || "");
+    const q = compactReferenceQuery(intent.raw);
+    if (ref && q) {
+      if (ref === q) s += 100;
+      else if (ref.startsWith(q)) s += 80;
+      else if (ref.includes(q)) s += 60;
+    }
   } else {
     const q = lower(intent.raw);
     const contactNm = lower(r.contactName || "");
@@ -1359,13 +1501,16 @@ function scoreResult(intent: SearchIntent, r: CombinedLead): number {
           name.startsWith(t) ||
           contactNm.startsWith(t) ||
           name.includes(` ${t}`) ||
-          contactNm.includes(` ${t}`)
+          contactNm.includes(` ${t}`) ||
+          nameMatchesCrossLanguage(name, t) ||
+          nameMatchesCrossLanguage(contactNm, t)
         ) {
           s += 35;
         }
       }
     } else if (name.startsWith(q) || contactNm.startsWith(q)) s += 55;
     else if (name.includes(q) || contactNm.includes(q)) s += 35;
+    else if (nameMatchesCrossLanguage(name, q) || nameMatchesCrossLanguage(contactNm, q)) s += 50;
     else {
       for (const variant of intent.variants) {
         const v = lower(variant);
@@ -1425,11 +1570,18 @@ function markFuzzy(intent: SearchIntent, r: CombinedLead): boolean {
   if (intent.kind === "phone") {
     return !(qDigits && (phoneDigitsMatch(r.phone || "", qDigits) || phoneDigitsMatch(r.mobile || "", qDigits)));
   }
+  if (intent.kind === "reference") {
+    return !referenceFieldMatchesQuery(r.reference_number, intent.raw);
+  }
+  const crossLanguage =
+    intent.kind === "name" &&
+    (nameMatchesCrossLanguage(nm, q) || nameMatchesCrossLanguage(r.contactName || "", q));
   return !(
     nm === q ||
     nm.startsWith(q) ||
     nm.includes(` ${q}`) ||
     nm.includes(q) ||
+    crossLanguage ||
     (intent.kind === "name" &&
       intent.variants.some((variant) => {
         const v = lower(variant);
@@ -1442,6 +1594,57 @@ function markFuzzy(intent: SearchIntent, r: CombinedLead): boolean {
 // Main Search (public)
 // -----------------------------------------------------
 
+async function searchLeadsByReferenceNumber(
+  raw: string,
+  opts: ResolvedSearchOptions,
+): Promise<CombinedLead[]> {
+  const pattern = aktenzeichenIlikePattern(raw);
+  if (!pattern) return [];
+
+  const empty = { data: [] as any[] };
+  const [newRes, legacyRes] = await Promise.all([
+    withTimeout(
+      attachAbortSignal(
+        supabase
+          .from("leads")
+          .select(`${NEW_LEAD_SEARCH_SELECT}, reference_number`)
+          .ilike("reference_number", pattern)
+          .limit(opts.limit),
+        opts.signal,
+      ),
+      opts.timeoutMs,
+      "reference new leads search timeout",
+      opts.signal,
+    ).catch(() => empty),
+    withTimeout(
+      attachAbortSignal(
+        supabase
+          .from("leads_lead")
+          .select(`${LEGACY_LEAD_SEARCH_SELECT}, reference_number`)
+          .ilike("reference_number", pattern)
+          .limit(opts.limit),
+        opts.signal,
+      ),
+      opts.timeoutMs,
+      "reference legacy leads search timeout",
+      opts.signal,
+    ).catch(() => empty),
+  ]);
+
+  const mapped = [
+    ...((newRes as { data?: any[] }).data || []).map(mapNewLeadRow),
+    ...((legacyRes as { data?: any[] }).data || []).map(mapLegacyLeadRow),
+  ];
+
+  for (const row of mapped) {
+    const aktenzeichen = String(row.reference_number || "").trim();
+    if (!aktenzeichen) continue;
+    row.searchMatchHint = `Aktenzeichen: ${aktenzeichen}`;
+    row.searchMatchKind = "lead";
+  }
+  return mapped;
+}
+
 export async function searchLeads(query: string, options: SearchOptions = {}): Promise<CombinedLead[]> {
   const { signal, ...rest } = options;
   const opts: ResolvedSearchOptions = { ...DEFAULTS, ...rest, signal };
@@ -1453,6 +1656,15 @@ export async function searchLeads(query: string, options: SearchOptions = {}): P
 
     if (!intent) {
       return [];
+    }
+
+    if (intent.kind === "reference") {
+      const rows = await searchLeadsByReferenceNumber(intent.raw, opts);
+      rows.forEach((r) => {
+        r.isFuzzyMatch = markFuzzy(intent, r);
+      });
+      rows.sort((a, b) => scoreResult(intent, b) - scoreResult(intent, a));
+      return rows.slice(0, opts.limit);
     }
 
     // Very short queries: return only fast new lead prefix matches
@@ -1468,12 +1680,7 @@ export async function searchLeads(query: string, options: SearchOptions = {}): P
     const rpcQuery = intentQueryText(intent);
     const isShortName =
       intent.kind === "name" && intent.raw.trim().length <= 3;
-    const nameVariants =
-      intent.kind === "name"
-        ? isShortName
-          ? [intent.raw.trim().toLowerCase()]
-          : intent.variants
-        : undefined;
+    const nameVariants = intent.kind === "name" ? intent.variants : undefined;
     // Smaller payload / cheaper sort for the first 2–3 characters.
     const rpcLimit = isShortName ? Math.min(opts.limit, 12) : opts.limit;
 
@@ -1532,7 +1739,7 @@ export async function searchLeads(query: string, options: SearchOptions = {}): P
       lastHeaderSearchSuccessAt > 0 &&
       Date.now() - lastHeaderSearchSuccessAt < HEADER_SEARCH_COLD_AFTER_MS;
 
-    if (!skipHeaderRpcForPhone && !leadMayBePhone && nameTokens.length < 2 && intent.kind !== "email") {
+    if (!skipHeaderRpcForPhone && !leadMayBePhone && intent.kind !== "email") {
       const rpcBudget = isWarm
         ? Math.min(opts.timeoutMs, 1200)
         : HEADER_RPC_BUDGET_MS;
@@ -1554,6 +1761,7 @@ export async function searchLeads(query: string, options: SearchOptions = {}): P
         intent.kind === "name" &&
         nameTokens.length <= 1 &&
         intent.raw.trim().length <= 3 &&
+        !intent.variants.some((value) => containsHebrew(value) || containsArabic(value)) &&
         !signal?.aborted
       ) {
         return [];
@@ -1587,7 +1795,8 @@ export async function searchLeads(query: string, options: SearchOptions = {}): P
     ) {
       // Fast hit — return immediately (including valid empty for non-name / short names)
         if (rpcRows.length > 0 || intent.kind !== "name" || (intent.raw.trim().length < 6 && !intent.raw.includes(" "))) {
-        if (rpcRows.length > 0 || intent.kind !== "name") {
+        const finalized = finalize(rpcRows);
+        if (finalized.length > 0 || intent.kind !== "name") {
           const skipEmptyIncompletePhone =
             intent.kind === "phone" &&
             rpcRows.length === 0 &&
@@ -1595,9 +1804,9 @@ export async function searchLeads(query: string, options: SearchOptions = {}): P
           if (!skipEmptyIncompletePhone) {
             setCachedHeaderSearch(rpcQuery, nameVariants, rpcRows);
           }
+          lastHeaderSearchSuccessAt = Date.now();
+          return finalized;
         }
-        lastHeaderSearchSuccessAt = Date.now();
-        return finalize(rpcRows);
       }
 
       // Name miss on longer queries only: one cheap fuzzy enrich (was delaying every ≥4-char miss).
@@ -1748,7 +1957,10 @@ export async function searchLeads(query: string, options: SearchOptions = {}): P
         }
 
         if (results[2].status === 'fulfilled') {
-          legacyDirectRows = results[2].value;
+          legacyDirectRows =
+            intent.kind === "name"
+              ? await expandLegacyFamilyLeads(results[2].value, opts)
+              : results[2].value;
         }
       } catch (error) {
         // Continue with empty results

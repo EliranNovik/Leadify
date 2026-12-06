@@ -4,7 +4,7 @@ import {
   type HeaderCaseHandlingApplicantHit,
 } from './caseSheetApi';
 import { fetchDocumentIndex } from './documentIndex';
-import { searchLeads, type CombinedLead } from './legacyLeadsApi';
+import { looksLikeAktenzeichenQuery, searchLeads, type CombinedLead } from './legacyLeadsApi';
 import { looksLikePhoneSearchQuery } from './phoneSearchUtils';
 
 export type HeaderSearchMatchKind =
@@ -323,7 +323,10 @@ export async function unifiedHeaderLeadSearch(
   });
 
   const skipSecondary =
-    isEmailLikeQuery(trimmed) || looksLikePhoneSearchQuery(trimmed) || trimmed.length < 2;
+    isEmailLikeQuery(trimmed) ||
+    looksLikePhoneSearchQuery(trimmed) ||
+    looksLikeAktenzeichenQuery(trimmed) ||
+    trimmed.length < 2;
 
   const secondaryPromise = skipSecondary
     ? Promise.resolve({ applicants: [] as CombinedLead[], docs: [] as CombinedLead[] })

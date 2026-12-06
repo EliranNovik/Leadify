@@ -1,3 +1,14 @@
+import {
+  austrianPortalLeadKey,
+  isAustrianPortalStageSlug,
+  type AustrianPortalStageSlug,
+} from './austrianPortalProgress';
+import {
+  germanPortalLeadKey,
+  isGermanPortalStageSlug,
+  type GermanPortalStageSlug,
+} from './germanPortalProgress';
+import { isAustrianCitizenshipLead, isGermanCitizenshipLead } from './handlingRoles';
 import { supabase } from './supabase';
 
 function formatRpcError(error: { message?: string; details?: string; hint?: string; code?: string }): string {
@@ -156,4 +167,211 @@ export async function portalStaffSetPassword(
     throw new Error(result.error || 'Failed to save portal settings');
   }
   return result;
+}
+
+export type StaffGermanProgress = {
+  isGerman: boolean;
+  leadKey: string | null;
+  currentStageSlug: GermanPortalStageSlug;
+  criminalRecordApplicable: boolean;
+};
+
+const GERMAN_CATEGORY_SELECT =
+  'category, category_id, misc_category(name, misc_maincategory(name))';
+
+async function loadLeadCategoryRow(rpcLeadId: string, isLegacy: boolean) {
+  if (isLegacy) {
+    const numericId = Number(rpcLeadId);
+    const { data, error } = await supabase
+      .from('leads_lead')
+      .select(GERMAN_CATEGORY_SELECT)
+      .eq('id', Number.isFinite(numericId) ? numericId : rpcLeadId)
+      .maybeSingle();
+    if (error) throw error;
+    return data;
+  }
+  const { data, error } = await supabase
+    .from('leads')
+    .select(GERMAN_CATEGORY_SELECT)
+    .eq('id', rpcLeadId)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+export async function portalStaffLoadGermanProgress(args: {
+  leadId: string;
+  leadType?: string | null;
+  lead?: unknown;
+}): Promise<StaffGermanProgress> {
+  const isLegacy = args.leadType === 'legacy' || String(args.leadId).startsWith('legacy_');
+  const rpcLeadId = normalizePortalLeadId(args.leadId);
+  const leadKey = germanPortalLeadKey({
+    isLegacy,
+    newLeadId: isLegacy ? null : rpcLeadId,
+    legacyLeadId: isLegacy ? rpcLeadId : null,
+  });
+
+  let german = isGermanCitizenshipLead(args.lead);
+  if (!german) {
+    try {
+      const row = await loadLeadCategoryRow(rpcLeadId, isLegacy);
+      german = isGermanCitizenshipLead(row);
+    } catch {
+      german = false;
+    }
+  }
+
+  if (!german || !leadKey) {
+    return {
+      isGerman: false,
+      leadKey,
+      currentStageSlug: 'file_preparation',
+      criminalRecordApplicable: false,
+    };
+  }
+
+  const { data, error } = await supabase
+    .from('portal_lead_german_progress')
+    .select('current_stage_slug, criminal_record_applicable')
+    .eq('lead_key', leadKey)
+    .maybeSingle();
+
+  if (error && error.code !== 'PGRST116' && error.code !== '42P01') {
+    throw new Error(formatRpcError(error));
+  }
+
+  const slug = isGermanPortalStageSlug(data?.current_stage_slug)
+    ? data.current_stage_slug
+    : 'file_preparation';
+
+  return {
+    isGerman: true,
+    leadKey,
+    currentStageSlug: slug,
+    criminalRecordApplicable: Boolean(data?.criminal_record_applicable),
+  };
+}
+
+export async function portalStaffSaveGermanProgress(args: {
+  leadId: string;
+  leadType?: string | null;
+  currentStageSlug: GermanPortalStageSlug;
+  criminalRecordApplicable: boolean;
+  updatedBy?: string | null;
+}): Promise<void> {
+  const isLegacy = args.leadType === 'legacy' || String(args.leadId).startsWith('legacy_');
+  const rpcLeadId = normalizePortalLeadId(args.leadId);
+  const leadKey = germanPortalLeadKey({
+    isLegacy,
+    newLeadId: isLegacy ? null : rpcLeadId,
+    legacyLeadId: isLegacy ? rpcLeadId : null,
+  });
+  if (!leadKey) throw new Error('Missing lead key');
+
+  const payload: Record<string, unknown> = {
+    lead_key: leadKey,
+    new_lead_id: isLegacy ? null : rpcLeadId,
+    legacy_lead_id: isLegacy ? Number(rpcLeadId) : null,
+    current_stage_slug: args.currentStageSlug,
+    criminal_record_applicable: args.criminalRecordApplicable,
+    updated_by: args.updatedBy?.trim() || null,
+  };
+
+  const { error } = await supabase.from('portal_lead_german_progress').upsert(payload, {
+    onConflict: 'lead_key',
+  });
+  if (error) throw new Error(formatRpcError(error));
+}
+
+export type StaffAustrianProgress = {
+  isAustrian: boolean;
+  leadKey: string | null;
+  currentStageSlug: AustrianPortalStageSlug;
+  criminalRecordApplicable: boolean;
+};
+
+export async function portalStaffLoadAustrianProgress(args: {
+  leadId: string;
+  leadType?: string | null;
+  lead?: unknown;
+}): Promise<StaffAustrianProgress> {
+  const isLegacy = args.leadType === 'legacy' || String(args.leadId).startsWith('legacy_');
+  const rpcLeadId = normalizePortalLeadId(args.leadId);
+  const leadKey = austrianPortalLeadKey({
+    isLegacy,
+    newLeadId: isLegacy ? null : rpcLeadId,
+    legacyLeadId: isLegacy ? rpcLeadId : null,
+  });
+
+  let austrian = isAustrianCitizenshipLead(args.lead);
+  if (!austrian) {
+    try {
+      const row = await loadLeadCategoryRow(rpcLeadId, isLegacy);
+      austrian = isAustrianCitizenshipLead(row);
+    } catch {
+      austrian = false;
+    }
+  }
+
+  if (!austrian || !leadKey) {
+    return {
+      isAustrian: false,
+      leadKey,
+      currentStageSlug: 'file_preparation',
+      criminalRecordApplicable: false,
+    };
+  }
+
+  const { data, error } = await supabase
+    .from('portal_lead_austrian_progress')
+    .select('current_stage_slug, criminal_record_applicable')
+    .eq('lead_key', leadKey)
+    .maybeSingle();
+
+  if (error && error.code !== 'PGRST116' && error.code !== '42P01') {
+    throw new Error(formatRpcError(error));
+  }
+
+  const slug = isAustrianPortalStageSlug(data?.current_stage_slug)
+    ? data.current_stage_slug
+    : 'file_preparation';
+
+  return {
+    isAustrian: true,
+    leadKey,
+    currentStageSlug: slug,
+    criminalRecordApplicable: Boolean(data?.criminal_record_applicable),
+  };
+}
+
+export async function portalStaffSaveAustrianProgress(args: {
+  leadId: string;
+  leadType?: string | null;
+  currentStageSlug: AustrianPortalStageSlug;
+  criminalRecordApplicable: boolean;
+  updatedBy?: string | null;
+}): Promise<void> {
+  const isLegacy = args.leadType === 'legacy' || String(args.leadId).startsWith('legacy_');
+  const rpcLeadId = normalizePortalLeadId(args.leadId);
+  const leadKey = austrianPortalLeadKey({
+    isLegacy,
+    newLeadId: isLegacy ? null : rpcLeadId,
+    legacyLeadId: isLegacy ? rpcLeadId : null,
+  });
+  if (!leadKey) throw new Error('Missing lead key');
+
+  const payload: Record<string, unknown> = {
+    lead_key: leadKey,
+    new_lead_id: isLegacy ? null : rpcLeadId,
+    legacy_lead_id: isLegacy ? Number(rpcLeadId) : null,
+    current_stage_slug: args.currentStageSlug,
+    criminal_record_applicable: args.criminalRecordApplicable,
+    updated_by: args.updatedBy?.trim() || null,
+  };
+
+  const { error } = await supabase.from('portal_lead_austrian_progress').upsert(payload, {
+    onConflict: 'lead_key',
+  });
+  if (error) throw new Error(formatRpcError(error));
 }

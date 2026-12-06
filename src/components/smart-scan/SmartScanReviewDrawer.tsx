@@ -17,6 +17,11 @@ import {
   type SmartScanLeadRef,
 } from '../../lib/smartScan/smartScanTypes';
 import { formatScanDate, formatScanLongDateTime, scanDisplayFilename, scanGroupLead, scanGroupPageRanges, scanTabLabel, uniqueScanLeadMatches } from '../../lib/smartScan/smartScanFormat';
+import {
+  eligibilitySectionLabel,
+  extractAktenzeichen,
+  eligibilityFromAktenzeichen,
+} from '../../lib/smartScan/aktenzeichen';
 import { SmartScanConfidenceBadge } from './SmartScanConfidenceBadge';
 import { SmartScanStatusBadge } from './SmartScanStatusBadge';
 import { SmartScanActivity } from './SmartScanActivity';
@@ -60,6 +65,49 @@ function isPreviewableImage(contentType?: string, filename?: string): boolean {
   const type = String(contentType || '').toLowerCase();
   if (type.startsWith('image/')) return true;
   return /\.(png|jpe?g|gif|webp|heic|tif{1,2})$/i.test(String(filename || ''));
+}
+
+function aktenzeichenFromItem(item: SmartScanItem | null | undefined) {
+  if (!item) return { referenceNumber: '', eligibilitySection: '', eligibilityLabel: '' };
+  const referenceNumber =
+    item.referenceNumber ||
+    extractAktenzeichen(item.summary, item.title, item.originalFilename, item.suggestedFilename) ||
+    '';
+  const eligibilitySection =
+    item.eligibilitySection || eligibilityFromAktenzeichen(referenceNumber) || '';
+  return {
+    referenceNumber,
+    eligibilitySection,
+    eligibilityLabel: eligibilitySectionLabel(eligibilitySection),
+  };
+}
+
+function firstDetectedPerson(item?: SmartScanItem | null): string {
+  if (!item) return '';
+  const names = (item.applicantNames || []).map((name) => String(name || '').trim()).filter(Boolean);
+  if (names.length) return names[0];
+  const detected = String(item.detectedPersonName || '').trim();
+  if (!detected) return '';
+  return detected.split(/\s*,\s*|\s+und\s+|\s+and\s+/i)[0].trim();
+}
+
+function AktenzeichenSummary({ item }: { item: SmartScanItem }) {
+  const { referenceNumber, eligibilitySection, eligibilityLabel } = aktenzeichenFromItem(item);
+  if (!referenceNumber && !eligibilityLabel) return null;
+  return (
+    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-3 text-sm text-amber-950">
+      <p className={fieldLabel}>Ermittlungsschreiben</p>
+      {referenceNumber ? (
+        <p className="mt-1 text-base font-semibold tracking-wide text-gray-900">{referenceNumber}</p>
+      ) : null}
+      {eligibilityLabel ? (
+        <p className="mt-1 text-sm text-gray-800">
+          Eligibility: {eligibilityLabel}
+          {eligibilitySection ? ` (${eligibilitySection})` : ''}
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 function isPreviewablePdf(contentType?: string, filename?: string): boolean {
@@ -467,6 +515,8 @@ export function SmartScanReviewDrawer({
                 : `${activeMerged.pageCount} page${activeMerged.pageCount === 1 ? '' : 's'}`}
             </p>
 
+            <AktenzeichenSummary item={activeMerged} />
+
             {mergedEditable ? (
               <label className="block">
                 <span className={fieldLabel}>AI summary</span>
@@ -483,14 +533,14 @@ export function SmartScanReviewDrawer({
             ) : (
               <div>
                 <p className={fieldLabel}>AI summary</p>
-                <p className="text-sm text-gray-800">{activeMerged.summary || '—'}</p>
+                <p className="whitespace-pre-wrap text-sm text-gray-800">{activeMerged.summary || '—'}</p>
               </div>
             )}
 
             <div className="grid grid-cols-2 gap-3 text-sm">
               <div>
                 <p className={fieldLabel}>Detected person</p>
-                <p className="text-gray-900">{activeMerged.detectedPersonName || '—'}</p>
+                <p className="text-gray-900">{firstDetectedPerson(activeMerged) || '—'}</p>
               </div>
               <div>
                 <p className={fieldLabel}>Country</p>
@@ -526,8 +576,8 @@ export function SmartScanReviewDrawer({
   const title = item.documentType || item.suggestedDocumentType || item.title || 'Scanned document';
   const subtitle = item.lead
     ? `${item.lead.name} · ${item.lead.leadNumber}`
-    : item.detectedPersonName
-      ? `Detected: ${item.detectedPersonName}`
+    : firstDetectedPerson(item)
+      ? `Detected: ${firstDetectedPerson(item)}`
       : 'Unmatched scan';
 
   return (
@@ -717,7 +767,7 @@ export function SmartScanReviewDrawer({
             <div className="grid grid-cols-2 gap-3 text-sm">
               <div>
                 <p className={fieldLabel}>Detected person</p>
-                <p className="text-gray-900">{item.detectedPersonName || '—'}</p>
+                <p className="text-gray-900">{firstDetectedPerson(item) || '—'}</p>
               </div>
               <div>
                 <p className={fieldLabel}>Country</p>
@@ -733,11 +783,13 @@ export function SmartScanReviewDrawer({
               </div>
             </div>
 
+            <AktenzeichenSummary item={item} />
+
             {editable ? (
               <label className="block">
                 <span className={fieldLabel}>AI summary</span>
                 <textarea
-                  className="min-h-[5rem] w-full rounded-xl border border-gray-200 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-gray-100"
+                  className="min-h-[8rem] w-full rounded-xl border border-gray-200 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-gray-100"
                   value={summary}
                   onChange={(event) => {
                     setSummary(event.target.value);
@@ -749,7 +801,7 @@ export function SmartScanReviewDrawer({
             ) : (
               <div>
                 <p className={fieldLabel}>AI summary</p>
-                <p className="text-sm text-gray-800">{item.summary || '—'}</p>
+                <p className="whitespace-pre-wrap text-sm text-gray-800">{item.summary || '—'}</p>
               </div>
             )}
 

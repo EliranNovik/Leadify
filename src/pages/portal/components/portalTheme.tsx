@@ -319,7 +319,7 @@ export function HorizontalCardCarousel({
 }
 
 export function getPortalTabHeaderCoverImage(
-  tabId: 'summary' | 'stages' | 'finance' | 'documents' | 'contacts' | 'meetings',
+  tabId: 'summary' | 'stages' | 'finance' | 'documents' | 'contacts' | 'meetings' | 'expert',
 ): string {
   const suffixByTab = {
     summary: 'stat-case-status',
@@ -328,6 +328,7 @@ export function getPortalTabHeaderCoverImage(
     documents: 'stat-next-meeting',
     contacts: 'stat-contacts-header',
     meetings: 'stat-meeting-requests',
+    expert: 'stat-case-status',
   } as const;
   return getStatCardCoverImage(`portal-tab::${suffixByTab[tabId]}`);
 }

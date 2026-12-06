@@ -5,6 +5,12 @@ try {
   PDFDocument = null;
 }
 const supabase = require('../config/supabase');
+const {
+  enrichAktenzeichen,
+  looksLikeErmittlungsschreiben,
+  parsePersonNames,
+  parseApplicantStatuses,
+} = require('./smartScanAktenzeichen');
 
 const TABLE = 'smart_scan_documents';
 const BUCKET = process.env.EMAIL_ATTACHMENTS_BUCKET || 'email-attachments';
@@ -31,6 +37,7 @@ const ALLOWED_TYPES = [
   'Military Records',
   'Dissolution Hearing Summons',
   'Application',
+  'Ermittlungsschreiben',
   'Other',
   'Unknown',
 ];
@@ -135,9 +142,15 @@ function matchApplicationDocumentType(raw) {
   return isApplicationFormText(raw) ? 'Application' : null;
 }
 
+function matchErmittlungsschreibenDocumentType(raw) {
+  return looksLikeErmittlungsschreiben(raw) ? 'Ermittlungsschreiben' : null;
+}
+
 function normalizeType(value) {
   const raw = String(value || '').trim();
   if (!raw) return 'Unknown';
+  const ermittlung = matchErmittlungsschreibenDocumentType(raw);
+  if (ermittlung) return ermittlung;
   const application = matchApplicationDocumentType(raw);
   if (application) return application;
   const hebrew = matchHebrewDocumentType(raw);
@@ -184,6 +197,8 @@ function normalizeType(value) {
     antrag: 'Application',
     antragsformular: 'Application',
     einburgerungsantrag: 'Application',
+    ermittlungsschreiben: 'Ermittlungsschreiben',
+    ermittlung: 'Ermittlungsschreiben',
     dissolutionhearingsummons: 'Dissolution Hearing Summons',
     dissolutionsummons: 'Dissolution Hearing Summons',
     windingupsummons: 'Dissolution Hearing Summons',
@@ -203,6 +218,19 @@ function applicationFormOverride(documentType, ...texts) {
   const current = normalizeType(documentType);
   if (current !== 'Other' && current !== 'Unknown' && current !== 'Contract') return documentType;
   return texts.some(isApplicationFormText) ? 'Application' : documentType;
+}
+
+/**
+ * BVA Ermittlungsschreiben is a German receipt/investigation letter, not the application form
+ * and not a generic Other. Filename, title, or Aktenzeichen + BVA letterhead is enough.
+ */
+function ermittlungsschreibenOverride(documentType, ...texts) {
+  const current = normalizeType(documentType);
+  if (current === 'Ermittlungsschreiben') return 'Ermittlungsschreiben';
+  if (current !== 'Other' && current !== 'Unknown' && current !== 'Contract' && current !== 'Application') {
+    return documentType;
+  }
+  return looksLikeErmittlungsschreiben(documentType, ...texts) ? 'Ermittlungsschreiben' : documentType;
 }
 
 function isoDate(value) {
@@ -246,24 +274,53 @@ function parseModelJson(text) {
       const title = String(item.title || item.documentType || 'Document');
       const suggestedFilename = String(item.suggestedFilename || '');
       const summary = String(item.summary || '').trim();
-      return {
-        pageStart: Number(item.pageStart) || 1,
-        pageEnd: Number(item.pageEnd) || Number(item.pageStart) || 1,
-        documentType: applicationFormOverride(
+      const documentType = ermittlungsschreibenOverride(
+        applicationFormOverride(
           String(item.documentType || 'Unknown'),
           title,
           summary,
           suggestedFilename,
         ),
         title,
+        summary,
         suggestedFilename,
-        detectedPersonName: item.detectedPersonName ? String(item.detectedPersonName) : null,
+        item.referenceNumber,
+        item.aktenzeichen,
+      );
+      const applicantNames = parsePersonNames(item.applicantNames);
+      const applicantStatuses = parseApplicantStatuses(item.applicantStatuses, applicantNames);
+      const addresseeName = item.addresseeName ? String(item.addresseeName).trim() : null;
+      let detectedPersonName = item.detectedPersonName ? String(item.detectedPersonName).trim() : null;
+      if (normalizeType(documentType) === 'Ermittlungsschreiben') {
+        if (applicantNames.length) {
+          detectedPersonName = applicantNames[0];
+        } else if (
+          detectedPersonName &&
+          addresseeName &&
+          detectedPersonName.toLowerCase() === addresseeName.toLowerCase()
+        ) {
+          detectedPersonName = null;
+        }
+      }
+      return enrichAktenzeichen({
+        pageStart: Number(item.pageStart) || 1,
+        pageEnd: Number(item.pageEnd) || Number(item.pageStart) || 1,
+        documentType,
+        title,
+        suggestedFilename,
+        detectedPersonName: detectedPersonName || null,
         detectedCountry: item.detectedCountry ? String(item.detectedCountry) : null,
         documentDate: isoDate(item.documentDate),
         expiryDate: isoDate(item.expiryDate),
         summary,
         confidence: clampConfidence(item.confidence),
-      };
+        referenceNumber: item.referenceNumber ? String(item.referenceNumber) : null,
+        eligibilitySection: item.eligibilitySection ? String(item.eligibilitySection) : null,
+        aktenzeichen: item.aktenzeichen ? String(item.aktenzeichen) : null,
+        applicantNames,
+        applicantStatuses,
+        addresseeName,
+      });
     }),
     splitUncertain: parsed.splitUncertain === true,
     notes: String(parsed.notes || '').trim(),
@@ -292,6 +349,8 @@ function normalizeRanges(docs, pageCount) {
       expiryDate: null,
       summary: '',
       confidence: 0,
+      referenceNumber: null,
+      eligibilitySection: null,
     }];
   }
   return docs
@@ -317,10 +376,14 @@ function classifyPrompt(fileName, pageCount) {
     'תעודת זהות = ID Card Copy. תעודת לידה = Birth Certificate. תעודת נישואין = Marriage Certificate. תעודת פטירה = Death Certificate. תעודת גירושין = Divorce Certificate. דרכון = Passport. ייפוי כוח = Power of Attorney.',
     'רשות התאגידים / Israeli Corporations Authority / יחידת אכיפה ובקרה letter titled זימון לדיון or בקשת פירוק (association or company winding-up hearing summons) = Dissolution Hearing Summons (not Other, not Contract, not Unknown). Use the letter date as documentDate. Put hearing date, court, case number, and association/company name in summary.',
     'A citizenship application form = Application (not Contract, not Other, not Unknown), whether blank, filled in, or signed. German: Antragsformular, Antrag auf Einbürgerung, Einbürgerungsantrag, Antrag auf Feststellung der deutschen Staatsangehörigkeit (StAG forms). Austrian: Antrag auf Verleihung/Erstreckung der Staatsbürgerschaft and the §58c StbG Anzeige form. Also any English "Application for citizenship / naturalization" form. Put the applicant name and the authority it is addressed to in summary; use Naturalization Certificate only for an already-granted certificate, never for the form that requests it.',
-    'suggestedFilename: PersonName_DocumentType_YYYY-MM-DD.pdf using underscores. Use undated if no date.',
+    'A German authority Ermittlungsschreiben (Bundesverwaltungsamt / BVA letter confirming receipt of a citizenship request) = Ermittlungsschreiben (not Application, not Other, not Contract). It is in German. The Aktenzeichen appears several times but is always the same value: capital letters, then digits, then E15 or E116, often hyphenated like TSIITF-202406140192-E15. Put that exact Aktenzeichen in referenceNumber. Set eligibilitySection to "E15" for § 15 cases or "E116" for § 116 cases. Use the letter date as documentDate.',
+    'Ermittlungsschreiben names: the address block at the TOP is who the letter is written TO (lawyer, law firm, or office staff). NEVER use that addressee as detectedPersonName, never put them in applicantNames, and never put them in summary. The applicants are listed after the German heading "hier:" (sometimes "Betrifft:" or "in Sachen:"). Those are the clients. Put every applicant full name in applicantNames, in letter order. Set detectedPersonName to ONLY the first applicant under hier:. If hier: is missing, leave detectedPersonName null rather than using the addressee. Put addresseeName for the top recipient so it is not used for matching.',
+    'Ermittlungsschreiben applicantStatuses: for each hier: person, {name, status} with short English status from the letter — role (main applicant / spouse / child / included family member), birth date if given, whether the application was received, documents requested for them, or any other status the letter states.',
+    'Ermittlungsschreiben summary MUST list every hier: applicant and that status, one person per line, in English. Example:\nApplicants:\n- First Last — Main applicant; application received; missing documents requested\n- Other Name — Included as spouse\nDo not put the law firm, addressee, or Bundesverwaltungsamt in summary.',
+    'suggestedFilename: PersonName_DocumentType_YYYY-MM-DD.pdf using underscores. Use the first hier: applicant, never the addressee. Use undated if no date.',
     'confidence is 0 to 1. Set splitUncertain true if boundaries are unclear.',
     'Return JSON only, no markdown:',
-    '{"documents":[{"pageStart":1,"pageEnd":1,"documentType":"Passport","title":"","suggestedFilename":"","detectedPersonName":null,"detectedCountry":null,"documentDate":null,"expiryDate":null,"summary":"","confidence":0.0}],"splitUncertain":false,"notes":""}',
+    '{"documents":[{"pageStart":1,"pageEnd":1,"documentType":"Passport","title":"","suggestedFilename":"","detectedPersonName":null,"detectedCountry":null,"documentDate":null,"expiryDate":null,"summary":"","confidence":0.0,"referenceNumber":null,"eligibilitySection":null,"applicantNames":[],"applicantStatuses":[{"name":"","status":""}],"addresseeName":null}],"splitUncertain":false,"notes":""}',
   ].join('\n');
 }
 
@@ -517,14 +580,41 @@ async function classifySmartScanDocument(documentId) {
     throw new Error(`Unsupported scan type: ${mime}`);
   }
 
-  let documents = normalizeRanges(ai.documents, pageCount);
+  let documents = normalizeRanges(ai.documents, pageCount).map((doc) => {
+    const next = enrichAktenzeichen(doc, [fileName]);
+    return {
+      ...next,
+      documentType: ermittlungsschreibenOverride(
+        next.documentType,
+        fileName,
+        next.title,
+        next.summary,
+        next.suggestedFilename,
+        next.referenceNumber,
+      ),
+    };
+  });
   await deleteChildren(src.id);
 
+  const referenceNumber = documents.map((row) => row.referenceNumber).find(Boolean) || null;
+  const eligibilitySection = documents.map((row) => row.eligibilitySection).find(Boolean) || null;
+  const applicantNames = documents.map((row) => row.applicantNames).find((names) => Array.isArray(names) && names.length) || null;
+  const applicantStatuses =
+    documents.map((row) => row.applicantStatuses).find((rows) => Array.isArray(rows) && rows.length) || null;
+  const addresseeName = documents.map((row) => row.addresseeName).find(Boolean) || null;
   const shared = {
     source_email_id: src.source_email_id,
     source_graph_attachment_id: src.source_graph_attachment_id,
     original_filename: fileName,
-    ai_raw: ai,
+    ai_raw: {
+      ...ai,
+      documents,
+      referenceNumber,
+      eligibilitySection,
+      applicantNames,
+      applicantStatuses,
+      addresseeName,
+    },
     processed_at: nowIso(),
     updated_at: nowIso(),
     error: null,
@@ -565,7 +655,12 @@ async function classifySmartScanDocument(documentId) {
       issue,
       status: statuses.status,
       classification_status: statuses.classificationStatus,
-      activity: pushActivity(src.activity, classifiedLabel),
+      activity: pushActivity(
+        src.activity,
+        referenceNumber
+          ? `${classifiedLabel} — Aktenzeichen ${referenceNumber}`
+          : classifiedLabel,
+      ),
     })
     .eq('id', src.id);
 

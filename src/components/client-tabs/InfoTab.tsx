@@ -16,6 +16,7 @@ import {
   FlagIcon,
   ChatBubbleLeftRightIcon,
   UserIcon,
+  HashtagIcon,
 } from '@heroicons/react/24/outline';
 import { supabase } from '../../lib/supabase';
 import { useRealtimeRefresh, type RealtimeChangePayload } from '../../hooks/useRealtimeRefresh';
@@ -245,6 +246,72 @@ const shouldShowLastEditedMeta = (editedBy: unknown, editedAt: unknown): boolean
   return true;
 };
 
+async function updateLeadNotesRow(
+  table: string,
+  id: string | number,
+  patch: Record<string, unknown>,
+  selectField: string
+) {
+  const first = await supabase.from(table).update(patch).eq('id', id).select(selectField).single();
+  if (!first.error) return first;
+  const message = String(first.error.message || '');
+  if (!/created_/i.test(message)) throw first.error;
+  const fallback = { ...patch };
+  for (const key of Object.keys(fallback)) {
+    if (key.includes('_created_')) delete fallback[key];
+  }
+  const retry = await supabase.from(table).update(fallback).eq('id', id).select(selectField).single();
+  if (retry.error) throw retry.error;
+  return retry;
+}
+
+const stampCreatedFields = (
+  patch: Record<string, unknown>,
+  createdByKey: string,
+  createdAtKey: string,
+  createdBy: unknown,
+  createdAt: unknown,
+  editedBy: unknown,
+  editedAt: unknown,
+  userName: string,
+  now: string
+) => {
+  if (String(createdBy ?? '').trim()) return patch;
+  patch[createdByKey] = String(editedBy ?? '').trim() || userName;
+  patch[createdAtKey] = createdAt || editedAt || now;
+  return patch;
+};
+
+const formatNoteMetaDate = (value: unknown): string => {
+  if (value == null || value === '') return '';
+  const date = new Date(String(value));
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString();
+};
+
+const NoteCreatedMeta = ({
+  createdBy,
+  createdAt,
+  editedBy,
+  editedAt,
+}: {
+  createdBy?: unknown;
+  createdAt?: unknown;
+  editedBy?: unknown;
+  editedAt?: unknown;
+}) => {
+  const by = String(createdBy ?? '').trim() || String(editedBy ?? '').trim();
+  const at = createdAt || editedAt;
+  if (!shouldShowLastEditedMeta(by, at)) return null;
+  const when = formatNoteMetaDate(at);
+  return (
+    <div className="text-xs text-gray-400 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1">
+      <span>Created by {by}</span>
+      {when ? <span>{when}</span> : null}
+    </div>
+  );
+};
+
 // Helper function to determine if this is a legacy lead
 const isLegacyLead = (client: any) => {
   return client.lead_type === 'legacy' || client.id?.toString().startsWith('legacy_');
@@ -396,6 +463,13 @@ const InfoTab: React.FC<ClientTabProps> = ({
     return getFieldValue(client, 'file_id') || '';
   };
 
+  const getReferenceNumber = () => {
+    if (isLegacy) {
+      return legacyReferenceNumber || getFieldValue(client, 'reference_number') || '';
+    }
+    return getFieldValue(client, 'reference_number') || '';
+  };
+
   const getFacts = () => {
     // For legacy leads, use 'description' field instead of 'facts'
     const facts = isLegacy ? getFieldValue(client, 'description') : getFieldValue(client, 'facts');
@@ -443,6 +517,7 @@ const InfoTab: React.FC<ClientTabProps> = ({
   const [eligibilityStatus, setEligibilityStatus] = useState<string>('');
   const [sectionEligibility, setSectionEligibility] = useState<string>('');
   const [legacyFileId, setLegacyFileId] = useState<string>('');
+  const [legacyReferenceNumber, setLegacyReferenceNumber] = useState<string>('');
 
   // Function to fetch file_id for legacy leads
   const fetchLegacyFileId = async () => {
@@ -452,7 +527,7 @@ const InfoTab: React.FC<ClientTabProps> = ({
       const legacyId = client.id.toString().replace('legacy_', '');
       const { data, error } = await supabase
         .from('leads_lead')
-        .select('file_id')
+        .select('file_id, reference_number')
         .eq('id', legacyId)
         .single();
 
@@ -465,6 +540,7 @@ const InfoTab: React.FC<ClientTabProps> = ({
         const raw = data.file_id != null ? String(data.file_id).trim() : '';
         const normalized = (raw === '' || raw === '0000') ? '' : raw;
         setLegacyFileId(normalized);
+        setLegacyReferenceNumber(data.reference_number != null ? String(data.reference_number).trim() : '');
         if (INFOTAB_DEBUG) console.log('✅ InfoTab - Legacy file_id loaded:', data.file_id, '-> normalized:', normalized);
       }
     } catch (error) {
@@ -527,10 +603,12 @@ const InfoTab: React.FC<ClientTabProps> = ({
     const isLegacyLead = client?.lead_type === 'legacy' || client?.id?.toString().startsWith('legacy_');
     if (isLegacyLead) {
       setLegacyFileId(''); // Clear immediately so we don't show or save previous lead's file_id
+      setLegacyReferenceNumber('');
       fetchLegacyEligibilityData();
       fetchLegacyFileId();
     } else {
       setLegacyFileId('');
+      setLegacyReferenceNumber('');
       setEligibilityStatus(getFieldValue(client, 'eligibility_status') || '');
       setSectionEligibility(getFieldValue(client, 'section_eligibility') || '');
     }
@@ -602,12 +680,15 @@ const InfoTab: React.FC<ClientTabProps> = ({
   const [followupNotes, setFollowupNotes] = useState('');
   const [isEditingFileId, setIsEditingFileId] = useState(false);
   const [editedFileId, setEditedFileId] = useState('');
+  const [isEditingReferenceNumber, setIsEditingReferenceNumber] = useState(false);
+  const [editedReferenceNumber, setEditedReferenceNumber] = useState('');
 
   const [specialNotes, setSpecialNotes] = useState(getSpecialNotes());
   const [generalNotes, setGeneralNotes] = useState(getGeneralNotes());
   const [anchor, setAnchor] = useState(getAnchor());
   const [factsOfCase, setFactsOfCase] = useState(getFacts());
   const [fileId, setFileId] = useState(getFileId());
+  const [referenceNumber, setReferenceNumber] = useState(getReferenceNumber());
 
   const [editedSpecialNotes, setEditedSpecialNotes] = useState(specialNotes.join('\n'));
   const [editedGeneralNotes, setEditedGeneralNotes] = useState(generalNotes);
@@ -741,6 +822,10 @@ const InfoTab: React.FC<ClientTabProps> = ({
     const newFileId = getFileId();
     setFileId(newFileId);
   }, [client?.file_id, client?.id, legacyFileId]);
+
+  useEffect(() => {
+    setReferenceNumber(getReferenceNumber());
+  }, [client?.reference_number, client?.id, legacyReferenceNumber]);
 
   // Update eligible status when client changes
   // Only update if we're not currently toggling (to prevent race condition)
@@ -1467,10 +1552,65 @@ const InfoTab: React.FC<ClientTabProps> = ({
     }
   };
 
+  const saveReferenceNumberEdits = async () => {
+    try {
+      const tableName = isLegacy ? 'leads_lead' : 'leads';
+      const valueToSave = (editedReferenceNumber || '').trim() || null;
+      if (isLegacy) {
+        const legacyIdStr = client.id.toString().replace('legacy_', '');
+        const legacyId = parseInt(legacyIdStr, 10);
+        if (isNaN(legacyId)) {
+          throw new Error('Invalid legacy ID');
+        }
+        const { error } = await supabase
+          .from(tableName)
+          .update({ reference_number: valueToSave })
+          .eq('id', legacyId)
+          .select('reference_number')
+          .single();
+        if (error) throw error;
+        const saved = valueToSave ?? '';
+        setReferenceNumber(saved);
+        setLegacyReferenceNumber(saved);
+        setIsEditingReferenceNumber(false);
+      } else {
+        const { error } = await supabase
+          .from(tableName)
+          .update({ reference_number: valueToSave })
+          .eq('id', client.id)
+          .select('reference_number')
+          .single();
+        if (error) throw error;
+        setReferenceNumber(valueToSave ?? '');
+        setIsEditingReferenceNumber(false);
+      }
+      if (onClientUpdate) await onClientUpdate();
+    } catch (error) {
+      console.error('Error updating Aktenzeichen:', error);
+      alert('Failed to update Aktenzeichen');
+    }
+  };
+
   const saveSpecialNotesEdits = async () => {
     try {
       const userName = currentUserName;
       const tableName = isLegacy ? 'leads_lead' : 'leads';
+      const now = new Date().toISOString();
+      const patch = stampCreatedFields(
+        {
+          special_notes: formatNoteText(editedSpecialNotes),
+          special_notes_last_edited_by: userName,
+          special_notes_last_edited_at: now,
+        },
+        'special_notes_created_by',
+        'special_notes_created_at',
+        getFieldValue(client, 'special_notes_created_by'),
+        getFieldValue(client, 'special_notes_created_at'),
+        getFieldValue(client, 'special_notes_last_edited_by'),
+        getFieldValue(client, 'special_notes_last_edited_at'),
+        userName,
+        now
+      );
       if (isLegacy) {
         const legacyIdStr = client.id.toString().replace('legacy_', '');
         const legacyId = parseInt(legacyIdStr, 10);
@@ -1478,31 +1618,11 @@ const InfoTab: React.FC<ClientTabProps> = ({
           console.error('Invalid legacy ID:', legacyIdStr);
           throw new Error('Invalid legacy ID');
         }
-        const { error } = await supabase
-          .from(tableName)
-          .update({
-            special_notes: formatNoteText(editedSpecialNotes),
-            special_notes_last_edited_by: userName,
-            special_notes_last_edited_at: new Date().toISOString(),
-          })
-          .eq('id', legacyId)
-          .select('special_notes')
-          .single();
-        if (error) throw error;
+        await updateLeadNotesRow(tableName, legacyId, patch, 'special_notes');
         setSpecialNotes(formatNoteText(editedSpecialNotes).split('\n').filter((note) => note.trim() !== ''));
         setIsEditingSpecialNotes(false);
       } else {
-        const { error } = await supabase
-          .from(tableName)
-          .update({
-            special_notes: formatNoteText(editedSpecialNotes),
-            special_notes_last_edited_by: userName,
-            special_notes_last_edited_at: new Date().toISOString(),
-          })
-          .eq('id', client.id)
-          .select('special_notes')
-          .single();
-        if (error) throw error;
+        await updateLeadNotesRow(tableName, client.id, patch, 'special_notes');
         setSpecialNotes(formatNoteText(editedSpecialNotes).split('\n').filter((note) => note.trim() !== ''));
         setIsEditingSpecialNotes(false);
       }
@@ -1517,6 +1637,7 @@ const InfoTab: React.FC<ClientTabProps> = ({
     try {
       const userName = currentUserName;
       const tableName = isLegacy ? 'leads_lead' : 'leads';
+      const now = new Date().toISOString();
       if (isLegacy) {
         const legacyIdStr = client.id.toString().replace('legacy_', '');
         const legacyId = parseInt(legacyIdStr, 10);
@@ -1524,31 +1645,41 @@ const InfoTab: React.FC<ClientTabProps> = ({
           console.error('Invalid legacy ID:', legacyIdStr);
           throw new Error('Invalid legacy ID');
         }
-        const { error } = await supabase
-          .from(tableName)
-          .update({
+        const patch = stampCreatedFields(
+          {
             notes: formatNoteText(editedGeneralNotes),
             notes_last_edited_by: userName,
-            notes_last_edited_at: new Date().toISOString(),
-          })
-          .eq('id', legacyId)
-          .select('notes')
-          .single();
-        if (error) throw error;
+            notes_last_edited_at: now,
+          },
+          'notes_created_by',
+          'notes_created_at',
+          getFieldValue(client, 'notes_created_by'),
+          getFieldValue(client, 'notes_created_at'),
+          getFieldValue(client, 'notes_last_edited_by'),
+          getFieldValue(client, 'notes_last_edited_at'),
+          userName,
+          now
+        );
+        await updateLeadNotesRow(tableName, legacyId, patch, 'notes');
         setGeneralNotes(formatNoteText(editedGeneralNotes));
         setIsEditingGeneralNotes(false);
       } else {
-        const { error } = await supabase
-          .from(tableName)
-          .update({
+        const patch = stampCreatedFields(
+          {
             general_notes: formatNoteText(editedGeneralNotes),
             general_notes_last_edited_by: userName,
-            general_notes_last_edited_at: new Date().toISOString(),
-          })
-          .eq('id', client.id)
-          .select('general_notes')
-          .single();
-        if (error) throw error;
+            general_notes_last_edited_at: now,
+          },
+          'general_notes_created_by',
+          'general_notes_created_at',
+          getFieldValue(client, 'general_notes_created_by'),
+          getFieldValue(client, 'general_notes_created_at'),
+          getFieldValue(client, 'general_notes_last_edited_by'),
+          getFieldValue(client, 'general_notes_last_edited_at'),
+          userName,
+          now
+        );
+        await updateLeadNotesRow(tableName, client.id, patch, 'general_notes');
         setGeneralNotes(formatNoteText(editedGeneralNotes));
         setIsEditingGeneralNotes(false);
       }
@@ -1564,6 +1695,7 @@ const InfoTab: React.FC<ClientTabProps> = ({
       const userName = currentUserName;
       const tableName = isLegacy ? 'leads_lead' : 'leads';
       const formattedFacts = formatNoteText(editedFacts);
+      const now = new Date().toISOString();
       if (isLegacy) {
         const legacyIdStr = client.id.toString().replace('legacy_', '');
         const legacyId = parseInt(legacyIdStr, 10);
@@ -1571,29 +1703,39 @@ const InfoTab: React.FC<ClientTabProps> = ({
           console.error('Invalid legacy ID:', legacyIdStr);
           throw new Error('Invalid legacy ID');
         }
-        const { error } = await supabase
-          .from(tableName)
-          .update({
+        const patch = stampCreatedFields(
+          {
             description: formattedFacts,
             description_last_edited_by: userName,
-            description_last_edited_at: new Date().toISOString(),
-          })
-          .eq('id', legacyId)
-          .select('description')
-          .single();
-        if (error) throw error;
+            description_last_edited_at: now,
+          },
+          'description_created_by',
+          'description_created_at',
+          getFieldValue(client, 'description_created_by'),
+          getFieldValue(client, 'description_created_at'),
+          getFieldValue(client, 'description_last_edited_by'),
+          getFieldValue(client, 'description_last_edited_at'),
+          userName,
+          now
+        );
+        await updateLeadNotesRow(tableName, legacyId, patch, 'description');
       } else {
-        const { error } = await supabase
-          .from(tableName)
-          .update({
+        const patch = stampCreatedFields(
+          {
             facts: formattedFacts,
             facts_last_edited_by: userName,
-            facts_last_edited_at: new Date().toISOString(),
-          })
-          .eq('id', client.id)
-          .select('facts')
-          .single();
-        if (error) throw error;
+            facts_last_edited_at: now,
+          },
+          'facts_created_by',
+          'facts_created_at',
+          getFieldValue(client, 'facts_created_by'),
+          getFieldValue(client, 'facts_created_at'),
+          getFieldValue(client, 'facts_last_edited_by'),
+          getFieldValue(client, 'facts_last_edited_at'),
+          userName,
+          now
+        );
+        await updateLeadNotesRow(tableName, client.id, patch, 'facts');
       }
       const processedFacts = formattedFacts.replace(/n\//g, '\n');
       const factsArray = processedFacts
@@ -1720,8 +1862,32 @@ const InfoTab: React.FC<ClientTabProps> = ({
   const probabilityModalInitialSeriousness = pendingProbStored?.seriousness ?? probFactorSeriousness;
   const probabilityModalInitialFinancial = pendingProbStored?.financial ?? probFactorFinancial;
 
+  const overviewPanelClass =
+    'rounded-2xl border border-base-200/80 bg-white dark:bg-base-100 dark:border-base-300 overflow-hidden';
+  const overviewKickerClass =
+    'text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-base-content/50';
+  const overviewRowClass =
+    'flex items-center justify-between gap-3 py-2 text-sm';
+  const emptyAddBadgeClass =
+    'inline-flex items-center justify-center gap-1 rounded-full border border-dashed border-base-300 bg-base-200/60 px-3 py-1 text-xs font-medium text-gray-500 hover:border-primary hover:text-primary hover:bg-primary/5 transition-colors';
+
+  const EmptyAddButton = ({ onClick }: { onClick: () => void }) => (
+    <div className="flex justify-center py-2">
+      {readOnly ? (
+        <span className="inline-flex items-center rounded-full border border-dashed border-base-300 bg-base-200/40 px-3 py-1 text-xs font-medium text-gray-400">
+          Empty
+        </span>
+      ) : (
+        <button type="button" className={emptyAddBadgeClass} onClick={onClick}>
+          <PlusIcon className="h-3.5 w-3.5" />
+          Add
+        </button>
+      )}
+    </div>
+  );
+
   return (
-    <div className="p-1 sm:p-2 md:p-3 space-y-2 sm:space-y-3">
+    <div className="p-1 sm:p-2 md:p-3 space-y-3">
       <ClientTabPageHeader
         icon={InformationCircleIcon}
         title="Client Information"
@@ -1729,118 +1895,330 @@ const InfoTab: React.FC<ClientTabProps> = ({
         className="mb-2"
       />
 
-      {/* Main Info Grid */}
-      <div className="info-box-carousel info-box-carousel-match space-y-2 max-md:!space-y-0">
-        {/* Case Probability + Follow-up; Eligibility + File ID */}
-        <div className="info-carousel-pass mb-0 flex flex-col gap-2">
-          <div className="info-carousel-pass flex flex-col gap-2 lg:flex-row lg:items-stretch lg:gap-2">
-          {/* Case Probability */}
-          <div className="info-carousel-pass flex min-w-0 flex-1 flex-col overflow-hidden">
-            <div className="info-carousel-pass flex h-full min-h-0 flex-1 flex-col px-0 pb-1 pt-0 sm:px-1 lg:pb-0 lg:py-0">
-              <div className="info-carousel-card flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border-0 bg-white shadow-[0_4px_18px_rgba(20,24,40,0.04)] dark:bg-base-100 dark:shadow-[0_4px_18px_rgba(0,0,0,0.25)]">
-                <div className="flex h-full flex-col space-y-4 px-4 py-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-lg font-semibold text-gray-900">Case Probability</h4>
-                    {!readOnly && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm rounded-md text-gray-600 hover:text-gray-900"
-                        onClick={() => setProbabilityModalOpen(true)}
-                        disabled={!probFactorsLoaded}
-                        aria-label="Edit case probability"
-                      >
-                        <PencilSquareIcon className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-                  <div className="space-y-3">
-                {!probFactorsLoaded ? (
-                  <div className="flex justify-center py-4">
-                    <span className="loading loading-spinner loading-sm text-primary align-middle" />
-                  </div>
-                ) : (
-                  <>
-                    <div className="text-center space-y-1">
-                      <span className={`text-5xl font-extrabold leading-none ${probabilityTone.valueClass}`}>
+      <div className="space-y-3">
+        {/* Case overview: probability, eligibility, and identifiers in one panel */}
+        <section className={overviewPanelClass}>
+          <div className="flex items-center justify-between gap-2 px-5 py-3 border-b border-base-200/70">
+            <h3 className="text-lg font-semibold text-gray-900 dark:text-base-content">Case overview</h3>
+            {!readOnly && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs rounded-md text-gray-500 hover:text-gray-900"
+                onClick={() => setProbabilityModalOpen(true)}
+                disabled={!probFactorsLoaded}
+                aria-label="Edit case probability"
+              >
+                <PencilSquareIcon className="w-4 h-4" />
+                Probability
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 divide-y lg:grid-cols-12 lg:divide-y-0 lg:divide-x divide-base-200/70">
+            <div className="lg:col-span-4 p-5">
+              <p className={`${overviewKickerClass} mb-3`}>Case probability</p>
+              {!probFactorsLoaded ? (
+                <div className="flex justify-center py-6">
+                  <span className="loading loading-spinner loading-sm text-primary" />
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex items-end justify-between gap-3">
+                    <div>
+                      <span className={`text-4xl font-extrabold leading-none ${probabilityTone.valueClass}`}>
                         {probability}%
                       </span>
-                      <p className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${probabilityTone.badgeClass}`}>
+                      <p className={`mt-1.5 inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${probabilityTone.badgeClass}`}>
                         {probabilityTone.label}
                       </p>
                     </div>
-                    <div className="h-3 w-full rounded-full bg-gray-100 overflow-hidden">
+                    <div className="h-2 w-24 rounded-full bg-gray-100 overflow-hidden mb-1">
                       <div
                         className={`h-full rounded-full ${probabilityTone.barClass} transition-all duration-300`}
                         style={{ width: `${Math.max(0, Math.min(100, probability))}%` }}
                       />
                     </div>
-                  </>
-                )}
-              </div>
-
-              {!probFactorsLoaded ? (
-                <p className="text-xs text-gray-400">Loading breakdown...</p>
-              ) : (
-                <div className="mt-auto space-y-3">
-                  <div className="flex items-center justify-between py-1.5">
-                    <p className="text-sm font-normal text-gray-500 flex items-center gap-2">
-                      <ScaleIcon className="w-4 h-4 text-gray-400" />
-                      Legal
-                    </p>
-                    <p className="text-sm font-bold text-gray-900">{probabilityLevelLabel(probFactorLegal)}</p>
                   </div>
-                  <div className="flex items-center justify-between py-1.5">
-                    <p className="text-sm font-normal text-gray-500 flex items-center gap-2">
-                      <ExclamationTriangleIcon className="w-4 h-4 text-gray-400" />
-                      Seriousness
-                    </p>
-                    <p className="text-sm font-bold text-gray-900">{probabilityLevelLabel(probFactorSeriousness)}</p>
-                  </div>
-                  <div className="flex items-center justify-between py-1.5">
-                    <p className="text-sm font-normal text-gray-500 flex items-center gap-2">
-                      <BanknotesIcon className="w-4 h-4 text-gray-400" />
-                      Financial ability
-                    </p>
-                    <p className="text-sm font-bold text-gray-900">{probabilityLevelLabel(probFactorFinancial)}</p>
-                  </div>
+                  <dl className="space-y-0.5">
+                    <div className={overviewRowClass}>
+                      <dt className="flex items-center gap-2 text-gray-500">
+                        <ScaleIcon className="w-4 h-4 text-gray-400" />
+                        Legal
+                      </dt>
+                      <dd className="font-semibold text-gray-900 dark:text-base-content">
+                        {probabilityLevelLabel(probFactorLegal)}
+                      </dd>
+                    </div>
+                    <div className={overviewRowClass}>
+                      <dt className="flex items-center gap-2 text-gray-500">
+                        <ExclamationTriangleIcon className="w-4 h-4 text-gray-400" />
+                        Seriousness
+                      </dt>
+                      <dd className="font-semibold text-gray-900 dark:text-base-content">
+                        {probabilityLevelLabel(probFactorSeriousness)}
+                      </dd>
+                    </div>
+                    <div className={overviewRowClass}>
+                      <dt className="flex items-center gap-2 text-gray-500">
+                        <BanknotesIcon className="w-4 h-4 text-gray-400" />
+                        Financial ability
+                      </dt>
+                      <dd className="font-semibold text-gray-900 dark:text-base-content">
+                        {probabilityLevelLabel(probFactorFinancial)}
+                      </dd>
+                    </div>
+                  </dl>
                 </div>
               )}
+            </div>
+
+            <div className="lg:col-span-4 p-5">
+              <p className={`${overviewKickerClass} mb-3`}>Eligibility</p>
+              <div className="space-y-0.5">
+                <div className={overviewRowClass}>
+                  <span className="flex items-center gap-2 text-gray-600">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        eligibilityDisplay.text === 'Not checked' ? 'bg-gray-300' : 'bg-emerald-500'
+                      }`}
+                    />
+                    Status
+                  </span>
+                  <span className="font-semibold text-gray-900 dark:text-base-content">
+                    {eligibilityDisplay.text === 'Not checked' ? 'Not checked yet' : eligibilityDisplay.text}
+                  </span>
+                </div>
+                <div className={overviewRowClass}>
+                  <span className="flex items-center gap-2 text-gray-600">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        eligibilityDisplay.text === 'Not checked' ? 'bg-gray-300' : 'bg-emerald-500'
+                      }`}
+                    />
+                    Expert review
+                  </span>
+                  <span className="font-semibold text-gray-900 dark:text-base-content">
+                    {eligibilityDisplay.text === 'Not checked' ? 'Not completed' : 'Completed'}
+                  </span>
+                </div>
+                <div className={overviewRowClass}>
+                  <span className="flex items-center gap-2 text-gray-600">
+                    <span className={`w-2 h-2 rounded-full ${eligible ? 'bg-emerald-500' : 'bg-gray-300'}`} />
+                    Eligibility decided
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      className="toggle toggle-success toggle-sm"
+                      checked={eligible}
+                      onChange={readOnly ? undefined : (e) => handleEligibleToggle(e.target.checked)}
+                      disabled={readOnly}
+                    />
+                    <span className="text-sm font-medium text-gray-700 dark:text-base-content/80">
+                      {eligible ? 'Yes' : 'Not determined'}
+                    </span>
+                  </div>
+                </div>
+                {(() => {
+                  const currentSection = isLegacy ? sectionEligibility : (client.section_eligibility ?? '');
+                  if (['feasible_no_check', 'feasible_check'].includes(getEligibilityStatus() ?? '') && currentSection) {
+                    const sections = [
+                      { value: '116', label: 'German Citizenship - § 116' },
+                      { value: '15', label: 'German Citizenship - § 15' },
+                      { value: '5', label: 'German Citizenship - § 5' },
+                      { value: '58c', label: 'Austrian Citizenship - § 58c' },
+                    ];
+                    const found = sections.find((s) => s.value === currentSection);
+                    return (
+                      <div className={`${overviewRowClass} border-t border-base-200/70 mt-2 pt-3`}>
+                        <span className="text-gray-600">Section</span>
+                        <span className="font-semibold text-gray-900 dark:text-base-content">
+                          {found ? found.label.split(' - ')[1] : currentSection}
+                        </span>
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
+              </div>
+            </div>
+
+            <div className="lg:col-span-4 p-5">
+              <p className={`${overviewKickerClass} mb-3`}>Identifiers</p>
+              <div className="space-y-4">
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-sm text-gray-600">File ID</span>
+                    {useMobileEditModal && isEditingFileId ? (
+                      <span className="text-xs text-gray-400">Editing...</span>
+                    ) : (
+                      <EditButtons
+                        isEditing={isEditingFileId && !useMobileEditModal}
+                        onEdit={() => {
+                          setIsEditingFileId(true);
+                          setEditedFileId(fileId);
+                        }}
+                        onSave={saveFileIdEdits}
+                        onCancel={() => setIsEditingFileId(false)}
+                        editButtonClassName="btn btn-ghost btn-xs rounded-md hover:bg-base-200/70"
+                        editIconClassName="w-3.5 h-3.5 text-gray-400"
+                      />
+                    )}
+                  </div>
+                  {isEditingFileId && !useMobileEditModal ? (
+                    <input
+                      type="text"
+                      className="input input-bordered input-sm w-full border-base-200 bg-transparent"
+                      value={editedFileId}
+                      onChange={(e) => setEditedFileId(e.target.value)}
+                      placeholder="Enter file ID..."
+                    />
+                  ) : fileId ? (
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-semibold text-gray-900 dark:text-base-content break-all leading-snug">
+                        {fileId}
+                      </p>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs rounded-md shrink-0 text-gray-500"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(fileId);
+                          } catch {
+                            // no-op
+                          }
+                        }}
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  ) : (
+                    <EmptyAddButton
+                      onClick={() => {
+                        setIsEditingFileId(true);
+                        setEditedFileId(fileId);
+                      }}
+                    />
+                  )}
+                </div>
+
+                <div className="border-t border-base-200/70 pt-4">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-sm text-gray-600 flex items-center gap-1">
+                      <HashtagIcon className="w-3.5 h-3.5 text-gray-400" />
+                      Aktenzeichen
+                    </span>
+                    {useMobileEditModal && isEditingReferenceNumber ? (
+                      <span className="text-xs text-gray-400">Editing...</span>
+                    ) : (
+                      <EditButtons
+                        isEditing={isEditingReferenceNumber && !useMobileEditModal}
+                        onEdit={() => {
+                          setIsEditingReferenceNumber(true);
+                          setEditedReferenceNumber(referenceNumber);
+                        }}
+                        onSave={saveReferenceNumberEdits}
+                        onCancel={() => setIsEditingReferenceNumber(false)}
+                        editButtonClassName="btn btn-ghost btn-xs rounded-md hover:bg-base-200/70"
+                        editIconClassName="w-3.5 h-3.5 text-gray-400"
+                      />
+                    )}
+                  </div>
+                  {isEditingReferenceNumber && !useMobileEditModal ? (
+                    <input
+                      type="text"
+                      className="input input-bordered input-sm w-full border-base-200 bg-transparent"
+                      value={editedReferenceNumber}
+                      onChange={(e) => setEditedReferenceNumber(e.target.value)}
+                      placeholder="e.g. TSIITF-202406140192-E15"
+                    />
+                  ) : referenceNumber ? (
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-semibold text-gray-900 dark:text-base-content break-all leading-snug">
+                        {referenceNumber}
+                      </p>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs rounded-md shrink-0 text-gray-500"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(referenceNumber);
+                          } catch {
+                            // no-op
+                          }
+                        }}
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  ) : (
+                    <EmptyAddButton
+                      onClick={() => {
+                        setIsEditingReferenceNumber(true);
+                        setEditedReferenceNumber(referenceNumber);
+                      }}
+                    />
+                  )}
+                  <p className="mt-1.5 text-[11px] text-gray-400">German authority file number</p>
                 </div>
               </div>
             </div>
           </div>
+        </section>
 
-          {/* Followup */}
-          <div className="info-carousel-pass flex min-w-0 flex-1 flex-col overflow-hidden">
-            <div className="info-carousel-pass flex h-full min-h-0 flex-1 flex-col px-0 pb-1 pt-0 sm:px-1 lg:pb-0 lg:py-0">
-              <div className="info-carousel-card flex h-full min-h-0 flex-1 flex-col space-y-4 rounded-2xl border-0 bg-white px-4 py-4 shadow-[0_4px_18px_rgba(20,24,40,0.04)] dark:bg-base-100 dark:shadow-[0_4px_18px_rgba(0,0,0,0.25)]">
-              <div className="flex items-center justify-between gap-2">
-                <h4 className="text-lg font-semibold text-gray-900">Follow-up Status</h4>
-                {isFollowupLoading ? (
-                  <span className="text-xs text-gray-400">Loading...</span>
-                ) : null}
-              </div>
-
-              <div className="flex min-h-0 flex-1 flex-col">
+        {/* Follow-up + case notes */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+          <section className={`${overviewPanelClass} lg:col-span-4`}>
+            <div className="flex items-center justify-between gap-2 px-5 py-3 border-b border-base-200/70">
+              <h3 className="text-lg font-semibold text-gray-900 dark:text-base-content">Follow-up</h3>
+              {isFollowupLoading ? <span className="text-xs text-gray-400">Loading...</span> : null}
+            </div>
+            <div className="p-5">
               {isFollowupLoading ? (
                 <div className="flex items-center justify-center py-6 gap-2">
-                  <span className="loading loading-spinner loading-sm text-primary"></span>
+                  <span className="loading loading-spinner loading-sm text-primary" />
                   <span className="text-sm text-gray-500">Loading follow-up...</span>
                 </div>
               ) : nextFollowupDate && !isEditingFollowup ? (
-                <div className="space-y-5">
-                  <div className="space-y-1">
-                    <p className="text-sm text-gray-500">Next Follow-up</p>
-                    <p className="text-base font-semibold text-gray-900">{nextFollowupDate.toLocaleDateString()}</p>
+                <div className="space-y-4">
+                  <div>
+                    <p className={overviewKickerClass}>Next follow-up</p>
+                    <p className="mt-1 text-base font-semibold text-gray-900 dark:text-base-content">
+                      {nextFollowupDate.toLocaleDateString()}
+                    </p>
+                    {followupStatus ? (
+                      <p className="mt-1 text-xs font-medium text-amber-700">{followupStatus}</p>
+                    ) : null}
+                    {followupCountdown ? (
+                      <p className="mt-1 text-xs text-gray-500">{followupCountdown}</p>
+                    ) : null}
                   </div>
-
-                  <div className="pt-4 space-y-2">
-                    <div className="h-px w-full bg-gradient-to-r from-transparent via-gray-300/40 to-transparent mb-4" aria-hidden />
+                  {!readOnly && (
+                    <div className="flex gap-2">
+                      <button
+                        className="btn btn-ghost btn-sm rounded-md px-3"
+                        onClick={() => {
+                          setIsEditingFollowup(true);
+                          setFollowupDate(nextFollowupDate.toISOString().split('T')[0]);
+                        }}
+                      >
+                        <PencilSquareIcon className="w-4 h-4" />
+                        Change
+                      </button>
+                      <button
+                        className="btn btn-ghost btn-sm rounded-md px-3 text-error"
+                        onClick={handleDeleteFollowup}
+                      >
+                        <TrashIcon className="w-4 h-4" />
+                        Delete
+                      </button>
+                    </div>
+                  )}
+                  <div className="border-t border-base-200/70 pt-4 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-sm text-gray-500">Notes</p>
+                      <p className={overviewKickerClass}>Follow-up notes</p>
                       {!readOnly && (
                         <button
-                          className="btn btn-ghost btn-sm btn-square rounded-md text-gray-600 hover:text-gray-900"
+                          className="btn btn-ghost btn-xs btn-square rounded-md text-gray-500"
                           onClick={() => {
                             setFollowupNotes(currentUserFollowupNotes || '');
                             setIsEditingFollowupNotes(true);
@@ -1851,39 +2229,20 @@ const InfoTab: React.FC<ClientTabProps> = ({
                         </button>
                       )}
                     </div>
-                    <p className="text-sm text-gray-800 whitespace-pre-wrap">
+                    <p
+                      dir={getTextDirection(currentUserFollowupNotes || '')}
+                      className="text-sm text-gray-800 dark:text-base-content whitespace-pre-wrap text-start"
+                    >
                       {currentUserFollowupNotes && currentUserFollowupNotes.trim().length > 0
                         ? currentUserFollowupNotes
                         : 'No notes yet'}
                     </p>
                   </div>
-
-                  {!readOnly && (
-                    <div className="flex gap-2 justify-end">
-                      <button
-                        className="btn btn-primary btn-sm rounded-md px-3"
-                        onClick={() => {
-                          setIsEditingFollowup(true);
-                          setFollowupDate(nextFollowupDate.toISOString().split('T')[0]);
-                        }}
-                      >
-                        <PencilSquareIcon className="w-4 h-4" />
-                        Change
-                      </button>
-                      <button
-                        className="btn btn-outline btn-sm rounded-md px-3"
-                        onClick={handleDeleteFollowup}
-                      >
-                        <TrashIcon className="w-4 h-4" />
-                        Delete
-                      </button>
-                    </div>
-                  )}
                 </div>
               ) : isAddingFollowup || isEditingFollowup ? (
                 <div className="space-y-4">
                   <div className="flex flex-col gap-2">
-                    <label className="text-sm text-gray-500">Select Follow-up Date</label>
+                    <label className="text-sm text-gray-500">Select follow-up date</label>
                     <input
                       type="date"
                       className="input input-bordered w-full"
@@ -1916,27 +2275,26 @@ const InfoTab: React.FC<ClientTabProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="space-y-5">
-                  <div className="space-y-1">
-                    <p className="text-sm text-gray-500">Next Follow-up</p>
+                <div className="space-y-4">
+                  <div>
+                    <p className={overviewKickerClass}>Next follow-up</p>
+                    <p className="mt-1 text-sm text-gray-500">Not scheduled</p>
                     {!readOnly && (
                       <button
-                        className="btn btn-primary btn-sm rounded-md mt-2 active:scale-95 transition-transform"
+                        className="btn btn-primary btn-sm rounded-md mt-3"
                         onClick={() => setIsAddingFollowup(true)}
                       >
                         <PlusIcon className="w-4 h-4" />
-                        Schedule Follow-up
+                        Schedule follow-up
                       </button>
                     )}
                   </div>
-
-                  <div className="pt-4 space-y-2">
-                    <div className="h-px w-full bg-gradient-to-r from-transparent via-gray-300/40 to-transparent mb-4" aria-hidden />
+                  <div className="border-t border-base-200/70 pt-4 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-sm text-gray-500">Notes</p>
+                      <p className={overviewKickerClass}>Follow-up notes</p>
                       {!readOnly && (
                         <button
-                          className="btn btn-ghost btn-sm btn-square rounded-md text-gray-600 hover:text-gray-900"
+                          className="btn btn-ghost btn-xs btn-square rounded-md text-gray-500"
                           onClick={() => {
                             setFollowupNotes(currentUserFollowupNotes || '');
                             setIsEditingFollowupNotes(true);
@@ -1947,7 +2305,10 @@ const InfoTab: React.FC<ClientTabProps> = ({
                         </button>
                       )}
                     </div>
-                    <p className="text-sm text-gray-800 whitespace-pre-wrap">
+                    <p
+                      dir={getTextDirection(currentUserFollowupNotes || '')}
+                      className="text-sm text-gray-800 dark:text-base-content whitespace-pre-wrap text-start"
+                    >
                       {currentUserFollowupNotes && currentUserFollowupNotes.trim().length > 0
                         ? currentUserFollowupNotes
                         : 'No notes yet'}
@@ -1955,437 +2316,189 @@ const InfoTab: React.FC<ClientTabProps> = ({
                   </div>
                 </div>
               )}
-              </div>
-              </div>
             </div>
-          </div>
-          </div>
+          </section>
 
-          <div className="info-carousel-pass flex flex-col gap-2 pt-0 lg:flex-row lg:items-stretch lg:gap-2 lg:pt-0">
-          {/* Eligibility */}
-          <div className="info-carousel-pass flex-1 min-w-0 overflow-hidden">
-            <div className="info-carousel-pass px-0 pb-1 pt-0 sm:px-1 lg:pb-0 lg:pt-0">
-              <div className="info-carousel-card rounded-2xl border-0 bg-white shadow-[0_4px_18px_rgba(20,24,40,0.04)] dark:bg-base-100 dark:shadow-[0_4px_18px_rgba(0,0,0,0.25)] overflow-hidden">
-                <div className="px-4 py-3 space-y-3">
-                  <h4 className="text-lg font-semibold text-gray-900">Eligibility Status</h4>
-                  <div className="flex items-center justify-between gap-3 py-1">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`w-2.5 h-2.5 rounded-full ${
-                          eligibilityDisplay.text === 'Not checked' ? 'bg-gray-300' : 'bg-emerald-500'
-                        }`}
-                      />
-                      <span className="text-sm text-gray-600">Status</span>
-                    </div>
-                    <span className="text-sm font-semibold text-gray-900">
-                      {eligibilityDisplay.text === 'Not checked' ? 'Not checked yet' : eligibilityDisplay.text}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3 py-1">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`w-2.5 h-2.5 rounded-full ${
-                          eligibilityDisplay.text === 'Not checked' ? 'bg-gray-300' : 'bg-emerald-500'
-                        }`}
-                      />
-                      <span className="text-sm text-gray-600">Expert Review</span>
-                    </div>
-                    <span className="text-sm font-semibold text-gray-900">
-                      {eligibilityDisplay.text === 'Not checked' ? 'Not completed' : 'Completed'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3 py-1">
-                    <div className="flex items-center gap-2">
-                      <span className={`w-2.5 h-2.5 rounded-full ${eligible ? 'bg-emerald-500' : 'bg-gray-300'}`} />
-                      <span className="text-sm text-gray-600">Eligibility Decided</span>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <input
-                        type="checkbox"
-                        className="toggle toggle-success"
-                        checked={eligible}
-                        onChange={readOnly ? undefined : (e) => handleEligibleToggle(e.target.checked)}
-                        disabled={readOnly}
-                      />
-                      <span className="text-sm font-medium text-gray-700">{eligible ? 'Yes' : 'Not determined'}</span>
-                    </div>
-                  </div>
-
-                  {(() => {
-                    const currentSection = isLegacy ? sectionEligibility : (client.section_eligibility ?? '');
-                    if (['feasible_no_check', 'feasible_check'].includes(getEligibilityStatus() ?? '') && currentSection) {
-                      const sections = [
-                        { value: '116', label: 'German Citizenship - § 116' },
-                        { value: '15', label: 'German Citizenship - § 15' },
-                        { value: '5', label: 'German Citizenship - § 5' },
-                        { value: '58c', label: 'Austrian Citizenship - § 58c' },
-                      ];
-                      const found = sections.find((s) => s.value === currentSection);
-                      return (
-                        <div className="mt-4 pt-4">
-                          <div
-                            className="h-px w-full bg-gradient-to-r from-transparent via-gray-300/40 to-transparent mb-4"
-                            aria-hidden
-                          />
-                          <p className="text-xs text-gray-500">
-                            Section:{' '}
-                            <span className="font-semibold text-gray-700">
-                              {found ? found.label.split(' - ')[1] : currentSection}
-                            </span>
-                          </p>
-                        </div>
-                      );
-                    }
-                    return null;
-                  })()}
+          <section className={`${overviewPanelClass} lg:col-span-8`}>
+            <div className="flex items-center justify-between gap-2 px-5 py-3 border-b border-base-200/70">
+              <h3 className="text-lg font-semibold text-gray-900 dark:text-base-content">Case notes</h3>
+            </div>
+            <div className="divide-y divide-base-200/70">
+              <div className="px-5 py-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className={overviewKickerClass}>Facts of case</p>
+                  {useMobileEditModal && isEditingFacts ? (
+                    <span className="text-xs text-gray-400 shrink-0">Editing…</span>
+                  ) : factsOfCase.length > 0 || isEditingFacts ? (
+                    <EditButtons
+                      isEditing={isEditingFacts && !useMobileEditModal}
+                      onEdit={() => {
+                        setIsEditingFacts(true);
+                        setEditedFacts(factsOfCase.map((fact) => fact.value).join('\n'));
+                      }}
+                      onSave={saveFactsEdits}
+                      onCancel={() => setIsEditingFacts(false)}
+                      editButtonClassName="btn btn-ghost btn-xs rounded-md hover:bg-base-200/70"
+                      editIconClassName="w-3.5 h-3.5 text-gray-400"
+                    />
+                  ) : null}
                 </div>
-              </div>
-            </div>
-          </div>
-
-          {/* File ID — same row as Eligibility */}
-          <div className="info-carousel-pass flex min-h-0 min-w-0 flex-1 flex-col self-stretch overflow-hidden">
-            <div className="info-carousel-pass flex min-h-0 flex-1 flex-col px-0 pb-1 pt-0 sm:px-1 lg:pb-0 lg:pt-0">
-              <div className="info-carousel-card rounded-xl border-0 bg-white px-4 py-4 shadow-[0_4px_18px_rgba(20,24,40,0.04)] dark:bg-base-100 dark:shadow-[0_4px_18px_rgba(0,0,0,0.25)] flex min-h-0 flex-1 flex-col gap-3">
-              <div className="flex shrink-0 items-center justify-between gap-1">
-                <h4 className="text-base font-semibold text-gray-900 dark:text-gray-100">File ID</h4>
-                {useMobileEditModal && isEditingFileId ? (
-                  <span className="text-xs text-gray-500 dark:text-gray-400 shrink-0">Editing...</span>
-                ) : (
-                  <EditButtons
-                    isEditing={isEditingFileId && !useMobileEditModal}
-                    onEdit={() => {
-                      setIsEditingFileId(true);
-                      setEditedFileId(fileId);
-                    }}
-                    onSave={saveFileIdEdits}
-                    onCancel={() => setIsEditingFileId(false)}
-                    editButtonClassName="btn btn-ghost btn-sm rounded-md hover:bg-base-200/70 active:scale-95 transition-transform"
-                    editIconClassName="w-4 h-4 text-gray-500 dark:text-gray-400"
+                {isEditingFacts && !useMobileEditModal ? (
+                  <textarea
+                    dir="auto"
+                    className="textarea textarea-bordered w-full min-h-[10rem] text-start bg-transparent border-base-200"
+                    value={editedFacts}
+                    onChange={(e) => setEditedFacts(e.target.value)}
+                    placeholder="Add case facts here..."
                   />
-                )}
-              </div>
-
-                    {isEditingFileId && !useMobileEditModal ? (
-                      <input
-                        type="text"
-                        className="input input-bordered input-sm w-full max-w-full border-base-200 bg-transparent text-gray-900 placeholder:text-gray-500 dark:border-gray-600 dark:bg-transparent"
-                        value={editedFileId}
-                        onChange={(e) => setEditedFileId(e.target.value)}
-                        placeholder="Enter file ID..."
-                      />
-                    ) : fileId ? (
-                      <div className="flex min-h-0 flex-1 flex-col gap-3">
-                        <div className="flex flex-col gap-2">
-                          <p className="text-sm font-bold text-gray-900 break-all leading-snug dark:text-gray-100">{fileId}</p>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-xs rounded-md self-start gap-1 border border-base-300 bg-base-200/60 text-base-content/80 hover:bg-base-200"
-                            onClick={async () => {
-                              try {
-                                await navigator.clipboard.writeText(fileId);
-                              } catch {
-                                // no-op
-                              }
-                            }}
-                          >
-                            Copy
-                          </button>
-                        </div>
-                        <p className="text-[11px] text-gray-600 leading-tight dark:text-gray-400">Linked to this case.</p>
-                      </div>
-                    ) : (
-                      <div className="space-y-5">
-                        <div className="space-y-1">
-                          <p className="text-sm text-gray-500 dark:text-gray-400">No file ID yet</p>
-                          {!readOnly && (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm rounded-md mt-2 active:scale-95 transition-transform"
-                              onClick={() => {
-                                setIsEditingFileId(true);
-                                setEditedFileId(fileId);
-                              }}
-                            >
-                              <PlusIcon className="h-4 w-4" />
-                              Add File ID
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-              </div>
-            </div>
-          </div>
-          </div>
-        </div>
-
-        {/* Special Notes and General Notes */}
-        <div className="info-carousel-pass flex flex-col gap-2 lg:flex-row lg:items-stretch lg:gap-2">
-          {/* Special Notes */}
-          <div className="info-carousel-pass flex-1 min-w-0 overflow-hidden">
-            <div className="info-carousel-pass px-0 sm:px-1 pb-1 lg:pb-0">
-            <div className="info-carousel-card rounded-xl border-0 bg-white px-4 py-4 shadow-[0_4px_18px_rgba(20,24,40,0.04)] dark:bg-base-100 dark:shadow-[0_4px_18px_rgba(0,0,0,0.25)] space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="text-base font-semibold text-gray-900">Special Notes</h4>
-                {useMobileEditModal && isEditingSpecialNotes ? (
-                  <span className="text-xs text-gray-400 shrink-0">Editing…</span>
-                ) : (
-                  <EditButtons
-                    isEditing={isEditingSpecialNotes && !useMobileEditModal}
-                    onEdit={() => {
-                      setIsEditingSpecialNotes(true);
-                      setEditedSpecialNotes(specialNotes.map(note => formatNoteText(note)).join('\n'));
-                    }}
-                    onSave={saveSpecialNotesEdits}
-                    onCancel={() => setIsEditingSpecialNotes(false)}
-                    editButtonClassName="btn btn-ghost btn-sm rounded-md hover:bg-base-200/70 active:scale-95 transition-transform"
-                    editIconClassName="w-4 h-4 text-gray-400"
-                  />
-                )}
-            </div>
-              {isEditingSpecialNotes && !useMobileEditModal ? (
-                <textarea
-                  dir="auto"
-                  className="textarea textarea-bordered w-full h-32 text-start bg-transparent border-base-200"
-                  value={editedSpecialNotes}
-                  onChange={(e) => setEditedSpecialNotes(e.target.value)}
-                  placeholder="Add special notes here..."
-                />
-              ) : (
-                <div className="space-y-3">
-                  <div className="min-h-[80px]">
-                    {specialNotes.length > 0 ? (
-                      specialNotes.map((note, index) => (
+                ) : factsOfCase.length > 0 ? (
+                  <>
+                    {(() => {
+                      const processedFacts = factsOfCase
+                        .map((fact) => {
+                          let displayValue =
+                            typeof fact.value === 'string' ? fact.value.replace(/n\//g, '\n') : String(fact.value || '');
+                          displayValue = decodeUrlInText(displayValue);
+                          return displayValue;
+                        })
+                        .join('\n');
+                      return processedFacts.split('\n').map((line, idx) => (
                         <p
-                          key={index}
-                          dir={getTextDirection(formatNoteText(note))}
-                          className="text-sm text-gray-600 leading-relaxed mb-2 last:mb-0 whitespace-pre-wrap break-words text-start"
+                          key={idx}
+                          dir="auto"
+                          className="m-0 min-h-[1.4em] break-words text-start text-sm leading-relaxed text-gray-700 dark:text-base-content/80"
                         >
-                          {formatNoteText(note)}
+                          {line.length === 0 ? '\u00a0' : line}
                         </p>
-                      ))
-                    ) : (
-                      <div className="space-y-2">
-                        <span className="text-gray-500 block">No special notes added</span>
-                        {!readOnly && (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm rounded-md mt-2 active:scale-95 transition-transform"
-                            onClick={() => {
-                              setIsEditingSpecialNotes(true);
-                              setEditedSpecialNotes(specialNotes.map((note) => formatNoteText(note)).join('\n'));
-                            }}
-                          >
-                            <PlusIcon className="w-4 h-4" />
-                            Add Special Note
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  {shouldShowLastEditedMeta(
-                    getFieldValue(client, 'special_notes_last_edited_by'),
-                    getFieldValue(client, 'special_notes_last_edited_at')
-                  ) && (
-                    <div className="text-xs text-gray-400 flex justify-between">
-                      <span>Last edited by {getFieldValue(client, 'special_notes_last_edited_by')}</span>
-                      <span>
-                        Last edited at{' '}
-                        {new Date(getFieldValue(client, 'special_notes_last_edited_at')).toLocaleString()}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-            </div>
-          </div>
-
-          {/* General Notes — aligned with File ID column */}
-          <div className="info-carousel-pass flex min-h-0 min-w-0 flex-1 flex-col self-stretch overflow-hidden">
-            <div className="info-carousel-pass flex min-h-0 flex-1 flex-col px-0 pb-1 pt-0 sm:px-1 lg:pb-0 lg:pt-0">
-            <div className="info-carousel-card rounded-xl border-0 bg-white px-4 py-4 shadow-[0_4px_18px_rgba(20,24,40,0.04)] dark:bg-base-100 dark:shadow-[0_4px_18px_rgba(0,0,0,0.25)] space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="text-base font-semibold text-gray-900">General Notes</h4>
-                {useMobileEditModal && isEditingGeneralNotes ? (
-                  <span className="text-xs text-gray-400 shrink-0">Editing…</span>
+                      ));
+                    })()}
+                    <NoteCreatedMeta
+                      createdBy={getFieldValue(client, isLegacy ? 'description_created_by' : 'facts_created_by')}
+                      createdAt={getFieldValue(client, isLegacy ? 'description_created_at' : 'facts_created_at')}
+                      editedBy={getFieldValue(client, isLegacy ? 'description_last_edited_by' : 'facts_last_edited_by')}
+                      editedAt={getFieldValue(client, isLegacy ? 'description_last_edited_at' : 'facts_last_edited_at')}
+                    />
+                  </>
                 ) : (
-                  <EditButtons
-                    isEditing={isEditingGeneralNotes && !useMobileEditModal}
-                    onEdit={() => {
+                  <EmptyAddButton
+                    onClick={() => {
+                      setIsEditingFacts(true);
+                      setEditedFacts(factsOfCase.map((fact) => fact.value).join('\n'));
+                    }}
+                  />
+                )}
+              </div>
+
+              <div className="px-5 py-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className={overviewKickerClass}>Special notes</p>
+                  {useMobileEditModal && isEditingSpecialNotes ? (
+                    <span className="text-xs text-gray-400 shrink-0">Editing…</span>
+                  ) : specialNotes.length > 0 || isEditingSpecialNotes ? (
+                    <EditButtons
+                      isEditing={isEditingSpecialNotes && !useMobileEditModal}
+                      onEdit={() => {
+                        setIsEditingSpecialNotes(true);
+                        setEditedSpecialNotes(specialNotes.map((note) => formatNoteText(note)).join('\n'));
+                      }}
+                      onSave={saveSpecialNotesEdits}
+                      onCancel={() => setIsEditingSpecialNotes(false)}
+                      editButtonClassName="btn btn-ghost btn-xs rounded-md hover:bg-base-200/70"
+                      editIconClassName="w-3.5 h-3.5 text-gray-400"
+                    />
+                  ) : null}
+                </div>
+                {isEditingSpecialNotes && !useMobileEditModal ? (
+                  <textarea
+                    dir="auto"
+                    className="textarea textarea-bordered w-full min-h-[7rem] text-start bg-transparent border-base-200"
+                    value={editedSpecialNotes}
+                    onChange={(e) => setEditedSpecialNotes(e.target.value)}
+                    placeholder="Add special notes here..."
+                  />
+                ) : specialNotes.length > 0 ? (
+                  <>
+                    {specialNotes.map((note, index) => (
+                      <p
+                        key={index}
+                        dir={getTextDirection(formatNoteText(note))}
+                        className="text-sm text-gray-700 dark:text-base-content/80 leading-relaxed whitespace-pre-wrap break-words text-start"
+                      >
+                        {formatNoteText(note)}
+                      </p>
+                    ))}
+                    <NoteCreatedMeta
+                      createdBy={getFieldValue(client, 'special_notes_created_by')}
+                      createdAt={getFieldValue(client, 'special_notes_created_at')}
+                      editedBy={getFieldValue(client, 'special_notes_last_edited_by')}
+                      editedAt={getFieldValue(client, 'special_notes_last_edited_at')}
+                    />
+                  </>
+                ) : (
+                  <EmptyAddButton
+                    onClick={() => {
+                      setIsEditingSpecialNotes(true);
+                      setEditedSpecialNotes(specialNotes.map((note) => formatNoteText(note)).join('\n'));
+                    }}
+                  />
+                )}
+              </div>
+
+              <div className="px-5 py-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className={overviewKickerClass}>General notes</p>
+                  {useMobileEditModal && isEditingGeneralNotes ? (
+                    <span className="text-xs text-gray-400 shrink-0">Editing…</span>
+                  ) : generalNotes || isEditingGeneralNotes ? (
+                    <EditButtons
+                      isEditing={isEditingGeneralNotes && !useMobileEditModal}
+                      onEdit={() => {
+                        setIsEditingGeneralNotes(true);
+                        setEditedGeneralNotes(formatNoteText(generalNotes));
+                      }}
+                      onSave={saveGeneralNotesEdits}
+                      onCancel={() => setIsEditingGeneralNotes(false)}
+                      editButtonClassName="btn btn-ghost btn-xs rounded-md hover:bg-base-200/70"
+                      editIconClassName="w-3.5 h-3.5 text-gray-400"
+                    />
+                  ) : null}
+                </div>
+                {isEditingGeneralNotes && !useMobileEditModal ? (
+                  <textarea
+                    dir="auto"
+                    className="textarea textarea-bordered w-full min-h-[7rem] text-start bg-transparent border-base-200"
+                    value={editedGeneralNotes}
+                    onChange={(e) => setEditedGeneralNotes(e.target.value)}
+                    placeholder="Add general notes here..."
+                  />
+                ) : generalNotes ? (
+                  <>
+                    <p
+                      dir={getTextDirection(formatNoteText(generalNotes))}
+                      className="text-sm text-gray-800 dark:text-base-content whitespace-pre-wrap break-words text-start"
+                    >
+                      {formatNoteText(generalNotes)}
+                    </p>
+                    <NoteCreatedMeta
+                      createdBy={getFieldValue(client, isLegacy ? 'notes_created_by' : 'general_notes_created_by')}
+                      createdAt={getFieldValue(client, isLegacy ? 'notes_created_at' : 'general_notes_created_at')}
+                      editedBy={getFieldValue(client, isLegacy ? 'notes_last_edited_by' : 'general_notes_last_edited_by')}
+                      editedAt={getFieldValue(client, isLegacy ? 'notes_last_edited_at' : 'general_notes_last_edited_at')}
+                    />
+                  </>
+                ) : (
+                  <EmptyAddButton
+                    onClick={() => {
                       setIsEditingGeneralNotes(true);
                       setEditedGeneralNotes(formatNoteText(generalNotes));
                     }}
-                    onSave={saveGeneralNotesEdits}
-                    onCancel={() => setIsEditingGeneralNotes(false)}
-                    editButtonClassName="btn btn-ghost btn-sm rounded-md hover:bg-base-200/70 active:scale-95 transition-transform"
-                    editIconClassName="w-4 h-4 text-gray-400"
-                  />
-                )}
-            </div>
-              {isEditingGeneralNotes && !useMobileEditModal ? (
-                <textarea
-                  dir="auto"
-                  className="textarea textarea-bordered w-full h-32 text-start bg-transparent border-base-200"
-                  value={editedGeneralNotes}
-                  onChange={(e) => setEditedGeneralNotes(e.target.value)}
-                  placeholder="Add general notes here..."
-                />
-              ) : (
-                <div className="space-y-3">
-                  <div className="min-h-[80px]">
-                    {generalNotes ? (
-                      <p
-                        dir={getTextDirection(formatNoteText(generalNotes))}
-                        className="text-gray-900 whitespace-pre-wrap break-words text-start"
-                      >
-                        {formatNoteText(generalNotes)}
-                      </p>
-                    ) : (
-                      <div className="space-y-2">
-                        <span className="text-gray-500 block">No notes yet</span>
-                        {!readOnly && (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm rounded-md mt-2 active:scale-95 transition-transform"
-                            onClick={() => {
-                              setIsEditingGeneralNotes(true);
-                              setEditedGeneralNotes(formatNoteText(generalNotes));
-                            }}
-                          >
-                            <PlusIcon className="w-4 h-4" />
-                            Add Note
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  {shouldShowLastEditedMeta(
-                    getFieldValue(client, isLegacy ? 'notes_last_edited_by' : 'general_notes_last_edited_by'),
-                    getFieldValue(client, isLegacy ? 'notes_last_edited_at' : 'general_notes_last_edited_at')
-                  ) && (
-                    <div className="text-xs text-gray-400 flex justify-between">
-                      <span>
-                        Last edited by{' '}
-                        {getFieldValue(client, isLegacy ? 'notes_last_edited_by' : 'general_notes_last_edited_by')}
-                      </span>
-                      <span>
-                        Last edited at{' '}
-                        {new Date(
-                          getFieldValue(client, isLegacy ? 'notes_last_edited_at' : 'general_notes_last_edited_at')
-                        ).toLocaleString()}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Row 4: Facts of Case */}
-        <div className="info-carousel-pass grid grid-cols-1 gap-2">
-          {/* Facts of Case */}
-          <div className="info-carousel-pass p-0">
-            <div className="info-carousel-card rounded-xl border-0 bg-white px-4 py-4 shadow-[0_4px_18px_rgba(20,24,40,0.04)] dark:bg-base-100 dark:shadow-[0_4px_18px_rgba(0,0,0,0.25)] space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h4 className="text-base font-semibold text-gray-900">Facts of Case</h4>
-                {useMobileEditModal && isEditingFacts ? (
-                  <span className="text-xs text-gray-400 shrink-0">Editing…</span>
-                ) : (
-                  <EditButtons
-                    isEditing={isEditingFacts && !useMobileEditModal}
-                    onEdit={() => {
-                      setIsEditingFacts(true);
-                      setEditedFacts(factsOfCase.map(fact => fact.value).join('\n'));
-                    }}
-                    onSave={saveFactsEdits}
-                    onCancel={() => setIsEditingFacts(false)}
-                    editButtonClassName="btn btn-ghost btn-sm rounded-md hover:bg-gray-100 active:scale-95 transition-transform"
-                    editIconClassName="w-4 h-4 text-gray-400"
                   />
                 )}
               </div>
-              {isEditingFacts && !useMobileEditModal ? (
-                <textarea
-                  dir="auto"
-                  className="textarea textarea-bordered w-full h-32 text-start bg-transparent border-base-200"
-                  value={editedFacts}
-                  onChange={(e) => setEditedFacts(e.target.value)}
-                  placeholder="Add case facts here..."
-                />
-              ) : (
-                <div className="space-y-3">
-                  <div className="min-h-[80px]">
-                    {factsOfCase.length > 0 ? (
-                      (() => {
-                        const processedFacts = factsOfCase
-                          .map((fact) => {
-                            let displayValue =
-                              typeof fact.value === 'string' ? fact.value.replace(/n\//g, '\n') : String(fact.value || '');
-                            displayValue = decodeUrlInText(displayValue);
-                            return displayValue;
-                          })
-                          .join('\n');
-                        // Per-line dir="auto" so English lines stay LTR and Hebrew lines RTL in the same box
-                        return processedFacts.split('\n').map((line, idx) => (
-                          <p
-                            key={idx}
-                            dir="auto"
-                            className="m-0 min-h-[1.25em] break-words text-start text-gray-500"
-                          >
-                            {line.length === 0 ? '\u00a0' : line}
-                          </p>
-                        ));
-                      })()
-                    ) : (
-                      <div className="space-y-2">
-                        <span className="text-gray-500 block">No facts recorded yet</span>
-                        <p className="text-sm text-gray-500">Capture key facts to support this case.</p>
-                        {!readOnly && (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm rounded-md mt-2 active:scale-95 transition-transform"
-                            onClick={() => {
-                              setIsEditingFacts(true);
-                              setEditedFacts(factsOfCase.map(fact => fact.value).join('\n'));
-                            }}
-                          >
-                            <PlusIcon className="w-4 h-4" />
-                            Add Fact
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  {shouldShowLastEditedMeta(
-                    getFieldValue(client, isLegacy ? 'description_last_edited_by' : 'facts_last_edited_by'),
-                    getFieldValue(client, isLegacy ? 'description_last_edited_at' : 'facts_last_edited_at')
-                  ) && (
-                    <div className="text-xs text-gray-400 flex justify-between">
-                      <span>
-                        Last edited by{' '}
-                        {getFieldValue(client, isLegacy ? 'description_last_edited_by' : 'facts_last_edited_by')}
-                      </span>
-                      <span>
-                        Last edited at{' '}
-                        {new Date(
-                          getFieldValue(client, isLegacy ? 'description_last_edited_at' : 'facts_last_edited_at')
-                        ).toLocaleString()}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
-          </div>
-
-          {/* Tags moved to ClientHeader modal */}
+          </section>
         </div>
+      </div>
 
         {/* Row 5: Anchor - COMMENTED OUT */}
         {/* <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 gap-y-12">
@@ -2548,6 +2661,25 @@ const InfoTab: React.FC<ClientTabProps> = ({
             />
           </MobileEditModal>
         )}
+        {useMobileEditModal && isEditingReferenceNumber && (
+          <MobileEditModal
+            open
+            title="Aktenzeichen"
+            onClose={() => setIsEditingReferenceNumber(false)}
+            onSave={saveReferenceNumberEdits}
+          >
+            <label className="label">
+              <span className="label-text">Aktenzeichen</span>
+            </label>
+            <input
+              type="text"
+              className="input input-bordered w-full"
+              value={editedReferenceNumber}
+              onChange={(e) => setEditedReferenceNumber(e.target.value)}
+              placeholder="e.g. TSIITF-202406140192-E15"
+            />
+          </MobileEditModal>
+        )}
         {useMobileEditModal && isEditingSpecialNotes && (
           <MobileEditModal
             open
@@ -2599,7 +2731,6 @@ const InfoTab: React.FC<ClientTabProps> = ({
             />
           </MobileEditModal>
         )}
-      </div>
 
       <ProbabilitySlidersModal
         open={probabilityModalOpen}

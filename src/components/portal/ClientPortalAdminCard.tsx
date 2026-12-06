@@ -9,7 +9,23 @@ import {
 import toast from 'react-hot-toast';
 import { useAuthContext } from '../../contexts/AuthContext';
 import { buildPortalUrl } from '../../lib/portalApi';
-import { portalStaffEnter, portalStaffGetStatus, portalStaffSetPassword } from '../../lib/portalStaffApi';
+import {
+  portalStaffEnter,
+  portalStaffGetStatus,
+  portalStaffLoadAustrianProgress,
+  portalStaffLoadGermanProgress,
+  portalStaffSaveAustrianProgress,
+  portalStaffSaveGermanProgress,
+  portalStaffSetPassword,
+} from '../../lib/portalStaffApi';
+import {
+  AUSTRIAN_PORTAL_STAGES,
+  type AustrianPortalStageSlug,
+} from '../../lib/austrianPortalProgress';
+import {
+  GERMAN_PORTAL_STAGES,
+  type GermanPortalStageSlug,
+} from '../../lib/germanPortalProgress';
 import { getMailboxLoginUrl } from '../../lib/mailboxApi';
 import {
   loadPortalSendContacts,
@@ -38,6 +54,8 @@ type Props = {
   onOpenChange?: (open: boolean) => void;
   /** Show the inline "Client portal" button (default true). */
   showTrigger?: boolean;
+  /** Lead row used to detect German/Austrian citizenship for the portal progress editor. */
+  lead?: unknown;
 };
 
 function randomPassword(): string {
@@ -84,8 +102,9 @@ const ClientPortalAdminCard: React.FC<Props> = ({
   open: openProp,
   onOpenChange,
   showTrigger = true,
+  lead,
 }) => {
-  const { supabaseSessionReady } = useAuthContext();
+  const { supabaseSessionReady, userFullName, user } = useAuthContext();
   const { leadRef: portalLeadRef, leadType: portalLeadType, rpcLeadId } = resolvePortalLeadRef(
     leadId,
     leadType,
@@ -119,6 +138,14 @@ const ClientPortalAdminCard: React.FC<Props> = ({
   } | null>(null);
   const [addFieldValue, setAddFieldValue] = useState('');
   const [savingContactField, setSavingContactField] = useState(false);
+  const [germanPortal, setGermanPortal] = useState(false);
+  const [germanStage, setGermanStage] = useState<GermanPortalStageSlug>('file_preparation');
+  const [germanCriminalApplicable, setGermanCriminalApplicable] = useState(false);
+  const [germanSaving, setGermanSaving] = useState(false);
+  const [austrianPortal, setAustrianPortal] = useState(false);
+  const [austrianStage, setAustrianStage] = useState<AustrianPortalStageSlug>('file_preparation');
+  const [austrianCriminalApplicable, setAustrianCriminalApplicable] = useState(false);
+  const [austrianSaving, setAustrianSaving] = useState(false);
 
   const CONTACTS_PREVIEW_COUNT = 3;
 
@@ -138,6 +165,30 @@ const ClientPortalAdminCard: React.FC<Props> = ({
       setPasswordFieldOpen(!status.has_password);
       setPassword('');
       setContacts(contactRows);
+      try {
+        const [german, austrian] = await Promise.all([
+          portalStaffLoadGermanProgress({
+            leadId: rpcLeadId,
+            leadType: portalLeadType,
+            lead,
+          }),
+          portalStaffLoadAustrianProgress({
+            leadId: rpcLeadId,
+            leadType: portalLeadType,
+            lead,
+          }),
+        ]);
+        setGermanPortal(german.isGerman);
+        setGermanStage(german.currentStageSlug);
+        setGermanCriminalApplicable(german.criminalRecordApplicable);
+        setAustrianPortal(!german.isGerman && austrian.isAustrian);
+        setAustrianStage(austrian.currentStageSlug);
+        setAustrianCriminalApplicable(austrian.criminalRecordApplicable);
+      } catch (citizenshipError) {
+        console.error('citizenship portal progress', citizenshipError);
+        setGermanPortal(false);
+        setAustrianPortal(false);
+      }
     } catch (e) {
       console.error('portal status', e);
       toast.error(e instanceof Error ? e.message : 'Failed to load portal status');
@@ -238,6 +289,52 @@ const ClientPortalAdminCard: React.FC<Props> = ({
       toast.error(e instanceof Error ? e.message : 'Save failed');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveGermanProgress = async (
+    nextStage: GermanPortalStageSlug = germanStage,
+    nextCriminal = germanCriminalApplicable,
+  ) => {
+    setGermanSaving(true);
+    try {
+      await portalStaffSaveGermanProgress({
+        leadId: rpcLeadId,
+        leadType: portalLeadType,
+        currentStageSlug: nextStage,
+        criminalRecordApplicable: nextCriminal,
+        updatedBy: userFullName || user?.email || null,
+      });
+      setGermanStage(nextStage);
+      setGermanCriminalApplicable(nextCriminal);
+      toast.success('German citizenship portal progress saved');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to save portal progress');
+    } finally {
+      setGermanSaving(false);
+    }
+  };
+
+  const handleSaveAustrianProgress = async (
+    nextStage: AustrianPortalStageSlug = austrianStage,
+    nextCriminal = austrianCriminalApplicable,
+  ) => {
+    setAustrianSaving(true);
+    try {
+      await portalStaffSaveAustrianProgress({
+        leadId: rpcLeadId,
+        leadType: portalLeadType,
+        currentStageSlug: nextStage,
+        criminalRecordApplicable: nextCriminal,
+        updatedBy: userFullName || user?.email || null,
+      });
+      setAustrianStage(nextStage);
+      setAustrianCriminalApplicable(nextCriminal);
+      toast.success('Austrian citizenship portal progress saved');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to save portal progress');
+    } finally {
+      setAustrianSaving(false);
     }
   };
 
@@ -672,6 +769,100 @@ const ClientPortalAdminCard: React.FC<Props> = ({
                 Opens this case as the main contact. The client password is not required.
               </p>
             </section>
+
+            {germanPortal ? (
+              <section className="rounded-2xl bg-white p-4 shadow-sm space-y-3">
+                <div>
+                  <label className="text-xs font-medium uppercase tracking-wide text-gray-500">
+                    German citizenship progress
+                  </label>
+                  <p className="mt-1 text-xs text-base-content/50">
+                    Shown on the client portal dashboard. Criminal-record stage appears only when it applies.
+                  </p>
+                </div>
+                <select
+                  className="select select-bordered select-sm w-full"
+                  value={germanStage}
+                  disabled={germanSaving}
+                  onChange={(e) => {
+                    const slug = e.target.value as GermanPortalStageSlug;
+                    void handleSaveGermanProgress(slug, germanCriminalApplicable);
+                  }}
+                >
+                  {GERMAN_PORTAL_STAGES.filter(
+                    (stage) => !stage.optional || germanCriminalApplicable || stage.slug === germanStage,
+                  ).map((stage) => (
+                    <option key={stage.slug} value={stage.slug}>
+                      {stage.sortOrder}. {stage.labelEn}
+                    </option>
+                  ))}
+                </select>
+                <label className="flex items-start gap-2 text-sm text-gray-800">
+                  <input
+                    type="checkbox"
+                    className="checkbox checkbox-sm mt-0.5"
+                    checked={germanCriminalApplicable}
+                    disabled={germanSaving}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      const nextStage =
+                        !next && germanStage === 'criminal_records_requested'
+                          ? 'additional_docs_submitted'
+                          : germanStage;
+                      void handleSaveGermanProgress(nextStage, next);
+                    }}
+                  />
+                  <span>Criminal record certificates apply to this file</span>
+                </label>
+              </section>
+            ) : null}
+
+            {austrianPortal ? (
+              <section className="rounded-2xl bg-white p-4 shadow-sm space-y-3">
+                <div>
+                  <label className="text-xs font-medium uppercase tracking-wide text-gray-500">
+                    Austrian citizenship progress
+                  </label>
+                  <p className="mt-1 text-xs text-base-content/50">
+                    Shown on the client portal dashboard. Criminal-record stage appears only when it applies.
+                  </p>
+                </div>
+                <select
+                  className="select select-bordered select-sm w-full"
+                  value={austrianStage}
+                  disabled={austrianSaving}
+                  onChange={(e) => {
+                    const slug = e.target.value as AustrianPortalStageSlug;
+                    void handleSaveAustrianProgress(slug, austrianCriminalApplicable);
+                  }}
+                >
+                  {AUSTRIAN_PORTAL_STAGES.filter(
+                    (stage) => !stage.optional || austrianCriminalApplicable || stage.slug === austrianStage,
+                  ).map((stage) => (
+                    <option key={stage.slug} value={stage.slug}>
+                      {stage.sortOrder}. {stage.labelEn}
+                    </option>
+                  ))}
+                </select>
+                <label className="flex items-start gap-2 text-sm text-gray-800">
+                  <input
+                    type="checkbox"
+                    className="checkbox checkbox-sm mt-0.5"
+                    checked={austrianCriminalApplicable}
+                    disabled={austrianSaving}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      const nextStage =
+                        !next && austrianStage === 'criminal_records_requested'
+                          ? 'additional_docs_submitted'
+                          : austrianStage;
+                      void handleSaveAustrianProgress(nextStage, next);
+                    }}
+                  />
+                  <span>Criminal record certificates apply to this file</span>
+                </label>
+              </section>
+            ) : null}
 
             {!hasPassword && (
               <section className="rounded-2xl bg-white p-4 shadow-sm">

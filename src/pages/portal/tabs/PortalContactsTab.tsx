@@ -26,12 +26,14 @@ function buildContractUrl(row: PortalContactContractRow): string {
   )}`;
 }
 import {
+  EntityAvatar,
   getPortalTabHeaderCoverImage,
   PortalCard,
   PortalLoading,
   PortalTabFrame,
 } from '../components/portalTheme';
 import PortalContactAvatar from '../components/PortalContactAvatar';
+import PortalTeamContactButtons from '../components/PortalTeamContactButtons';
 import { usePortalTabData } from '../context/PortalTabDataContext';
 
 type ContactRow = {
@@ -52,6 +54,7 @@ type Props = {
   onSessionRefresh?: () => void;
   navAction?: string | null;
   onNavActionHandled?: () => void;
+  includeAssignedTeam?: boolean;
 };
 
 function displayContactValue(value: string | null | undefined): string {
@@ -74,9 +77,40 @@ const PortalContactsTab: React.FC<Props> = ({
   onSessionRefresh,
   navAction = null,
   onNavActionHandled,
+  includeAssignedTeam = false,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { data, initialLoading, refresh } = usePortalTabData();
+  const summary = data?.summary;
+  const preferHebrew = i18n.language.toLowerCase().startsWith('he');
+  const pickTeamName = (en?: string | null, he?: string | null) => {
+    const english = en?.trim() || '';
+    const hebrew = he?.trim() || '';
+    if (preferHebrew && hebrew && hebrew !== english) return hebrew;
+    return english || hebrew;
+  };
+  const assignedTeam = includeAssignedTeam
+    ? [
+        {
+          role: t('dashboard.team.roles.caseHandler'),
+          name: pickTeamName(summary?.handler_name, summary?.handler_name_he),
+          photo: summary?.handler_photo_url,
+          contact: summary?.handler_contact,
+        },
+        {
+          role: t('dashboard.team.roles.legalAssistant'),
+          name: pickTeamName(summary?.retainer_handler_name, summary?.retainer_handler_name_he),
+          photo: summary?.retainer_handler_photo_url,
+          contact: summary?.retainer_handler_contact,
+        },
+        {
+          role: t('dashboard.team.roles.departmentManager'),
+          name: pickTeamName(summary?.department_manager_name, summary?.department_manager_name_he),
+          photo: summary?.department_manager_photo_url,
+          contact: summary?.department_manager_contact,
+        },
+      ].filter((person) => person.name && person.name !== '—' && person.name !== 'Not assigned')
+    : [];
   const contacts = (data?.contacts?.contacts ?? []) as ContactRow[];
   const poasByContact = data?.poasByContact ?? {};
   const contractsByContact = data?.contractsByContact ?? {};
@@ -181,6 +215,32 @@ const PortalContactsTab: React.FC<Props> = ({
       subtitle={t('contacts.subtitle')}
       headerCoverImage={getPortalTabHeaderCoverImage('contacts')}
     >
+      {includeAssignedTeam ? (
+        <div className="mb-6 space-y-3">
+          <h3 className="text-lg font-semibold text-[#16161d]">{t('contacts.assignedTeam')}</h3>
+          {assignedTeam.length === 0 ? (
+            <p className="text-sm text-[#747684]">{t('contacts.assignedTeamEmpty')}</p>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {assignedTeam.map((person) => (
+                <PortalCard key={`${person.role}-${person.name}`} className="flex items-center gap-3">
+                  <EntityAvatar
+                    name={person.name}
+                    imageUrl={person.photo}
+                    stableKey={`team::${person.name}`}
+                    className="h-12 w-12 text-sm"
+                  />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <p className="text-xs font-medium uppercase tracking-wide text-[#747684]">{person.role}</p>
+                    <p className="truncate font-semibold text-[#16161d]">{person.name}</p>
+                    {person.contact ? <PortalTeamContactButtons contact={person.contact} /> : null}
+                  </div>
+                </PortalCard>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
       {creating ? (
         <div id="portal-new-contact">
         <PortalCard>

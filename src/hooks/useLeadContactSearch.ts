@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { unifiedHeaderLeadSearch } from '../lib/headerMultiSourceSearch';
-import type { CombinedLead } from '../lib/legacyLeadsApi';
+import { looksLikeAktenzeichenQuery, type CombinedLead } from '../lib/legacyLeadsApi';
+import { nameMatchesCrossLanguage } from '../lib/transliteration';
 import { dedupeLeadContactSearchResults } from '../lib/leadContactSearchUi';
 import { getRecentLeads } from '../lib/recentSearchStorage';
 import {
@@ -37,6 +38,22 @@ function emailFieldMatchesQuery(email: string | null | undefined, q: string): bo
   return value.includes(q) || value.startsWith(q) || q.startsWith(value);
 }
 
+function compactReferenceQuery(raw: string): string {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-ZÄÖÜ0-9]/g, '');
+}
+
+function referenceFieldMatchesQuery(value: string | null | undefined, query: string): boolean {
+  const stored = String(value || '').trim();
+  const q = String(query || '').trim();
+  if (!stored || !q) return false;
+  if (stored.toLowerCase().includes(q.toLowerCase())) return true;
+  const storedCompact = compactReferenceQuery(stored);
+  const qCompact = compactReferenceQuery(q);
+  return Boolean(qCompact) && storedCompact.includes(qCompact);
+}
+
 /** Wait until 4 digits before searching 0… / 5… (same idea as minLength 2 for names). */
 function isPartialPhonePrefix(query: string): boolean {
   const t = query.trim();
@@ -63,6 +80,9 @@ function filterLeadsForQuery(rows: CombinedLead[], query: string): CombinedLead[
     if (emailQuery) {
       return emailFieldMatchesQuery(lead.email, q);
     }
+    if (looksLikeAktenzeichenQuery(query) || compactReferenceQuery(query).length >= 6) {
+      if (referenceFieldMatchesQuery(lead.reference_number, query)) return true;
+    }
     const hay = [
       lead.name,
       lead.contactName,
@@ -72,12 +92,19 @@ function filterLeadsForQuery(rows: CombinedLead[], query: string): CombinedLead[
       lead.phone,
       lead.mobile,
       lead.searchMatchHint,
+      lead.reference_number,
     ]
       .filter(Boolean)
       .join(' ')
       .toLowerCase();
     if (!hay) return false;
     if (hay.includes(q)) return true;
+    if (
+      nameMatchesCrossLanguage(lead.name || '', query) ||
+      nameMatchesCrossLanguage(lead.contactName || '', query)
+    ) {
+      return true;
+    }
     const tokens = q.split(/[\s,]+/).filter((t) => t.length >= 2);
     if (tokens.length >= 2) {
       return tokens.every(

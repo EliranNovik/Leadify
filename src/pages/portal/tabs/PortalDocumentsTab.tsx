@@ -23,7 +23,6 @@ import {
   type DocumentPreviewItem,
 } from '../../../components/DocumentModal';
 import DocumentSidebarThumb from '../../../components/DocumentSidebarThumb';
-import { DocumentFileGlyph } from '../../../lib/documentFileGlyphs';
 import {
   portalGetLeadCaseDocumentTypes,
   portalUploadDocument,
@@ -93,8 +92,8 @@ function resolvePortalDocumentTabs(
 ): PortalDocumentTab[] {
   return PORTAL_DOCUMENT_TAB_DEFS.map((def) => {
     const match = classifications.find((c) => {
-      const slug = c.slug.toLowerCase();
-      const label = c.label.toLowerCase();
+      const slug = String(c.slug ?? '').toLowerCase();
+      const label = String(c.label ?? '').toLowerCase();
       return def.slugs.includes(slug) || def.labelMatches.some((m) => label.includes(m));
     });
     return {
@@ -140,7 +139,7 @@ function folderMatchesPortalTab(folder: PortalDocumentFolder, tab: PortalDocumen
 function inferPortalDocumentMimeType(doc: PortalDocumentRow): string {
   const mime = doc.mime_type?.trim();
   if (mime) return mime;
-  const ext = doc.file_name.split('.').pop()?.toLowerCase() ?? '';
+  const ext = String(doc.file_name ?? '').split('.').pop()?.toLowerCase() ?? '';
   if (ext === 'pdf') return 'application/pdf';
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
   if (ext === 'png') return 'image/png';
@@ -659,7 +658,7 @@ const PortalDocumentsTab: React.FC<{ sessionContactId?: number | null }> = ({ se
         </div>
       ) : null}
 
-      <div className="flex w-full min-w-0 items-center gap-2 border-b border-base-200 pb-2">
+      <div className={`${DOCUMENTS_COLUMN} flex min-w-0 items-center gap-2 border-b border-base-200 pb-2`}>
         <nav
           className="flex min-w-0 flex-1 touch-pan-x flex-nowrap items-stretch gap-2 overflow-x-auto [-webkit-overflow-scrolling:touch]"
           aria-label={t('documents.categoriesAria')}
@@ -718,7 +717,7 @@ const PortalDocumentsTab: React.FC<{ sessionContactId?: number | null }> = ({ se
 
       {/* Where in the case you are standing, and the way back up out of it. */}
       {folderTrail.length > 0 ? (
-        <nav className="flex min-w-0 flex-wrap items-center gap-1 text-sm" aria-label={t('documents.folderPathAria')}>
+        <nav className={`${DOCUMENTS_COLUMN} flex min-w-0 flex-wrap items-center gap-1 text-sm`} aria-label={t('documents.folderPathAria')}>
           <button
             type="button"
             className="inline-flex items-center gap-1.5 font-semibold text-primary"
@@ -799,13 +798,6 @@ const PortalDocumentsTab: React.FC<{ sessionContactId?: number | null }> = ({ se
                 onClick={url ? () => openDocumentPreview(doc) : undefined}
               >
                 <div className="flex items-center gap-2">
-                  <span className="shrink-0" {...documentPeekProps(doc)}>
-                    <DocumentFileGlyph
-                      fileType={mimeType}
-                      fileName={doc.file_name}
-                      className="h-6 w-6"
-                    />
-                  </span>
                   <span
                     className="min-w-0 flex-1 truncate text-left text-sm font-medium text-base-content"
                     title={doc.file_name}
@@ -842,6 +834,7 @@ const PortalDocumentsTab: React.FC<{ sessionContactId?: number | null }> = ({ se
                       name={doc.file_name}
                       url={url ?? ''}
                       fileType={mimeType}
+                      storagePath={doc.storage_path}
                     />
                   </span>
                 </span>
@@ -928,11 +921,15 @@ const PortalDocumentsTab: React.FC<{ sessionContactId?: number | null }> = ({ se
                     >
                       <td className="max-w-[22rem]">
                         <span className="flex min-w-0 items-center gap-3">
-                          <span className="shrink-0" {...documentPeekProps(doc)}>
-                            <DocumentFileGlyph
+                          <span
+                            className="block h-14 w-11 shrink-0 overflow-hidden rounded-md bg-base-200/70"
+                            {...documentPeekProps(doc)}
+                          >
+                            <DocumentSidebarThumb
+                              name={doc.file_name}
+                              url={url ?? ''}
                               fileType={mimeType}
-                              fileName={doc.file_name}
-                              className="h-6 w-6"
+                              storagePath={doc.storage_path}
                             />
                           </span>
                           <span className="min-w-0">

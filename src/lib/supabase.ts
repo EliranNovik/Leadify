@@ -1104,6 +1104,8 @@ export interface Lead {
   balance_currency?: string;
   next_followup?: string;
   category?: string;
+  /** German authority Aktenzeichen from Ermittlungsschreiben. */
+  reference_number?: string | null;
   date_signed?: string;
   /** Last WhatsApp send from a partner / external firm. */
   whatsapp_timestamp?: string | null;

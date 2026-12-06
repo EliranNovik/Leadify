@@ -1,5 +1,6 @@
 const SESSION_KEY = 'client_portal_session_token';
 const LEAD_REF_KEY = 'client_portal_lead_ref';
+const STAFF_VIEW_KEY = 'client_portal_staff_view';
 
 export function getPortalSessionToken(): string | null {
   try {
@@ -25,6 +26,23 @@ export function setPortalSession(sessionToken: string, leadRef: string): void {
 export function clearPortalSession(): void {
   sessionStorage.removeItem(SESSION_KEY);
   sessionStorage.removeItem(LEAD_REF_KEY);
+  sessionStorage.removeItem(STAFF_VIEW_KEY);
+}
+
+export function markPortalStaffView(): void {
+  try {
+    sessionStorage.setItem(STAFF_VIEW_KEY, '1');
+  } catch {
+    /* ignore */
+  }
+}
+
+export function isPortalStaffView(): boolean {
+  try {
+    return sessionStorage.getItem(STAFF_VIEW_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
 const STAFF_SESSION_PARAM = 'staff_session';
@@ -38,6 +56,7 @@ export function consumeStaffPortalSession(leadRef?: string | null): void {
   if (!token) return;
   if (SESSION_TOKEN_RE.test(token)) {
     setPortalSession(token, leadRef || getPortalLeadRef() || '');
+    markPortalStaffView();
   }
   params.delete(STAFF_SESSION_PARAM);
   const query = params.toString();

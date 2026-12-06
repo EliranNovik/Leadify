@@ -63,6 +63,31 @@ const getFieldValue = (client: any, fieldName: string, legacyFieldName?: string)
   return client[fieldName];
 };
 
+const NoteCreatedMeta = ({
+  createdBy,
+  createdAt,
+  editedBy,
+  editedAt,
+}: {
+  createdBy?: unknown;
+  createdAt?: unknown;
+  editedBy?: unknown;
+  editedAt?: unknown;
+}) => {
+  const by = String(createdBy ?? '').trim() || String(editedBy ?? '').trim();
+  if (!by || by.toLowerCase() === 'unknown') return null;
+  const at = createdAt || editedAt;
+  if (at == null || at === '') return null;
+  const date = new Date(String(at));
+  if (Number.isNaN(date.getTime())) return null;
+  return (
+    <div className="text-xs text-gray-400 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1">
+      <span>Created by {by}</span>
+      <span>{date.toLocaleString()}</span>
+    </div>
+  );
+};
+
 // Helper function to determine if this is a legacy lead
 const isLegacyLead = (client: any) => {
   return client.lead_type === 'legacy' || client.id?.toString().startsWith('legacy_');
@@ -248,7 +273,6 @@ const InfoTabViewOnly: React.FC<ClientTabProps> = ({ client }) => {
   const eligible = getEligibleStatus();
   const specialNotes = getSpecialNotes();
   const generalNotes = getGeneralNotes();
-  const tags = getTags();
   const factsOfCase = getFacts();
 
   const getEligibilityDisplay = (status: string | undefined) => {
@@ -287,9 +311,16 @@ const InfoTabViewOnly: React.FC<ClientTabProps> = ({ client }) => {
 
   // Get section eligibility for display
   const currentSection = isLegacy ? sectionEligibility : (client.section_eligibility ?? '');
+  const fileId = String(getFieldValue(client, 'file_id') || '').trim();
+  const referenceNumber = String(getFieldValue(client, 'reference_number') || '').trim();
+  const overviewPanelClass =
+    'rounded-2xl border border-base-200/80 bg-white dark:bg-base-100 dark:border-base-300 overflow-hidden';
+  const overviewKickerClass =
+    'text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-base-content/50';
+  const overviewRowClass = 'flex items-center justify-between gap-3 py-2 text-sm';
 
   return (
-    <div className="p-1 sm:p-2 md:p-3 space-y-2 sm:space-y-3">
+    <div className="p-1 sm:p-2 md:p-3 space-y-3">
       <ClientTabPageHeader
         className="mb-2"
         icon={InformationCircleIcon}
@@ -297,238 +328,158 @@ const InfoTabViewOnly: React.FC<ClientTabProps> = ({ client }) => {
         subtitle="View client details and case information"
       />
 
-      {/* Main Info Grid */}
-      <div className="space-y-2">
-        {/* Row 1: Case Probability, Follow-up Status, Eligibility Status */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-2 gap-y-2">
-          {/* Case Probability */}
-          <div className="bg-white border border-gray-200 rounded-2xl shadow-lg hover:shadow-xl transition-all duration-200 overflow-hidden">
-            <div className="pl-6 pt-2 pb-2 w-2/5">
-              <div className="flex items-center justify-between">
-                <h4 className="text-lg font-semibold text-black">Case Probability</h4>
-                <div className="tooltip" data-tip="Likelihood of successful case">
-                  <InformationCircleIcon className="w-5 h-5 text-gray-400 cursor-help" />
-                </div>
-              </div>
-              <div className="border-b border-gray-200 mt-2"></div>
-            </div>
-            <div className="p-6">
-              <div className="space-y-4">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm font-medium text-gray-500">Success Probability</span>
-                  <span className="text-lg font-bold text-gray-900">{probability}%</span>
-                </div>
-                <div className="w-full bg-gray-200 rounded-full h-2.5">
-                  <div 
-                    className="bg-success h-2.5 rounded-full" 
-                    style={{ width: `${probability}%` }}
-                  ></div>
-                </div>
-                <div className="flex justify-between text-xs text-gray-400">
-                  <span>0%</span>
-                  <span>25%</span>
-                  <span>50%</span>
-                  <span>75%</span>
-                  <span>100%</span>
-                </div>
-              </div>
-            </div>
+      <div className="space-y-3">
+        <section className={overviewPanelClass}>
+          <div className="px-5 py-3 border-b border-base-200/70">
+            <h3 className="text-lg font-semibold text-gray-900 dark:text-base-content">Case overview</h3>
           </div>
-
-          {/* Followup */}
-          <div className="bg-white border border-gray-200 rounded-2xl shadow-lg hover:shadow-xl transition-all duration-200 overflow-hidden">
-            <div className="pl-6 pt-2 pb-2 w-2/5">
-              <h4 className="text-lg font-semibold text-black">Follow-up Status</h4>
-              <div className="border-b border-gray-200 mt-2"></div>
-            </div>
-            <div className="p-6">
-              <div className="space-y-4">
-                {nextFollowupDate ? (
-                  <div className="space-y-3">
-                    <div className="flex justify-between items-center">
-                      <span className="text-sm font-medium text-gray-500">Next Follow-up</span>
-                      <span className="text-base font-semibold text-gray-900">{nextFollowupDate.toLocaleDateString()}</span>
-                    </div>
-                    {followupStatus && (
-                      <div className="text-sm text-gray-600">{followupStatus}</div>
-                    )}
-                    {followupCountdown && (
-                      <div className="text-sm text-gray-600">{followupCountdown}</div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center justify-center py-4">
-                    <p className="text-sm text-gray-500">No follow-up scheduled</p>
-                  </div>
-                )}
+          <div className="grid grid-cols-1 divide-y lg:grid-cols-12 lg:divide-y-0 lg:divide-x divide-base-200/70">
+            <div className="lg:col-span-4 p-5">
+              <p className={`${overviewKickerClass} mb-3`}>Case probability</p>
+              <div className="flex items-end justify-between gap-3 mb-2">
+                <span className="text-4xl font-extrabold leading-none text-gray-900">{probability}%</span>
+                <div className="h-2 w-24 rounded-full bg-gray-100 overflow-hidden mb-1">
+                  <div className="h-full rounded-full bg-success" style={{ width: `${probability}%` }} />
+                </div>
               </div>
             </div>
-          </div>
-
-          {/* Eligibility */}
-          <div className="bg-white border border-gray-200 rounded-2xl shadow-lg hover:shadow-xl transition-all duration-200 overflow-hidden">
-            <div className="pl-6 pt-2 pb-2 w-2/5">
-              <h4 className="text-lg font-semibold text-black">Eligibility Status</h4>
-              <div className="border-b border-gray-200 mt-2"></div>
-            </div>
-            <div className="p-6 space-y-4">
-              <div className="flex justify-between items-center">
-                <span className="text-sm font-medium text-gray-500">Expert Status</span>
-                <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-[#3b28c7] text-white ${getEligibilityStatus() === 'feasible_no_check' ? 'px-4 py-2 text-base rounded-xl' : ''}`}>
+            <div className="lg:col-span-4 p-5">
+              <p className={`${overviewKickerClass} mb-3`}>Eligibility</p>
+              <div className={overviewRowClass}>
+                <span className="text-gray-600">Status</span>
+                <span className="font-semibold text-gray-900">
                   {eligibilityDisplay.text}
-                  {(() => {
-                    if (['feasible_no_check', 'feasible_check'].includes(getEligibilityStatus() ?? '') && currentSection) {
-                      const sections = [
-                        { value: '116', label: 'German Citizenship - § 116' },
-                        { value: '15', label: 'German Citizenship - § 15' },
-                        { value: '5', label: 'German Citizenship - § 5' },
-                        { value: '58c', label: 'Austrian Citizenship - § 58c' },
-                      ];
-                      const found = sections.find(s => s.value === currentSection);
-                      return (
-                        <span className="ml-2 px-2 py-0.5 rounded text-white font-semibold text-xs">
-                          {found ? found.label.split(' - ')[1] : currentSection}
-                        </span>
-                      );
-                    }
-                    return null;
-                  })()}
+                  {['feasible_no_check', 'feasible_check'].includes(getEligibilityStatus() ?? '') && currentSection
+                    ? ` · ${currentSection}`
+                    : ''}
                 </span>
               </div>
-              <div className="flex justify-between items-center pt-2 border-t border-gray-200">
-                <span className="text-sm font-medium text-gray-500">Eligibility Determined</span>
-                <div className="flex items-center gap-3">
-                  <span className="text-sm font-medium text-gray-700">
-                    {eligible ? 'Yes' : 'No'}
-                  </span>
-                </div>
+              <div className={overviewRowClass}>
+                <span className="text-gray-600">Eligibility decided</span>
+                <span className="font-semibold text-gray-900">{eligible ? 'Yes' : 'No'}</span>
+              </div>
+            </div>
+            <div className="lg:col-span-4 p-5 space-y-4">
+              <p className={overviewKickerClass}>Identifiers</p>
+              <div>
+                <p className="text-sm text-gray-600 mb-1">File ID</p>
+                <p className="text-sm font-semibold text-gray-900 break-all">{fileId || 'None'}</p>
+              </div>
+              <div className="border-t border-base-200/70 pt-4">
+                <p className="text-sm text-gray-600 mb-1">Aktenzeichen</p>
+                <p className="text-sm font-semibold text-gray-900 break-all">{referenceNumber || 'None'}</p>
               </div>
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* Row 2: Special Notes and General Notes */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2 gap-y-2">
-          {/* Special Notes */}
-          <div className="bg-white border border-gray-200 rounded-2xl shadow-lg hover:shadow-xl transition-all duration-200 overflow-hidden">
-            <div className="pl-6 pt-2 pb-2 w-2/5">
-              <h4 className="text-lg font-semibold text-black">Special Notes</h4>
-              <div className="border-b border-gray-200 mt-2"></div>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+          <section className={`${overviewPanelClass} lg:col-span-4`}>
+            <div className="px-5 py-3 border-b border-base-200/70">
+              <h3 className="text-lg font-semibold text-gray-900">Follow-up</h3>
             </div>
-            <div className="p-6">
-              <div className="space-y-3">
-                <div className="min-h-[80px]">
-                  {specialNotes.length > 0 ? (
-                    specialNotes.map((note, index) => (
-                      <p key={index} className={`text-gray-900 mb-2 last:mb-0 whitespace-pre-wrap break-words ${getTextAlignment(formatNoteText(note))}`}>{formatNoteText(note)}</p>
-                    ))
-                  ) : (
-                    <span className="text-gray-500">No special notes added</span>
-                  )}
-                </div>
-                {(getFieldValue(client, 'special_notes_last_edited_by') || getFieldValue(client, 'special_notes_last_edited_at')) && (
-                  <div className="text-xs text-gray-400 flex justify-between">
-                    <span>Last edited by {getFieldValue(client, 'special_notes_last_edited_by') || 'Unknown'}</span>
-                    <span>{getFieldValue(client, 'special_notes_last_edited_at') ? new Date(getFieldValue(client, 'special_notes_last_edited_at')).toLocaleString() : ''}</span>
-                  </div>
-                )}
-              </div>
+            <div className="p-5 space-y-2">
+              {nextFollowupDate ? (
+                <>
+                  <p className={overviewKickerClass}>Next follow-up</p>
+                  <p className="text-base font-semibold text-gray-900">{nextFollowupDate.toLocaleDateString()}</p>
+                  {followupStatus ? <p className="text-xs font-medium text-amber-700">{followupStatus}</p> : null}
+                  {followupCountdown ? <p className="text-xs text-gray-500">{followupCountdown}</p> : null}
+                </>
+              ) : (
+                <p className="text-sm text-gray-500">Not scheduled</p>
+              )}
             </div>
-          </div>
+          </section>
 
-          {/* General Notes */}
-          <div className="bg-white border border-gray-200 rounded-2xl shadow-lg hover:shadow-xl transition-all duration-200 overflow-hidden">
-            <div className="pl-6 pt-2 pb-2 w-2/5">
-              <h4 className="text-lg font-semibold text-black">General Notes</h4>
-              <div className="border-b border-gray-200 mt-2"></div>
+          <section className={`${overviewPanelClass} lg:col-span-8`}>
+            <div className="px-5 py-3 border-b border-base-200/70">
+              <h3 className="text-lg font-semibold text-gray-900">Case notes</h3>
             </div>
-            <div className="p-6">
-              <div className="space-y-3">
-                <div className="min-h-[80px]">
-                  {generalNotes ? (
-                    <p className={`text-gray-900 whitespace-pre-wrap break-words ${getTextAlignment(formatNoteText(generalNotes))}`}>{formatNoteText(generalNotes)}</p>
-                  ) : (
-                    <span className="text-gray-500">No general notes added</span>
-                  )}
-                </div>
-                {(getFieldValue(client, isLegacy ? 'notes_last_edited_by' : 'general_notes_last_edited_by') || getFieldValue(client, isLegacy ? 'notes_last_edited_at' : 'general_notes_last_edited_at')) && (
-                  <div className="text-xs text-gray-400 flex justify-between">
-                    <span>Last edited by {getFieldValue(client, isLegacy ? 'notes_last_edited_by' : 'general_notes_last_edited_by') || 'Unknown'}</span>
-                    <span>{getFieldValue(client, isLegacy ? 'notes_last_edited_at' : 'general_notes_last_edited_at') ? new Date(getFieldValue(client, isLegacy ? 'notes_last_edited_at' : 'general_notes_last_edited_at')).toLocaleString() : ''}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Row 4: Facts of Case and Tags */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2 gap-y-2">
-          {/* Facts of Case */}
-          <div className="bg-white border border-gray-200 rounded-2xl shadow-lg hover:shadow-xl transition-all duration-200 overflow-hidden">
-            <div className="pl-6 pt-2 pb-2 w-2/5">
-              <h4 className="text-lg font-semibold text-black">Facts of Case</h4>
-              <div className="border-b border-gray-200 mt-2"></div>
-            </div>
-            <div className="p-6">
-              <div className="space-y-3">
-                <div className="min-h-[80px]">
-                  {(() => {
-                    if (factsOfCase.length > 0) {
-                      const processedFacts = factsOfCase.map((fact, index) => {
-                        const displayValue = typeof fact.value === 'string' ? fact.value.replace(/n\//g, '\n') : String(fact.value || '');
-                        const hasMultipleKeys = factsOfCase.length > 1 && new Set(factsOfCase.map(f => f.key)).size > 1;
-                        if (hasMultipleKeys || (fact.key !== 'facts' && fact.key)) {
-                          return `${fact.key}: ${displayValue}`;
-                        } else {
+            <div className="divide-y divide-base-200/70">
+              <div className="px-5 py-4 space-y-2">
+                <p className={overviewKickerClass}>Facts of case</p>
+                {factsOfCase.length > 0 ? (
+                  <>
+                    <p className={`text-sm text-gray-700 whitespace-pre-wrap break-words ${getTextAlignment(factsOfCase.map((fact) => fact.value).join('\n'))}`}>
+                      {factsOfCase
+                        .map((fact) => {
+                          const displayValue =
+                            typeof fact.value === 'string' ? fact.value.replace(/n\//g, '\n') : String(fact.value || '');
+                          const hasMultipleKeys = factsOfCase.length > 1 && new Set(factsOfCase.map((f) => f.key)).size > 1;
+                          if (hasMultipleKeys || (fact.key !== 'facts' && fact.key)) {
+                            return `${fact.key}: ${displayValue}`;
+                          }
                           return displayValue;
-                        }
-                      }).join('\n');
-                      
-                      return (
-                        <p className={`text-gray-900 whitespace-pre-wrap break-words ${getTextAlignment(factsOfCase.map(fact => fact.value).join('\n'))}`}>
-                          {processedFacts}
-                        </p>
-                      );
-                    } else {
-                      return <span className="text-gray-500">No case facts added</span>;
-                    }
-                  })()}
-                </div>
-                {(getFieldValue(client, isLegacy ? 'description_last_edited_by' : 'facts_last_edited_by') || getFieldValue(client, isLegacy ? 'description_last_edited_at' : 'facts_last_edited_at')) && (
-                  <div className="text-xs text-gray-400 flex justify-between">
-                    <span>Last edited by {getFieldValue(client, isLegacy ? 'description_last_edited_by' : 'facts_last_edited_by') || 'Unknown'}</span>
-                    <span>{getFieldValue(client, isLegacy ? 'description_last_edited_at' : 'facts_last_edited_at') ? new Date(getFieldValue(client, isLegacy ? 'description_last_edited_at' : 'facts_last_edited_at')).toLocaleString() : ''}</span>
+                        })
+                        .join('\n')}
+                    </p>
+                    <NoteCreatedMeta
+                      createdBy={getFieldValue(client, isLegacy ? 'description_created_by' : 'facts_created_by')}
+                      createdAt={getFieldValue(client, isLegacy ? 'description_created_at' : 'facts_created_at')}
+                      editedBy={getFieldValue(client, isLegacy ? 'description_last_edited_by' : 'facts_last_edited_by')}
+                      editedAt={getFieldValue(client, isLegacy ? 'description_last_edited_at' : 'facts_last_edited_at')}
+                    />
+                  </>
+                ) : (
+                  <div className="flex justify-center py-2">
+                    <span className="inline-flex items-center rounded-full border border-dashed border-base-300 bg-base-200/40 px-3 py-1 text-xs font-medium text-gray-400">
+                      Empty
+                    </span>
+                  </div>
+                )}
+              </div>
+              <div className="px-5 py-4 space-y-2">
+                <p className={overviewKickerClass}>Special notes</p>
+                {specialNotes.length > 0 ? (
+                  <>
+                    {specialNotes.map((note, index) => (
+                      <p
+                        key={index}
+                        className={`text-sm text-gray-700 whitespace-pre-wrap break-words ${getTextAlignment(formatNoteText(note))}`}
+                      >
+                        {formatNoteText(note)}
+                      </p>
+                    ))}
+                    <NoteCreatedMeta
+                      createdBy={getFieldValue(client, 'special_notes_created_by')}
+                      createdAt={getFieldValue(client, 'special_notes_created_at')}
+                      editedBy={getFieldValue(client, 'special_notes_last_edited_by')}
+                      editedAt={getFieldValue(client, 'special_notes_last_edited_at')}
+                    />
+                  </>
+                ) : (
+                  <div className="flex justify-center py-2">
+                    <span className="inline-flex items-center rounded-full border border-dashed border-base-300 bg-base-200/40 px-3 py-1 text-xs font-medium text-gray-400">
+                      Empty
+                    </span>
+                  </div>
+                )}
+              </div>
+              <div className="px-5 py-4 space-y-2">
+                <p className={overviewKickerClass}>General notes</p>
+                {generalNotes ? (
+                  <>
+                    <p className={`text-sm text-gray-800 whitespace-pre-wrap break-words ${getTextAlignment(formatNoteText(generalNotes))}`}>
+                      {formatNoteText(generalNotes)}
+                    </p>
+                    <NoteCreatedMeta
+                      createdBy={getFieldValue(client, isLegacy ? 'notes_created_by' : 'general_notes_created_by')}
+                      createdAt={getFieldValue(client, isLegacy ? 'notes_created_at' : 'general_notes_created_at')}
+                      editedBy={getFieldValue(client, isLegacy ? 'notes_last_edited_by' : 'general_notes_last_edited_by')}
+                      editedAt={getFieldValue(client, isLegacy ? 'notes_last_edited_at' : 'general_notes_last_edited_at')}
+                    />
+                  </>
+                ) : (
+                  <div className="flex justify-center py-2">
+                    <span className="inline-flex items-center rounded-full border border-dashed border-base-300 bg-base-200/40 px-3 py-1 text-xs font-medium text-gray-400">
+                      Empty
+                    </span>
                   </div>
                 )}
               </div>
             </div>
-          </div>
-
-          {/* Tags */}
-          <div className="bg-white border border-gray-200 rounded-2xl shadow-lg hover:shadow-xl transition-all duration-200 overflow-hidden">
-            <div className="pl-6 pt-2 pb-2 w-2/5">
-              <h4 className="text-lg font-semibold text-black">Tags</h4>
-              <div className="border-b border-gray-200 mt-2"></div>
-            </div>
-            <div className="p-6">
-              <div className="space-y-3">
-                <div className="min-h-[80px]">
-                  {tags ? (
-                    <p className={`text-gray-900 whitespace-pre-wrap break-words ${getTextAlignment(tags)}`}>{tags}</p>
-                  ) : (
-                    <span className="text-gray-500">No tags added</span>
-                  )}
-                </div>
-                {(getFieldValue(client, isLegacy ? 'category_last_edited_by' : 'tags_last_edited_by') || getFieldValue(client, isLegacy ? 'category_last_edited_at' : 'tags_last_edited_at')) && (
-                  <div className="text-xs text-gray-400 flex justify-between">
-                    <span>Last edited by {getFieldValue(client, isLegacy ? 'category_last_edited_by' : 'tags_last_edited_by') || 'Unknown'}</span>
-                    <span>{getFieldValue(client, isLegacy ? 'category_last_edited_at' : 'tags_last_edited_at') ? new Date(getFieldValue(client, isLegacy ? 'category_last_edited_at' : 'tags_last_edited_at')).toLocaleString() : ''}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
+          </section>
         </div>
       </div>
     </div>

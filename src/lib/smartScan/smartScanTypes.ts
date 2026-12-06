@@ -61,10 +61,18 @@ export type SmartScanItem = {
   /** Set once a reviewer types a filename, so nothing regenerates one over the top of it. */
   filenameEditedByUser?: boolean;
   detectedPersonName?: string;
+  /** Ermittlungsschreiben applicants from the "hier:" line — never the letter addressee. */
+  applicantNames?: string[];
+  /** Per-applicant role/status taken from the Ermittlungsschreiben body. */
+  applicantStatuses?: { name: string; status: string }[];
   detectedCountry?: string;
   documentDate?: string;
   expiryDate?: string;
   summary?: string;
+  /** German BVA Aktenzeichen extracted from an Ermittlungsschreiben. */
+  referenceNumber?: string;
+  /** E15 or E116, derived from the Aktenzeichen suffix. */
+  eligibilitySection?: 'E15' | 'E116' | string;
   confidence?: number;
   issue?: SmartScanIssue;
   originalFilename: string;
@@ -144,6 +152,7 @@ export const SMART_SCAN_DOCUMENT_TYPES = [
   'Military Records',
   'Dissolution Hearing Summons',
   'Application',
+  'Ermittlungsschreiben',
   'Other',
   'Unknown',
 ] as const;

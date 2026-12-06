@@ -232,6 +232,11 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
     typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
   );
   const location = useLocation();
+  const isDashboardPage = location.pathname === '/';
+  // Match App.tsx dashboard shell (`bg-gray-100`) so the bar does not sit as a white strip.
+  const headerSurfaceClass = isDashboardPage
+    ? 'bg-gray-100 dark:bg-base-300 md:bg-gray-100 md:dark:bg-base-300'
+    : 'bg-white dark:bg-base-100 md:bg-base-100';
   const navigate = useNavigate();
   const { sendNotificationForNewMessage } = usePushNotifications();
   const { isExternalUser, isLoading: isLoadingExternal } = useExternalUser();
@@ -4161,7 +4166,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
       <>
         <div
           data-mobile-header={isMobile ? 'floating' : undefined}
-          className="navbar navbar-safe-x md:px-0 h-11 md:h-12 fixed top-0 left-0 right-0 z-50 w-full max-w-[100vw] bg-white dark:bg-base-100 md:bg-base-100 border-b-0 shadow-none md:border-b md:border-base-200 md:dark:border-base-300 pt-safe pb-1.5 md:pb-0 md:pt-0"
+          className={`navbar navbar-safe-x md:px-0 h-11 md:h-12 fixed top-0 left-0 right-0 z-50 w-full max-w-[100vw] ${headerSurfaceClass} border-b-0 shadow-none md:border-b md:border-base-200 md:dark:border-base-300 pt-safe pb-1.5 md:pb-0 md:pt-0`}
           aria-hidden
         />
       </>
@@ -4382,7 +4387,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
     <>
       <div
         data-mobile-header={isMobile ? 'floating' : undefined}
-        className={`navbar navbar-safe-x flex-nowrap overflow-visible md:px-0 h-11 md:h-12 md:max-h-12 fixed top-0 ${startInsetClassName || 'left-0'} right-0 z-50 w-auto max-w-[100vw] bg-white dark:bg-base-100 md:bg-base-100 border-b-0 shadow-none md:border-b-0 md:border-transparent pt-safe pb-1.5 md:pb-0 md:pt-0 ${clearFloatingSidebar ? 'md:pl-2 md:pr-6 lg:pr-8 border-b-0 shadow-none' : ''}`}
+        className={`navbar navbar-safe-x flex-nowrap overflow-visible md:px-0 h-11 md:h-12 md:max-h-12 fixed top-0 ${startInsetClassName || 'left-0'} right-0 z-50 w-auto max-w-[100vw] ${headerSurfaceClass} border-b-0 shadow-none md:border-b-0 md:border-transparent pt-safe pb-1.5 md:pb-0 md:pt-0 ${clearFloatingSidebar ? 'md:pl-2 md:pr-6 lg:pr-8 border-b-0 shadow-none' : ''}`}
       >
         {/* Left section with menu and logo */}
         <div className={`shrink-0 flex items-center gap-2 md:gap-4 overflow-visible transition-all duration-300 ${isSearchActive && isMobile ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}>

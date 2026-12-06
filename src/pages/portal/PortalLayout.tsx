@@ -1,5 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Bars3Icon, ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import {
+  AcademicCapIcon,
+  BanknotesIcon,
+  CalendarDaysIcon,
+  ChevronDownIcon,
+  DocumentTextIcon,
+  FlagIcon,
+  Squares2X2Icon,
+  UserGroupIcon,
+} from '@heroicons/react/24/outline';
 import { useTranslation } from 'react-i18next';
 import PublicPageContactButtons from '../../components/public/PublicPageContactButtons';
 import type { PortalContact, PortalLeadSummary } from '../../lib/portalApi';
@@ -25,6 +34,16 @@ const PORTAL_NAV_MENUS: Record<string, { id: string; labelKey: string }[]> = {
   ],
 };
 
+const PORTAL_NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  summary: Squares2X2Icon,
+  stages: FlagIcon,
+  expert: AcademicCapIcon,
+  finance: BanknotesIcon,
+  documents: DocumentTextIcon,
+  contacts: UserGroupIcon,
+  meetings: CalendarDaysIcon,
+};
+
 type Props = {
   leadSummary: PortalLeadSummary | null;
   contact: PortalContact | null;
@@ -35,8 +54,38 @@ type Props = {
   activeNavTab?: string;
   onNavTabChange?: (tabId: string) => void;
   onNavAction?: (tabId: string, actionId: string) => void;
+  /** Put every section behind a hamburger on desktop as well as mobile. */
+  hamburgerNav?: boolean;
+  /** Thin flag ribbon at the top of citizenship dashboards. */
+  flagStripe?: 'german' | 'austrian' | null;
   children: React.ReactNode;
 };
+
+function PortalMenuToggle({
+  open,
+  onClick,
+  label,
+}: {
+  open: boolean;
+  onClick: () => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      className="portal-menu-toggle"
+      onClick={onClick}
+      aria-expanded={open}
+      aria-label={label}
+    >
+      <span className={`portal-menu-toggle-bars ${open ? 'is-open' : ''}`} aria-hidden>
+        <span />
+        <span />
+        <span />
+      </span>
+    </button>
+  );
+}
 
 const PortalLayout: React.FC<Props> = ({
   leadSummary,
@@ -48,16 +97,24 @@ const PortalLayout: React.FC<Props> = ({
   activeNavTab,
   onNavTabChange,
   onNavAction,
+  hamburgerNav = false,
+  flagStripe = null,
   children,
 }) => {
   const { t } = useTranslation();
   const coverKey = `portal::${leadSummary?.lead_number || 'case'}::${contact?.name || 'user'}`;
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [expandedNavId, setExpandedNavId] = useState<string | null>(null);
   const hasNav = Boolean(navTabs?.length && onNavTabChange);
+  const hamburgerEverywhere = hasNav && hamburgerNav;
 
   useEffect(() => {
     setMobileNavOpen(false);
   }, [activeNavTab]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) setExpandedNavId(null);
+  }, [mobileNavOpen]);
 
   useEffect(() => {
     if (!mobileNavOpen) return;
@@ -77,23 +134,131 @@ const PortalLayout: React.FC<Props> = ({
     setMobileNavOpen(false);
   };
 
-  const dashboardWash = activeNavTab === 'summary';
+  const dashboardWash = activeNavTab === 'summary' && !hamburgerNav;
+
+  const renderNavItems = (opts?: { onPick?: () => void }) =>
+    navTabs!.map((tab) => {
+      const active = activeNavTab === tab.id;
+      const menu = PORTAL_NAV_MENUS[tab.id];
+      const expanded = expandedNavId === tab.id;
+      const Icon = PORTAL_NAV_ICONS[tab.id];
+      return (
+        <div key={tab.id} className="flex flex-col">
+          <div
+            className={`flex w-full items-stretch rounded-2xl transition-colors duration-200 ${
+              active
+                ? 'bg-[#16161d] text-white shadow-[0_12px_28px_rgba(22,22,29,0.18)]'
+                : 'text-[#3f3f48] hover:bg-white'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                selectTab(tab.id);
+                opts?.onPick?.();
+              }}
+              className="flex min-w-0 flex-1 items-center gap-3 px-3.5 py-2.5 text-start"
+            >
+              {Icon ? (
+                <Icon
+                  className={`h-6 w-6 shrink-0 ${active ? 'text-white/70' : 'text-[#8b8b94]'}`}
+                />
+              ) : null}
+              <span className={`min-w-0 truncate text-[15px] tracking-tight ${active ? 'font-semibold' : 'font-medium'}`}>
+                {tab.label}
+              </span>
+            </button>
+            {menu?.length ? (
+              <button
+                type="button"
+                className={`inline-flex w-11 shrink-0 items-center justify-center ${
+                  active ? 'text-white/80' : 'text-[#9a9aa3]'
+                }`}
+                aria-expanded={expanded}
+                aria-label={expanded ? t('layout.menuClose') : t('layout.menuOpen')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedNavId((current) => (current === tab.id ? null : tab.id));
+                }}
+              >
+                <ChevronDownIcon
+                  className={`h-4 w-4 shrink-0 transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}
+                />
+              </button>
+            ) : null}
+          </div>
+          {menu?.length && expanded ? (
+            <div className="ms-8 mt-1 mb-2 flex flex-col gap-0.5 border-s border-[rgba(20,20,30,0.08)] ps-3">
+              {menu.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="rounded-lg px-2 py-2 text-start text-sm font-medium text-[#5c5c66] transition-colors hover:bg-white hover:text-[#16161d]"
+                  onClick={() => {
+                    onNavAction?.(tab.id, item.id);
+                    setMobileNavOpen(false);
+                    opts?.onPick?.();
+                  }}
+                >
+                  {t(item.labelKey)}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      );
+    });
+
+  const drawerInner = (
+    <>
+      <div className="flex items-center justify-between px-4 pt-5 pb-3">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-[#9a9aa3]">
+            {t('layout.menuKicker')}
+          </p>
+          <p className="mt-1 text-lg font-semibold tracking-tight text-[#16161d]">
+            Decker Pex
+          </p>
+        </div>
+        <PortalMenuToggle
+          open
+          onClick={() => setMobileNavOpen(false)}
+          label={t('layout.menuClose')}
+        />
+      </div>
+      <nav className="flex-1 overflow-y-auto px-3 pb-4 pt-2" aria-label={t('nav.ariaCaseSections')}>
+        <div className="flex flex-col gap-1">{renderNavItems()}</div>
+      </nav>
+      {leadSummary?.lead_number ? (
+        <div className="border-t border-[rgba(20,20,30,0.06)] px-5 py-4">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#9a9aa3]">
+            {t('layout.menuCase')}
+          </p>
+          <p className="mt-1 text-sm font-semibold text-[#16161d]">{leadSummary.lead_number}</p>
+        </div>
+      ) : null}
+    </>
+  );
 
   return (
-    <div className={`${PORTAL_SHELL_CLASS} flex flex-col ${dashboardWash ? 'portal-dashboard-wash' : ''}`}>
+    <div
+      className={`${PORTAL_SHELL_CLASS} flex flex-col ${dashboardWash ? 'portal-dashboard-wash' : ''} ${
+        flagStripe === 'german'
+          ? 'portal-german-flag-stripe'
+          : flagStripe === 'austrian'
+            ? 'portal-austrian-flag-stripe'
+            : ''
+      }`}
+    >
       {/* Mobile header */}
       <header className="sticky top-0 z-30 bg-[#f7f7fb] md:hidden">
         <div className="relative flex w-full items-center gap-2 px-2 py-2">
           {hasNav ? (
-            <button
-              type="button"
-              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-base-content/70 transition-colors hover:bg-base-200/70"
+            <PortalMenuToggle
+              open={mobileNavOpen}
               onClick={() => setMobileNavOpen((open) => !open)}
-              aria-expanded={mobileNavOpen}
-              aria-label={mobileNavOpen ? t('layout.menuClose') : t('layout.menuOpen')}
-            >
-              {mobileNavOpen ? <XMarkIcon className="h-6 w-6" /> : <Bars3Icon className="h-6 w-6" />}
-            </button>
+              label={mobileNavOpen ? t('layout.menuClose') : t('layout.menuOpen')}
+            />
           ) : null}
 
           <img
@@ -130,13 +295,20 @@ const PortalLayout: React.FC<Props> = ({
 
       {/* Desktop header — same grey as the page, so it does not read as a white bar. */}
       <header className="sticky top-0 z-40 hidden h-14 w-full items-center gap-3 overflow-visible bg-[#f7f7fb] px-4 md:flex lg:px-6">
+        {hamburgerEverywhere ? (
+          <PortalMenuToggle
+            open={mobileNavOpen}
+            onClick={() => setMobileNavOpen((open) => !open)}
+            label={mobileNavOpen ? t('layout.menuClose') : t('layout.menuOpen')}
+          />
+        ) : null}
         <img
           src="/DPL-LOGO1.png"
           alt={t('layout.logoAlt')}
           className="h-8 w-auto max-w-[130px] shrink-0 object-contain lg:h-9 lg:max-w-[140px]"
         />
 
-        {hasNav ? (
+        {hasNav && !hamburgerEverywhere ? (
           <nav
             className="mx-auto flex min-w-0 flex-wrap items-center justify-center gap-x-2"
             aria-label={t('nav.ariaCaseSections')}
@@ -207,66 +379,23 @@ const PortalLayout: React.FC<Props> = ({
         </div>
       </header>
 
-      {hasNav && mobileNavOpen ? (
-        <div className="fixed inset-0 z-50 flex flex-col bg-gradient-to-b from-[#f7f7fb] to-[#f1f2f6] md:hidden">
-          <div className="flex items-center gap-2 border-b border-[rgba(20,20,30,0.06)] bg-white/90 px-2 py-2 backdrop-blur-md">
-            <button
-              type="button"
-              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-base-content/70 transition-colors hover:bg-base-200/70"
-              onClick={() => setMobileNavOpen(false)}
-              aria-label={t('layout.menuClose')}
-            >
-              <XMarkIcon className="h-6 w-6" />
-            </button>
-            <img
-              src="/DPL-LOGO1.png"
-              alt={t('layout.logoAlt')}
-              className="h-8 w-auto max-w-[96px] object-contain"
-            />
-            <div className="flex-1" />
-            <PortalAppLanguageSwitcher />
-          </div>
-          <nav className="flex-1 overflow-y-auto px-2 py-6" aria-label={t('nav.ariaCaseSections')}>
-            <div className="flex flex-col gap-2">
-              {navTabs!.map((tab) => {
-                const active = activeNavTab === tab.id;
-                const menu = PORTAL_NAV_MENUS[tab.id];
-                return (
-                  <div key={tab.id} className="flex flex-col gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => selectTab(tab.id)}
-                      className={`flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-4 text-start text-base transition-colors ${
-                        active
-                          ? `bg-white font-semibold text-blue-900 shadow-[0_8px_24px_rgba(15,23,42,0.06)]`
-                          : 'bg-white/70 font-medium text-[#747684] hover:bg-white'
-                      }`}
-                    >
-                      <span>{tab.label}</span>
-                      {menu?.length ? <ChevronDownIcon className="h-5 w-5 shrink-0" /> : null}
-                    </button>
-                    {menu?.length ? (
-                      <div className="flex flex-col gap-1 ps-3">
-                        {menu.map((item) => (
-                          <button
-                            key={item.id}
-                            type="button"
-                            className="w-full rounded-xl bg-white/80 px-4 py-3 text-start text-sm font-medium text-[#16161d]"
-                            onClick={() => {
-                              onNavAction?.(tab.id, item.id);
-                              setMobileNavOpen(false);
-                            }}
-                          >
-                            {t(item.labelKey)}
-                          </button>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          </nav>
+      {hasNav && mobileNavOpen && hamburgerEverywhere ? (
+        <>
+          <button
+            type="button"
+            className="portal-nav-overlay fixed inset-0 z-50 bg-[#16161d]/35 backdrop-blur-[2px]"
+            aria-label={t('layout.menuClose')}
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside className="portal-nav-drawer fixed inset-y-0 start-0 z-50 flex w-[min(100%,19.5rem)] flex-col overflow-hidden rounded-e-3xl bg-[#fbfbfd] shadow-[20px_0_60px_rgba(15,23,42,0.16)]">
+            {drawerInner}
+          </aside>
+        </>
+      ) : null}
+
+      {hasNav && mobileNavOpen && !hamburgerEverywhere ? (
+        <div className="portal-nav-drawer fixed inset-0 z-50 flex flex-col bg-[#fbfbfd] md:hidden">
+          {drawerInner}
         </div>
       ) : null}
 

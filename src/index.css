@@ -2534,6 +2534,179 @@ html.dark.theme-dark2 .hover\:bg-base-200:hover {
   --portal-brand-dark: 23 37 84;
 }
 
+.portal-german-progress-art,
+.portal-austrian-progress-art {
+  -webkit-mask-image:
+    linear-gradient(to left, #000 42%, transparent 92%),
+    linear-gradient(to top, #000 55%, transparent 100%);
+  mask-image:
+    linear-gradient(to left, #000 42%, transparent 92%),
+    linear-gradient(to top, #000 55%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+}
+
+[dir='rtl'] .portal-german-progress-art,
+[dir='rtl'] .portal-austrian-progress-art {
+  -webkit-mask-image:
+    linear-gradient(to right, #000 42%, transparent 92%),
+    linear-gradient(to top, #000 55%, transparent 100%);
+  mask-image:
+    linear-gradient(to right, #000 42%, transparent 92%),
+    linear-gradient(to top, #000 55%, transparent 100%);
+}
+
+@media (max-width: 767.98px) {
+  .portal-german-progress-art,
+  .portal-austrian-progress-art,
+  [dir='rtl'] .portal-german-progress-art,
+  [dir='rtl'] .portal-austrian-progress-art {
+    object-fit: cover;
+    -webkit-mask-image: radial-gradient(ellipse 78% 72% at 50% 48%, #000 26%, transparent 76%);
+    mask-image: radial-gradient(ellipse 78% 72% at 50% 48%, #000 26%, transparent 76%);
+    -webkit-mask-composite: source-over;
+    mask-composite: add;
+  }
+
+  .portal-german-progress-art {
+    object-position: 70% 76%;
+  }
+
+  .portal-austrian-progress-art {
+    object-position: 74% 68%;
+  }
+}
+
+/* Thin flag ribbon at the top of citizenship portal pages. */
+.portal-german-flag-stripe::before,
+.portal-austrian-flag-stripe::before {
+  content: '';
+  pointer-events: none;
+  position: fixed;
+  inset-inline: 0;
+  top: 0;
+  z-index: 45;
+  height: 5px;
+}
+
+.portal-german-flag-stripe::before {
+  background: linear-gradient(
+    90deg,
+    #111111 0 33.333%,
+    #dd0000 33.333% 66.666%,
+    #ffcc00 66.666% 100%
+  );
+}
+
+.portal-austrian-flag-stripe::before {
+  background: linear-gradient(
+    90deg,
+    #ed2939 0 33.333%,
+    #ffffff 33.333% 66.666%,
+    #ed2939 66.666% 100%
+  );
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.08);
+}
+
+.portal-citizenship-title {
+  letter-spacing: 0.18em;
+}
+
+.portal-menu-toggle {
+  display: inline-flex;
+  height: 2.5rem;
+  width: 2.5rem;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  background: #fff;
+  color: #16161d;
+  box-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.06),
+    0 8px 22px rgba(15, 23, 42, 0.08);
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.portal-menu-toggle:hover {
+  box-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.08),
+    0 12px 28px rgba(15, 23, 42, 0.12);
+}
+
+.portal-menu-toggle-bars {
+  position: relative;
+  display: block;
+  width: 15px;
+  height: 11px;
+}
+
+.portal-menu-toggle-bars span {
+  position: absolute;
+  inset-inline: 0;
+  height: 1.5px;
+  border-radius: 99px;
+  background: currentColor;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, top 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.portal-menu-toggle-bars span:nth-child(1) { top: 0; }
+.portal-menu-toggle-bars span:nth-child(2) { top: 4.75px; }
+.portal-menu-toggle-bars span:nth-child(3) { top: 9.5px; }
+
+.portal-menu-toggle-bars.is-open span:nth-child(1) {
+  top: 4.75px;
+  transform: rotate(45deg);
+}
+
+.portal-menu-toggle-bars.is-open span:nth-child(2) {
+  opacity: 0;
+}
+
+.portal-menu-toggle-bars.is-open span:nth-child(3) {
+  top: 4.75px;
+  transform: rotate(-45deg);
+}
+
+.portal-nav-overlay {
+  animation: portal-nav-overlay-in 0.28s ease;
+}
+
+.portal-nav-drawer {
+  animation: portal-nav-drawer-in 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[dir='rtl'] .portal-nav-drawer {
+  animation-name: portal-nav-drawer-in-rtl;
+}
+
+@keyframes portal-nav-overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes portal-nav-drawer-in {
+  from {
+    opacity: 0.7;
+    transform: translate3d(-108%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes portal-nav-drawer-in-rtl {
+  from {
+    opacity: 0.7;
+    transform: translate3d(108%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 /* One line drawing on the right edge. The file is transparent, so no white sheet. */
 .portal-dashboard-wash {
   background-color: #f7f8fc;

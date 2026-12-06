@@ -160,7 +160,10 @@ export function containsArabic(text: string): boolean {
 const englishToHebrewCommon: Record<string, string[]> = {
   'david': ['דוד', 'דויד'],
   'michael': ['מיכאל', 'מיכל'],
+  'michal': ['מיכל'],
   'sarah': ['שרה'],
+  'sara': ['שרה'],
+  'sarit': ['שרית'],
   'rachel': ['רחל'],
   'joshua': ['יהושע', 'יושע'],
   'daniel': ['דניאל'],
@@ -174,10 +177,13 @@ const englishToHebrewCommon: Record<string, string[]> = {
   'moshe': ['משה'],
   'moses': ['משה'],
   'yosef': ['יוסף'],
+  'yossi': ['יוסי'],
   'yitzhak': ['יצחק'],
+  'itzhak': ['יצחק'],
   'isaac': ['יצחק'],
   'avraham': ['אברהם'],
   'abraham': ['אברהם'],
+  'avi': ['אבי'],
   'yaakov': ['יעקב'],
   'jacob': ['יעקב'],
   'rebecca': ['רבקה'],
@@ -186,25 +192,112 @@ const englishToHebrewCommon: Record<string, string[]> = {
   'chana': ['חנה'],
   'esther': ['אסתר'],
   'ruth': ['רות'],
+  'ruti': ['רותי'],
   'deborah': ['דבורה'],
+  'devorah': ['דבורה'],
   'miriam': ['מרים'],
   'levi': ['לוי'],
+  'levy': ['לוי'],
   'aaron': ['אהרן'],
+  'aharon': ['אהרן'],
   'samuel': ['שמואל'],
   'shmuel': ['שמואל'],
   'solomon': ['שלמה'],
   'shlomo': ['שלמה'],
   'jonathan': ['יונתן'],
+  'yonatan': ['יונתן'],
   'yoni': ['יוני'],
   'adam': ['אדם'],
-  'noah': ['נח'],
-  'isaac': ['יצחק'],
+  'noah': ['נח', 'נועה'],
+  'noa': ['נועה'],
   'ezra': ['עזרא'],
   'mordechai': ['מרדכי'],
   'shimon': ['שמעון'],
   'simon': ['שמעון'],
   'yehuda': ['יהודה'],
   'judah': ['יהודה'],
+  'shira': ['שירה'],
+  'tamar': ['תמר'],
+  'yael': ['יעל'],
+  'ron': ['רון'],
+  'ori': ['אורי'],
+  'itay': ['איתי'],
+  'itai': ['איתי'],
+  'lior': ['ליאור'],
+  'maya': ['מאיה', 'מיה'],
+  'tal': ['טל'],
+  'gal': ['גל'],
+  'dana': ['דנה'],
+  'omer': ['עומר'],
+  'eitan': ['איתן'],
+  'ethan': ['איתן'],
+  'noam': ['נועם'],
+  'tomer': ['תומר'],
+  'idan': ['עידן'],
+  'amit': ['עמית'],
+  'noga': ['נגה'],
+  'hadar': ['הדר'],
+  'eden': ['עדן'],
+  'yuval': ['יובל'],
+  'asaf': ['אסף'],
+  'assaf': ['אסף'],
+  'elad': ['אלעד'],
+  'eliran': ['אלירן'],
+  'nir': ['ניר'],
+  'gil': ['גיל'],
+  'adi': ['עדי'],
+  'mor': ['מור'],
+  'chen': ['חן'],
+  'hen': ['חן'],
+  'naama': ['נעמה'],
+  'anat': ['ענת'],
+  'gila': ['גילה'],
+  'rina': ['רינה'],
+  'dalia': ['דליה'],
+  'haim': ['חיים'],
+  'chaim': ['חיים'],
+  'hayim': ['חיים'],
+  'aviv': ['אביב'],
+  'sharon': ['שרון'],
+  'cohen': ['כהן'],
+  'kohen': ['כהן'],
+  'kohn': ['כהן'],
+  'cohn': ['כהן'],
+  'mizrahi': ['מזרחי'],
+  'mizrachi': ['מזרחי'],
+  'peretz': ['פרץ'],
+  'perez': ['פרץ'],
+  'biton': ['ביטון'],
+  'azoulay': ['אזולאי'],
+  'azulay': ['אזולאי'],
+  'dahan': ['דהן'],
+  'friedman': ['פרידמן'],
+  'goldberg': ['גולדברג'],
+  'weiss': ['וייס'],
+  'klein': ['קליין'],
+  'shapiro': ['שפירא'],
+  'katz': ['כץ'],
+  'rosen': ['רוזן'],
+  'rosenberg': ['רוזנברג'],
+  'adler': ['אדלר'],
+  'baruch': ['ברוך'],
+  'dayan': ['דיין'],
+  'gabay': ['גבאי'],
+  'gabai': ['גבאי'],
+  'hadad': ['חדד'],
+  'haddad': ['חדד'],
+  'ohana': ['אוחנה'],
+  'sabag': ['סבג'],
+  'amar': ['עמר'],
+  'elbaz': ['אלבז'],
+  'gray': ['גריי', 'גרי'],
+  'levy-gray': ['לוי גריי'],
+  'nadav': ['נדב'],
+  'nadaav': ['נדב'],
+  'zilberstein': ['זילברשטיין'],
+  'zilbersteins': ['זילברשטיין'],
+  'silberstein': ['זילברשטיין'],
+  'silbersteins': ['זילברשטיין'],
 };
 
 // English to Arabic common names
@@ -288,47 +381,85 @@ const englishToHebrewSounds: Record<string, string[]> = {
   'u': ['ו', 'א'],
 };
 
+const HEBREW_FINAL_FORMS: Record<string, string> = {
+  כ: 'ך',
+  מ: 'ם',
+  נ: 'ן',
+  פ: 'ף',
+  צ: 'ץ',
+};
+
+function withHebrewFinalLetter(hebrew: string): string {
+  if (!hebrew) return hebrew;
+  const last = hebrew[hebrew.length - 1];
+  const finalForm = HEBREW_FINAL_FORMS[last];
+  return finalForm ? hebrew.slice(0, -1) + finalForm : hebrew;
+}
+
+function phoneticHebrew(lower: string, skipInnerVowels: boolean): string {
+  let i = 0;
+  let out = '';
+  while (i < lower.length) {
+    const char = lower[i];
+    if (char === ' ' || char === '-' || char === "'") {
+      if (out && out[out.length - 1] !== ' ') out += ' ';
+      i += 1;
+      continue;
+    }
+    const twoChar = lower.slice(i, i + 2);
+    if (twoChar.length === 2 && englishToHebrewSounds[twoChar]) {
+      out += englishToHebrewSounds[twoChar][0];
+      i += 2;
+      continue;
+    }
+    const isVowel = 'aeiou'.includes(char);
+    if (skipInnerVowels && isVowel && out.length > 0) {
+      i += 1;
+      continue;
+    }
+    if (skipInnerVowels && char === 'y' && out.length > 0 && i < lower.length - 1) {
+      i += 1;
+      continue;
+    }
+    if (char === 'v') {
+      out += 'ו';
+    } else if (englishToHebrewSounds[char]) {
+      out += englishToHebrewSounds[char][0];
+    }
+    i += 1;
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 /**
- * Reverse transliterate English to Hebrew (phonetic approximation)
- * This creates Hebrew character patterns that could match the English name
+ * Reverse transliterate English to Hebrew (dictionary + phonetic approximation).
  */
 function reverseTransliterateToHebrew(english: string): string[] {
-  const lower = english.toLowerCase();
-  
-  // Check common names first
-  if (englishToHebrewCommon[lower]) {
-    return englishToHebrewCommon[lower];
-  }
-  
-  // Phonetic approximation: convert English sounds to Hebrew characters
-  const patterns: string[] = [];
-  let hebrewPattern = '';
-  let i = 0;
-  
-  while (i < lower.length) {
-    // Check for two-character sounds first (ch, sh, ts, th, tz)
-    const twoChar = lower.substring(i, i + 2);
-    if (twoChar.length === 2 && englishToHebrewSounds[twoChar]) {
-      const options = englishToHebrewSounds[twoChar];
-      // For now, use the first option (can be enhanced to try all combinations)
-      hebrewPattern += options[0];
-      i += 2;
-    } else {
-      // Single character
-      const char = lower[i];
-      if (englishToHebrewSounds[char]) {
-        const options = englishToHebrewSounds[char];
-        hebrewPattern += options[0]; // Use first option
-      }
-      i++;
+  const lower = english.toLowerCase().replace(/['’`]/g, '');
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string) => {
+    const next = String(value || '').trim();
+    if (next.length < 2 || seen.has(next)) return;
+    seen.add(next);
+    out.push(next);
+  };
+
+  for (const known of englishToHebrewCommon[lower] || []) push(known);
+
+  const skeleton = phoneticHebrew(lower, true);
+  const withVowels = phoneticHebrew(lower, false);
+  for (const pattern of [skeleton, withVowels]) {
+    if (!pattern || pattern.length < 2) continue;
+    push(pattern);
+    push(withHebrewFinalLetter(pattern));
+    if (pattern.includes('ו')) {
+      push(pattern.replace(/ו/g, 'ב'));
+      push(withHebrewFinalLetter(pattern.replace(/ו/g, 'ב')));
     }
   }
-  
-  if (hebrewPattern) {
-    patterns.push(hebrewPattern);
-  }
-  
-  return patterns;
+
+  return out.slice(0, 8);
 }
 
 // Reverse transliteration map: English letters/sounds to Arabic characters
@@ -437,17 +568,82 @@ export function generateSearchVariants(query: string): string[] {
     }
   }
   
-  // Common-name reverse maps only (capped) — not full fuzzy edits
   if (isEnglish && trimmed.length >= 2) {
-    reverseTransliterateToHebrew(trimmed).slice(0, 2).forEach((hebrew) => {
-      if (hebrew && !variants.includes(hebrew)) variants.push(hebrew);
-    });
-    reverseTransliterateToArabic(trimmed).slice(0, 1).forEach((arabic) => {
+    const tokens = lower.split(/[\s,]+/).filter((token) => token.length >= 2);
+    const targets = tokens.length ? tokens.slice(0, 3) : [lower];
+    for (const token of targets) {
+      const stemmed =
+        token.length >= 5 && token.endsWith('s') && !token.endsWith('ss') ? token.slice(0, -1) : '';
+      const tokenForms = stemmed && stemmed !== token ? [token, stemmed] : [token];
+      for (const form of tokenForms) {
+        reverseTransliterateToHebrew(form).slice(0, 4).forEach((hebrew) => {
+          if (hebrew && !variants.includes(hebrew)) variants.push(hebrew);
+        });
+      }
+    }
+    reverseTransliterateToArabic(lower).slice(0, 1).forEach((arabic) => {
       if (arabic && !variants.includes(arabic)) variants.push(arabic);
     });
   }
   
-  return [...new Set(variants)].slice(0, 4);
+  return [...new Set(variants)].slice(0, 12);
+}
+
+function latinConsonantKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/sh/g, 's')
+    .replace(/ch/g, 'h')
+    .replace(/ph/g, 'f')
+    .replace(/[^a-z]/g, '')
+    .replace(/[aeiouy]/g, '')
+    .replace(/[wv]/g, 'b')
+    .replace(/[cq]/g, 'k');
+}
+
+function storedNameLatinKey(part: string): string {
+  if (containsHebrew(part)) return latinConsonantKey(transliterateHebrew(part));
+  if (containsArabic(part)) return latinConsonantKey(transliterateArabic(part));
+  return latinConsonantKey(part);
+}
+
+function tokenMatchesStoredName(name: string, token: string): boolean {
+  const stored = String(name || '').trim().toLowerCase();
+  const query = String(token || '').trim().toLowerCase();
+  if (!stored || !query) return false;
+  if (stored.includes(query)) return true;
+  const parts = stored.split(/[\s,./@+-]+/).filter(Boolean);
+  if (parts.some((part) => part.startsWith(query))) return true;
+
+  for (const variant of generateSearchVariants(query)) {
+    const value = variant.toLowerCase();
+    if (!value || value === query) continue;
+    if (stored.includes(value) || parts.some((part) => part.startsWith(value))) return true;
+  }
+
+  const queryKey = storedNameLatinKey(query);
+  if (queryKey.length < 2) return false;
+  return parts.some((part) => {
+    const partKey = storedNameLatinKey(part);
+    return (
+      partKey === queryKey ||
+      (partKey.length >= 2 && (partKey.startsWith(queryKey) || queryKey.startsWith(partKey)))
+    );
+  });
+}
+
+/** English query tokens match Hebrew/Arabic stored names, and the reverse. */
+export function nameMatchesCrossLanguage(name: string, query: string): boolean {
+  const stored = String(name || '').trim();
+  const raw = String(query || '').trim();
+  if (!stored || !raw) return false;
+  const tokens = raw
+    .toLowerCase()
+    .split(/[\s,]+/)
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2 && !token.includes('@'));
+  const check = tokens.length ? tokens : [raw.toLowerCase()];
+  return check.every((token) => tokenMatchesStoredName(stored, token));
 }
 
 /** Common Hebrew lookalike / mistype pairs. */

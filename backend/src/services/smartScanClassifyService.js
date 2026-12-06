@@ -6,6 +6,14 @@ const {
   buildFilename,
   normalizeType,
 } = require('./smartScanAiRunner');
+const {
+  compactAktenzeichen,
+  extractAktenzeichen,
+  eligibilityFromAktenzeichen,
+  looksLikeErmittlungsschreiben,
+  parsePersonNames,
+  parseApplicantStatuses,
+} = require('./smartScanAktenzeichen');
 
 const TABLE = 'smart_scan_documents';
 const REMOVED_TABLE = 'smart_scan_removed';
@@ -392,13 +400,47 @@ function asAiRaw(row) {
   return row?.ai_raw && typeof row.ai_raw === 'object' && !Array.isArray(row.ai_raw) ? { ...row.ai_raw } : {};
 }
 
-function leadRefFromRow(row) {
+function leadRefFromRow(row, leadType) {
   if (!row) return null;
   const id = String(row.id || '').trim();
-  const leadNumber = String(row.lead_number || row.leadNumber || '').trim();
+  const leadNumber = String(row.lead_number || row.leadNumber || row.id || '').trim();
   const name = leadNameFromRow(row);
   if (!id && !leadNumber) return null;
-  return { id: id || undefined, leadNumber, name };
+  return {
+    id: id || undefined,
+    leadNumber,
+    name,
+    leadType: leadType === 'legacy' ? 'legacy' : leadType === 'new' ? 'new' : undefined,
+  };
+}
+
+function referenceFromScanRow(row) {
+  const raw = asAiRaw(row);
+  const docs = Array.isArray(raw.documents) ? raw.documents : [];
+  return (
+    extractAktenzeichen(
+      raw.referenceNumber,
+      raw.aktenzeichen,
+      ...docs.flatMap((doc) => [
+        doc?.referenceNumber,
+        doc?.aktenzeichen,
+        doc?.summary,
+        doc?.title,
+        doc?.suggestedFilename,
+      ]),
+      row?.summary,
+      row?.title,
+      row?.original_filename,
+      row?.suggested_filename,
+    ) || null
+  );
+}
+
+function eligibilityFromScanRow(row) {
+  const raw = asAiRaw(row);
+  const docs = Array.isArray(raw.documents) ? raw.documents : [];
+  const fromRaw = raw.eligibilitySection || docs.find((doc) => doc?.eligibilitySection)?.eligibilitySection;
+  return fromRaw || eligibilityFromAktenzeichen(referenceFromScanRow(row)) || null;
 }
 
 function sanitizeLeadRef(lead) {
@@ -468,7 +510,7 @@ function decideLeadMatch(personName, leads) {
   };
 }
 
-async function searchLeadsByPersonName(personName) {
+function nameSearchClauses(personName) {
   const raw = ilikeSafe(personName);
   if (raw.length < 2) return [];
   const parts = raw.split(/\s+/).filter((part) => part.length >= 2);
@@ -479,6 +521,12 @@ async function searchLeadsByPersonName(personName) {
     if (first && first !== raw) clauses.push(`name.ilike.%${first}%`);
     if (last && last !== first) clauses.push(`name.ilike.%${last}%`);
   }
+  return clauses;
+}
+
+async function searchLeadsByPersonName(personName) {
+  const clauses = nameSearchClauses(personName);
+  if (!clauses.length) return [];
   const { data, error } = await supabase
     .from('leads')
     .select('id, lead_number, name')
@@ -488,7 +536,170 @@ async function searchLeadsByPersonName(personName) {
     console.warn('⚠️  Smart Scan lead suggest failed:', error.message || error);
     return [];
   }
-  return (data || []).map(leadRefFromRow).filter(Boolean);
+  return (data || []).map((row) => leadRefFromRow(row, 'new')).filter(Boolean);
+}
+
+async function searchLeadsByApplicantNames(names) {
+  const uniqueNames = [...new Set((names || []).map((name) => String(name || '').trim()).filter((name) => name.length >= 2))];
+  if (!uniqueNames.length) return [];
+  const matches = [];
+  const seen = new Set();
+  const pushLead = (lead) => {
+    if (!lead) return;
+    const key = `${lead.leadType || ''}:${lead.id || ''}:${lead.leadNumber}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    matches.push(lead);
+  };
+  for (const name of uniqueNames) {
+    const clauses = nameSearchClauses(name);
+    if (!clauses.length) continue;
+    const [newRes, legacyRes] = await Promise.all([
+      supabase.from('leads').select('id, lead_number, name').or(clauses.join(',')).limit(20),
+      supabase.from('leads_lead').select('id, lead_number, name').or(clauses.join(',')).limit(20),
+    ]);
+    if (newRes.error) {
+      console.warn('⚠️  Smart Scan applicant lookup (leads) failed:', newRes.error.message || newRes.error);
+    }
+    if (legacyRes.error) {
+      console.warn('⚠️  Smart Scan applicant lookup (leads_lead) failed:', legacyRes.error.message || legacyRes.error);
+    }
+    for (const row of newRes.data || []) pushLead(leadRefFromRow(row, 'new'));
+    for (const row of legacyRes.data || []) pushLead(leadRefFromRow(row, 'legacy'));
+  }
+  return matches;
+}
+
+function isErmittlungsschreibenRow(row) {
+  const type = `${row?.document_type || ''} ${row?.suggested_document_type || ''} ${row?.title || ''}`;
+  return /ermittlungsschreiben/i.test(type) || looksLikeErmittlungsschreiben(row?.summary, row?.title, row?.original_filename);
+}
+
+function applicantNamesFromScanRow(row) {
+  const raw = asAiRaw(row);
+  const docs = Array.isArray(raw.documents) ? raw.documents : [];
+  const fromRaw = parsePersonNames(raw.applicantNames);
+  const fromDocs = docs.flatMap((doc) => parsePersonNames(doc?.applicantNames));
+  const combined = [...fromRaw, ...fromDocs];
+  const seen = new Set();
+  const unique = [];
+  for (const name of combined) {
+    const key = normalizeName(name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(name);
+  }
+  return unique;
+}
+
+function applicantStatusesFromScanRow(row) {
+  const raw = asAiRaw(row);
+  const docs = Array.isArray(raw.documents) ? raw.documents : [];
+  const fromRaw = parseApplicantStatuses(raw.applicantStatuses, []);
+  const fromDocs = docs.flatMap((doc) => parseApplicantStatuses(doc?.applicantStatuses, []));
+  const combined = [...fromRaw, ...fromDocs];
+  if (combined.length) return combined;
+  return parseApplicantStatuses([], applicantNamesFromScanRow(row));
+}
+
+function firstDetectedPersonFromScanRow(row) {
+  if (isErmittlungsschreibenRow(row)) {
+    return matchingNamesFromRow(row)[0] || '';
+  }
+  return String(row?.detected_person_name || '').trim();
+}
+
+function matchingNamesFromRow(row) {
+  const addressee = normalizeName(asAiRaw(row).addresseeName);
+  const withoutAddressee = (names) => {
+    if (!isErmittlungsschreibenRow(row) || !addressee) return names;
+    return names.filter((name) => normalizeName(name) !== addressee);
+  };
+  const applicants = withoutAddressee(applicantNamesFromScanRow(row));
+  if (applicants.length) return applicants;
+  return withoutAddressee(parsePersonNames(row?.detected_person_name));
+}
+
+function decideLeadMatchFromNames(names, leads) {
+  const labels = (names || []).map((name) => String(name || '').trim()).filter(Boolean);
+  if (!labels.length) {
+    return {
+      suggestedLead: null,
+      possibleLeads: [],
+      leadMatchStatus: 'unmatched',
+      issue: 'lead_not_found',
+    };
+  }
+  const scored = (leads || [])
+    .map((lead) => ({
+      lead,
+      score: Math.max(...labels.map((name) => scoreLead(name, lead.name))),
+    }))
+    .filter((row) => row.score > 0)
+    .sort((a, b) => b.score - a.score);
+  const possibleLeads = scored.slice(0, 8).map((row) => row.lead);
+  const top = scored[0];
+  const second = scored[1];
+  const uniqueTop = Boolean(top && (!second || top.score - second.score >= 12));
+  if (top && uniqueTop && top.score >= 50) {
+    return { suggestedLead: top.lead, possibleLeads, leadMatchStatus: 'matched', issue: null };
+  }
+  if (scored.length > 1 && top.score >= 40) {
+    return { suggestedLead: null, possibleLeads, leadMatchStatus: 'ambiguous', issue: 'multiple_leads' };
+  }
+  return {
+    suggestedLead: null,
+    possibleLeads,
+    leadMatchStatus: 'unmatched',
+    issue: possibleLeads.length ? 'multiple_leads' : 'lead_not_found',
+  };
+}
+
+async function searchLeadsByReferenceNumber(referenceNumber) {
+  const normalized = extractAktenzeichen(referenceNumber);
+  if (!normalized) return [];
+  const compact = compactAktenzeichen(normalized);
+  const [newRes, legacyRes] = await Promise.all([
+    supabase
+      .from('leads')
+      .select('id, lead_number, name, reference_number')
+      .ilike('reference_number', normalized)
+      .limit(8),
+    supabase
+      .from('leads_lead')
+      .select('id, lead_number, name, reference_number')
+      .ilike('reference_number', normalized)
+      .limit(8),
+  ]);
+  if (newRes.error) {
+    console.warn('⚠️  Smart Scan Aktenzeichen lookup (leads) failed:', newRes.error.message || newRes.error);
+  }
+  if (legacyRes.error) {
+    console.warn('⚠️  Smart Scan Aktenzeichen lookup (leads_lead) failed:', legacyRes.error.message || legacyRes.error);
+  }
+
+  const matches = [];
+  const seen = new Set();
+  const pushMatch = (lead) => {
+    if (!lead) return;
+    const key = `${lead.leadType || ''}:${lead.id || ''}:${lead.leadNumber}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    matches.push(lead);
+  };
+  for (const row of newRes.data || []) {
+    const stored = extractAktenzeichen(row.reference_number) || String(row.reference_number || '').trim();
+    if (stored === normalized || compactAktenzeichen(stored) === compact) {
+      pushMatch(leadRefFromRow(row, 'new'));
+    }
+  }
+  for (const row of legacyRes.data || []) {
+    const stored = extractAktenzeichen(row.reference_number) || String(row.reference_number || '').trim();
+    if (stored === normalized || compactAktenzeichen(stored) === compact) {
+      pushMatch(leadRefFromRow(row, 'legacy'));
+    }
+  }
+  return matches;
 }
 
 function mergeLeadDecision(row, decision) {
@@ -514,6 +725,55 @@ function mergeLeadDecision(row, decision) {
   };
 }
 
+async function persistLeadDecision(row, next) {
+  const { error } = await supabase
+    .from(TABLE)
+    .update({
+      lead_match_status: next.lead_match_status,
+      issue: next.issue,
+      status: next.status,
+      ai_raw: next.ai_raw,
+      activity: next.activity || asActivity(row.activity),
+      updated_at: nowIso(),
+    })
+    .eq('id', row.id);
+  if (error) {
+    console.warn('⚠️  Smart Scan lead suggest persist failed:', error.message || error);
+  }
+}
+
+function decisionFromReferenceMatches(matches, referenceNumber) {
+  const unique = [];
+  const seen = new Set();
+  for (const lead of matches || []) {
+    const key = `${lead.leadType || ''}:${lead.id || ''}:${lead.leadNumber}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(lead);
+  }
+  if (unique.length === 1) {
+    return {
+      suggestedLead: unique[0],
+      possibleLeads: unique,
+      leadMatchStatus: 'matched',
+      issue: null,
+      matchedBy: 'aktenzeichen',
+      referenceNumber,
+    };
+  }
+  if (unique.length > 1) {
+    return {
+      suggestedLead: null,
+      possibleLeads: unique,
+      leadMatchStatus: 'ambiguous',
+      issue: 'multiple_leads',
+      matchedBy: 'aktenzeichen',
+      referenceNumber,
+    };
+  }
+  return null;
+}
+
 async function enrichDocumentsWithLeadMatches(documents, { persist = true, force = false } = {}) {
   const list = documents || [];
   const targets = list.filter((row) => {
@@ -521,42 +781,80 @@ async function enrichDocumentsWithLeadMatches(documents, { persist = true, force
     const raw = asAiRaw(row);
     if (raw.leadAssignedBy === 'user') return false;
     if (!force && raw.leadMatchApplied) return false;
-    return Boolean(String(row.detected_person_name || '').trim());
+    return Boolean(matchingNamesFromRow(row).length || referenceFromScanRow(row));
   });
   if (!targets.length) return list;
 
-  const byName = new Map();
+  const updatedById = new Map();
+  const remaining = [];
+  const byReference = new Map();
   for (const row of targets) {
-    const key = normalizeName(row.detected_person_name);
+    const referenceNumber = referenceFromScanRow(row);
+    if (!referenceNumber) {
+      remaining.push(row);
+      continue;
+    }
+    const group = byReference.get(referenceNumber) || [];
+    group.push(row);
+    byReference.set(referenceNumber, group);
+  }
+
+  for (const [referenceNumber, rows] of byReference.entries()) {
+    const matches = await searchLeadsByReferenceNumber(referenceNumber);
+    const decision = decisionFromReferenceMatches(matches, referenceNumber);
+    if (!decision) {
+      remaining.push(...rows);
+      continue;
+    }
+    for (const row of rows) {
+      const next = mergeLeadDecision(row, decision);
+      next.ai_raw.referenceNumber = referenceNumber;
+      next.ai_raw.eligibilitySection = eligibilityFromScanRow(row);
+      next.ai_raw.applicantNames = applicantNamesFromScanRow(row);
+      next.ai_raw.applicantStatuses = applicantStatusesFromScanRow(row);
+      next.ai_raw.matchedBy = 'aktenzeichen';
+      if (decision.leadMatchStatus === 'matched') {
+        next.activity = pushDocumentActivity(row, `Matched by Aktenzeichen ${referenceNumber}`);
+      }
+      updatedById.set(row.id, next);
+      if (persist) await persistLeadDecision(row, next);
+    }
+  }
+
+  const byName = new Map();
+  for (const row of remaining) {
+    if (updatedById.has(row.id)) continue;
+    const names = matchingNamesFromRow(row);
+    if (!names.length) continue;
+    const key = names.map((name) => normalizeName(name)).filter(Boolean).sort().join('|');
     if (!key) continue;
     const group = byName.get(key) || [];
     group.push(row);
     byName.set(key, group);
   }
 
-  const updatedById = new Map();
   for (const rows of byName.values()) {
-    const person = rows[0].detected_person_name;
-    const matches = await searchLeadsByPersonName(person);
-    const decision = decideLeadMatch(person, matches);
+    const names = matchingNamesFromRow(rows[0]);
+    const matches = await searchLeadsByApplicantNames(names);
+    const decision = decideLeadMatchFromNames(names, matches);
     for (const row of rows) {
       const next = mergeLeadDecision(row, decision);
-      updatedById.set(row.id, next);
-      if (persist) {
-        const { error } = await supabase
-          .from(TABLE)
-          .update({
-            lead_match_status: next.lead_match_status,
-            issue: next.issue,
-            status: next.status,
-            ai_raw: next.ai_raw,
-            updated_at: nowIso(),
-          })
-          .eq('id', row.id);
-        if (error) {
-          console.warn('⚠️  Smart Scan lead suggest persist failed:', error.message || error);
-        }
+      const referenceNumber = referenceFromScanRow(row);
+      next.ai_raw.applicantNames = applicantNamesFromScanRow(row);
+      next.ai_raw.applicantStatuses = applicantStatusesFromScanRow(row);
+      if (referenceNumber) {
+        next.ai_raw.referenceNumber = referenceNumber;
+        next.ai_raw.eligibilitySection = eligibilityFromScanRow(row);
       }
+      if (decision.leadMatchStatus === 'matched') {
+        next.ai_raw.matchedBy = 'applicant';
+        next.activity = pushDocumentActivity(
+          row,
+          `Matched by applicant name (${names.join(', ')})`,
+        );
+      }
+      updatedById.set(row.id, next);
+      if (persist) await persistLeadDecision(row, next);
     }
   }
 
@@ -686,6 +984,34 @@ async function resolveLeadIdentity(lead) {
   }
 
   throw new Error('Could not resolve the assigned lead');
+}
+
+async function saveReferenceNumberToLead(identity, referenceNumber) {
+  const value = extractAktenzeichen(referenceNumber);
+  if (!value) return null;
+  if (identity?.newLeadId) {
+    const { error } = await supabase
+      .from('leads')
+      .update({ reference_number: value })
+      .eq('id', identity.newLeadId);
+    if (error) {
+      console.warn('⚠️  Smart Scan could not save Aktenzeichen on lead:', error.message || error);
+      return null;
+    }
+    return value;
+  }
+  if (identity?.legacyLeadId) {
+    const { error } = await supabase
+      .from('leads_lead')
+      .update({ reference_number: value })
+      .eq('id', identity.legacyLeadId);
+    if (error) {
+      console.warn('⚠️  Smart Scan could not save Aktenzeichen on legacy lead:', error.message || error);
+      return null;
+    }
+    return value;
+  }
+  return null;
 }
 
 async function resolveSequenceOfEventsClassificationId() {
@@ -1258,7 +1584,14 @@ async function assignLeadByItemId(id, leadInput, actor) {
   const lead = sanitizeLeadRef(leadInput);
   if (!lead) throw new Error('Lead is required');
   const source = await resolveScanSourceRow(row);
+  const identity = await resolveLeadIdentity(lead);
   const aiRaw = await saveScanToLeadCaseDocuments(source, lead, actor);
+  const referenceNumber = referenceFromScanRow(source) || referenceFromScanRow(row);
+  const savedReference = await saveReferenceNumberToLead(identity, referenceNumber);
+  if (savedReference) {
+    aiRaw.referenceNumber = savedReference;
+    aiRaw.eligibilitySection = eligibilityFromScanRow(source) || eligibilityFromScanRow(row);
+  }
   aiRaw.assignedLead = lead;
   aiRaw.leadAssignedBy = 'user';
   aiRaw.leadMatchApplied = true;
@@ -1266,7 +1599,9 @@ async function assignLeadByItemId(id, leadInput, actor) {
     source,
     lead,
     aiRaw,
-    `Lead assigned: ${lead.leadNumber} — ${lead.name}`,
+    savedReference
+      ? `Lead assigned: ${lead.leadNumber} — ${lead.name} (Aktenzeichen ${savedReference})`
+      : `Lead assigned: ${lead.leadNumber} — ${lead.name}`,
   );
 }
 
@@ -1277,7 +1612,14 @@ async function approveByItemId(id, actor) {
   const aiRaw = asAiRaw(source);
   const lead = sanitizeLeadRef(aiRaw.assignedLead || aiRaw.suggestedLead);
   if (!lead) throw new Error('No AI lead match to approve');
+  const identity = await resolveLeadIdentity(lead);
   const savedRaw = await saveScanToLeadCaseDocuments(source, lead, actor);
+  const referenceNumber = referenceFromScanRow(source) || referenceFromScanRow(row);
+  const savedReference = await saveReferenceNumberToLead(identity, referenceNumber);
+  if (savedReference) {
+    savedRaw.referenceNumber = savedReference;
+    savedRaw.eligibilitySection = eligibilityFromScanRow(source) || eligibilityFromScanRow(row);
+  }
   savedRaw.assignedLead = lead;
   savedRaw.leadAssignedBy = savedRaw.leadAssignedBy === 'user' ? 'user' : 'ai';
   savedRaw.approvedAt = nowIso();
@@ -1286,7 +1628,9 @@ async function approveByItemId(id, actor) {
     source,
     lead,
     savedRaw,
-    `Approved AI lead match: ${lead.leadNumber} — ${lead.name}`,
+    savedReference
+      ? `Approved AI lead match: ${lead.leadNumber} — ${lead.name} (Aktenzeichen ${savedReference})`
+      : `Approved AI lead match: ${lead.leadNumber} — ${lead.name}`,
   );
 }
 
@@ -1377,6 +1721,10 @@ async function listQueueItems() {
       issue: row.issue || undefined,
       confidence: row.confidence == null ? 0 : Number(row.confidence),
       summary: row.summary || undefined,
+      referenceNumber: referenceFromScanRow(row) || undefined,
+      eligibilitySection: eligibilityFromScanRow(row) || undefined,
+      applicantNames: applicantNamesFromScanRow(row),
+      applicantStatuses: applicantStatusesFromScanRow(row),
       activity: asActivity(row.activity),
       storagePath: row.storage_path || null,
       contentType: row.content_type || 'application/pdf',
@@ -1408,11 +1756,21 @@ function applyDocumentToItem(item, row, splitCount = 0) {
     title: row.title || item.title,
     suggestedFilename: row.suggested_filename || item.suggestedFilename,
     filenameEditedByUser: asAiRaw(row).filenameEditedByUser === true ? true : undefined,
-    detectedPersonName: row.detected_person_name || item.detectedPersonName,
+    detectedPersonName:
+      firstDetectedPersonFromScanRow(row) ||
+      (isErmittlungsschreibenRow(row)
+        ? ''
+        : row.detected_person_name || item.detectedPersonName),
     detectedCountry: row.detected_country || item.detectedCountry,
     documentDate: row.document_date || item.documentDate,
     expiryDate: row.expiry_date || item.expiryDate,
     summary: row.summary || item.summary,
+    referenceNumber: referenceFromScanRow(row) || item.referenceNumber,
+    eligibilitySection: eligibilityFromScanRow(row) || item.eligibilitySection,
+    applicantNames: applicantNamesFromScanRow(row).length ? applicantNamesFromScanRow(row) : item.applicantNames,
+    applicantStatuses: applicantStatusesFromScanRow(row).length
+      ? applicantStatusesFromScanRow(row)
+      : item.applicantStatuses,
     confidence: row.confidence == null ? item.confidence : Number(row.confidence),
     status: row.status || item.status,
     classificationStatus: row.classification_status || item.classificationStatus,

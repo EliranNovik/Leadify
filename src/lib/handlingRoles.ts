@@ -230,6 +230,28 @@ export function isCitizenshipHandlerStageLead(lead: any): boolean {
   return categoryNamesFromLead(lead).some((name) => CITIZENSHIP_HANDLER_STAGE_CATEGORIES.has(name));
 }
 
+const AUSTRIAN_CITIZENSHIP_EXACT = new Set(['austrian citizenship', 'austria']);
+
+const GERMAN_CITIZENSHIP_EXACT = new Set(['german citizenship', 'germany']);
+
+/** German citizenship only — used by the simplified client portal dashboard. */
+export function isGermanCitizenshipLead(lead: any): boolean {
+  const names = categoryNamesFromLead(lead);
+  if (names.some((name) => name === 'german citizenship')) return true;
+  if (names.some((name) => AUSTRIAN_CITIZENSHIP_EXACT.has(name))) return false;
+  if (names.some((name) => name === 'germany')) return true;
+  return names.some((name) => /\bgerman/.test(name) && !/\baustria/.test(name));
+}
+
+/** Austrian citizenship only — used by the simplified client portal dashboard. */
+export function isAustrianCitizenshipLead(lead: any): boolean {
+  const names = categoryNamesFromLead(lead);
+  if (names.some((name) => name === 'austrian citizenship')) return true;
+  if (names.some((name) => GERMAN_CITIZENSHIP_EXACT.has(name))) return false;
+  if (names.some((name) => name === 'austria')) return true;
+  return names.some((name) => /\baustria/.test(name) && !/\bgerman/.test(name));
+}
+
 /** Stage stored for this active worker. The case handler has none, except on citizenship leads, where it takes stage 1. */
 export function handlingStageIdForActiveType(
   activeType: number | null | undefined,

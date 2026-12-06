@@ -93,9 +93,9 @@ function ColoredBadge({
   );
 }
 
-function MeetingStatusBadge({ status }: { status: string }) {
+function MeetingStatusBadge({ status }: { status: string | null | undefined }) {
   const { t } = useTranslation();
-  const normalized = status.toLowerCase();
+  const normalized = String(status ?? '').toLowerCase();
   if (normalized === 'completed') {
     return <ColoredBadge className="bg-emerald-500/15 text-emerald-800">{t('common.status.completed')}</ColoredBadge>;
   }

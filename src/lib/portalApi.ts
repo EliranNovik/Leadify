@@ -240,6 +240,184 @@ export async function portalGetCaseSummary() {
   } | null;
 }
 
+export type PortalGermanDashboardStage = {
+  slug: string;
+  sort_order: number;
+  label_en: string;
+  label_he: string;
+  optional: boolean;
+};
+
+export type PortalGermanDashboard = {
+  is_german: boolean;
+  family_name?: string | null;
+  file_number?: string | null;
+  applicant_count?: number | null;
+  aktenzeichen?: string | null;
+  section?: string | null;
+  current_stage_slug?: string | null;
+  criminal_record_applicable?: boolean;
+  stages?: PortalGermanDashboardStage[];
+};
+
+export async function portalGetGermanDashboard(): Promise<PortalGermanDashboard | null> {
+  const { data, error } = await supabase.rpc('portal_get_german_dashboard', {
+    p_token: tokenOrThrow(),
+  });
+  if (error) throw error;
+  if (data == null) return null;
+  if (typeof data === 'string') {
+    try {
+      return JSON.parse(data) as PortalGermanDashboard;
+    } catch {
+      return null;
+    }
+  }
+  return data as PortalGermanDashboard;
+}
+
+export type PortalAustrianDashboardStage = PortalGermanDashboardStage;
+
+export type PortalAustrianDashboard = {
+  is_austrian: boolean;
+  family_name?: string | null;
+  file_number?: string | null;
+  applicant_count?: number | null;
+  aktenzeichen?: string | null;
+  current_stage_slug?: string | null;
+  criminal_record_applicable?: boolean;
+  stages?: PortalAustrianDashboardStage[];
+};
+
+export type PortalExpertNote = {
+  id?: string;
+  content?: string;
+  timestamp?: string;
+  edited_by?: string;
+  edited_at?: string;
+};
+
+export type PortalExpertDocument = {
+  id: string;
+  file_name: string;
+  storage_path: string | null;
+  mime_type?: string | null;
+  file_size?: number | null;
+  created_at?: string | null;
+  uploaded_by?: string | null;
+  classification_slug?: string | null;
+  classification_label?: string | null;
+};
+
+export type PortalExpert = {
+  expert_name?: string | null;
+  expert_name_he?: string | null;
+  expert_photo_url?: string | null;
+  section_eligibility?: string | null;
+  eligibility_status?: string | null;
+  expert_notes?: PortalExpertNote[] | string | null;
+  expert_opinion?: string | null;
+  documents?: PortalExpertDocument[];
+};
+
+export async function portalGetExpert(): Promise<PortalExpert | null> {
+  const { data, error } = await supabase.rpc('portal_get_expert', {
+    p_token: tokenOrThrow(),
+  });
+  if (error) {
+    const code = String(error.code || '');
+    const message = String(error.message || '').toLowerCase();
+    if (
+      code === '42883' ||
+      code === 'PGRST202' ||
+      code === 'PGRST204' ||
+      message.includes('could not find the function') ||
+      message.includes('does not exist')
+    ) {
+      return null;
+    }
+    throw error;
+  }
+  if (data == null) return null;
+  if (typeof data === 'string') {
+    try {
+      return JSON.parse(data) as PortalExpert;
+    } catch {
+      return null;
+    }
+  }
+  return data as PortalExpert;
+}
+
+export async function portalGetAustrianDashboard(): Promise<PortalAustrianDashboard | null> {
+  const { data, error } = await supabase.rpc('portal_get_austrian_dashboard', {
+    p_token: tokenOrThrow(),
+  });
+  if (error) throw error;
+  if (data == null) return null;
+  if (typeof data === 'string') {
+    try {
+      return JSON.parse(data) as PortalAustrianDashboard;
+    } catch {
+      return null;
+    }
+  }
+  return data as PortalAustrianDashboard;
+}
+
+/** True only when the browser has a signed-in CRM employee (not a client portal login). */
+export async function portalStaffCanEdit(): Promise<boolean> {
+  try {
+    const { data, error } = await supabase.rpc('portal_staff_can_edit', {
+      p_token: tokenOrThrow(),
+    });
+    if (error) return false;
+    return data === true;
+  } catch {
+    return false;
+  }
+}
+
+export type PortalStaffCitizenshipFieldsResult = {
+  ok: boolean;
+  error?: string;
+  aktenzeichen?: string | null;
+  applicant_count?: number;
+};
+
+export async function portalStaffUpdateCitizenshipFields(args: {
+  aktenzeichen: string | null;
+  applicantCount: number;
+}): Promise<PortalStaffCitizenshipFieldsResult> {
+  const { data, error } = await supabase.rpc('portal_staff_update_citizenship_fields', {
+    p_token: tokenOrThrow(),
+    p_aktenzeichen: args.aktenzeichen,
+    p_applicant_count: args.applicantCount,
+  });
+  if (error) {
+    if (
+      error.code === '42883' ||
+      error.code === 'PGRST202' ||
+      String(error.message || '').includes('could not find the function')
+    ) {
+      return {
+        ok: false,
+        error: 'Run sql/2026-12-06_portal_staff_edit_citizenship_fields.sql in the Supabase SQL editor.',
+      };
+    }
+    return { ok: false, error: error.message };
+  }
+  if (data == null) return { ok: false, error: 'Save failed' };
+  if (typeof data === 'string') {
+    try {
+      return JSON.parse(data) as PortalStaffCitizenshipFieldsResult;
+    } catch {
+      return { ok: false, error: 'Save failed' };
+    }
+  }
+  return data as PortalStaffCitizenshipFieldsResult;
+}
+
 export async function portalGetSubEfforts() {
   const { data, error } = await supabase.rpc('portal_get_sub_efforts', {
     p_token: tokenOrThrow(),

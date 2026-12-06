@@ -4,16 +4,26 @@ import { useTranslation } from 'react-i18next';
 import PortalLayout from './PortalLayout';
 import { usePortalSession } from './usePortalSession';
 import PortalDashboardTab from './tabs/PortalDashboardTab';
+import PortalGermanDashboard from './tabs/PortalGermanDashboard';
+import PortalAustrianDashboard from './tabs/PortalAustrianDashboard';
 import PortalStagesTab from './tabs/PortalStagesTab';
 import PortalFinanceTab from './tabs/PortalFinanceTab';
 import PortalDocumentsTab from './tabs/PortalDocumentsTab';
 import PortalContactsTab from './tabs/PortalContactsTab';
 import PortalMeetingsTab from './tabs/PortalMeetingsTab';
+import PortalExpertTab from './tabs/PortalExpertTab';
 import PortalTabPageTurn from './components/PortalTabPageTurn';
 import { PortalTabDataProvider, usePortalTabData } from './context/PortalTabDataContext';
 import { PortalLoading } from './components/portalTheme';
 import { PortalI18nProvider } from './i18n/PortalI18nProvider';
 import type { PortalTabId } from './portalTabTypes';
+import {
+  portalGetAustrianDashboard,
+  portalGetGermanDashboard,
+  type PortalAustrianDashboard as PortalAustrianDashboardPayload,
+  type PortalGermanDashboard as PortalGermanDashboardPayload,
+} from '../../lib/portalApi';
+import { isAustrianCitizenshipLead, isGermanCitizenshipLead } from '../../lib/handlingRoles';
 
 export type { PortalTabId } from './portalTabTypes';
 
@@ -26,13 +36,23 @@ const TAB_IDS: PortalTabId[] = [
   'meetings',
 ];
 
+const CITIZENSHIP_TAB_IDS: PortalTabId[] = [
+  'summary',
+  'expert',
+  'documents',
+  'finance',
+  'contacts',
+  'meetings',
+];
+
 const NAV_LABEL_KEYS: Record<PortalTabId, string> = {
   summary: 'nav.dashboard',
   stages: 'nav.caseStatus',
-  finance: 'nav.finance',
+  expert: 'nav.expert',
+  finance: 'nav.payments',
   documents: 'nav.documents',
-  contacts: 'nav.myContacts',
-  meetings: 'nav.meetings',
+  contacts: 'nav.contacts',
+  meetings: 'nav.appointments',
 };
 
 const PortalCaseContent: React.FC<{
@@ -45,14 +65,44 @@ const PortalCaseContent: React.FC<{
   const [searchParams] = useSearchParams();
   const [activeTab, setActiveTab] = useState<PortalTabId>('summary');
   const [navAction, setNavAction] = useState<{ tab: PortalTabId; action: string } | null>(null);
+  const [germanDash, setGermanDash] = useState<PortalGermanDashboardPayload | null>(null);
+  const [austrianDash, setAustrianDash] = useState<PortalAustrianDashboardPayload | null>(null);
   const { data, initialLoading, refresh } = usePortalTabData();
   const contactProfileImageUrl = contact?.portal_profile_image_path
     ? data?.contactProfileSignedUrls?.[contact.portal_profile_image_path] ?? null
     : null;
 
+  const reloadCitizenshipDashboards = useCallback(() => {
+    Promise.all([
+      portalGetGermanDashboard().catch(() => null),
+      portalGetAustrianDashboard().catch(() => null),
+    ]).then(([germanRow, austrianRow]) => {
+      setGermanDash(germanRow);
+      setAustrianDash(austrianRow);
+    });
+  }, []);
+
+  useEffect(() => {
+    reloadCitizenshipDashboards();
+  }, [leadSummary?.lead_number, reloadCitizenshipDashboards]);
+
+  const categoryLead = {
+    category: data?.summary?.category,
+    main_category_name: data?.summary?.main_category_name,
+    category_name: data?.summary?.category,
+  };
+  const categoryGerman = isGermanCitizenshipLead(categoryLead);
+  const categoryAustrian = isAustrianCitizenshipLead(categoryLead);
+  const isGerman = germanDash?.is_german === true || (germanDash == null && categoryGerman && !categoryAustrian);
+  const isAustrian =
+    !isGerman &&
+    (austrianDash?.is_austrian === true || (austrianDash == null && categoryAustrian));
+  const isCitizenship = isGerman || isAustrian;
+  const tabIds = isCitizenship ? CITIZENSHIP_TAB_IDS : TAB_IDS;
+
   const navTabs = useMemo(
-    () => TAB_IDS.map((id) => ({ id, label: t(NAV_LABEL_KEYS[id]) })),
-    [t],
+    () => tabIds.map((id) => ({ id, label: t(NAV_LABEL_KEYS[id]) })),
+    [t, tabIds],
   );
 
   useEffect(() => {
@@ -61,6 +111,7 @@ const PortalCaseContent: React.FC<{
       tab === 'meetings'
       || tab === 'summary'
       || tab === 'stages'
+      || tab === 'expert'
       || tab === 'finance'
       || tab === 'documents'
       || tab === 'contacts'
@@ -68,6 +119,10 @@ const PortalCaseContent: React.FC<{
       setActiveTab(tab as PortalTabId);
     }
   }, [searchParams]);
+
+  useEffect(() => {
+    if (isCitizenship && activeTab === 'stages') setActiveTab('summary');
+  }, [activeTab, isCitizenship]);
 
   const goToMeetingsTab = useCallback(() => {
     setActiveTab('meetings');
@@ -81,6 +136,28 @@ const PortalCaseContent: React.FC<{
 
       switch (tab) {
         case 'summary':
+          if (isGerman) {
+            return (
+              <PortalGermanDashboard
+                payload={germanDash?.is_german ? germanDash : null}
+                leadSummary={leadSummary}
+                applicantFallback={data?.contacts?.contacts?.length ?? null}
+                loading={initialLoading && !data && !germanDash}
+                onCitizenshipFieldsSaved={reloadCitizenshipDashboards}
+              />
+            );
+          }
+          if (isAustrian) {
+            return (
+              <PortalAustrianDashboard
+                payload={austrianDash?.is_austrian ? austrianDash : null}
+                leadSummary={leadSummary}
+                applicantFallback={data?.contacts?.contacts?.length ?? null}
+                loading={initialLoading && !data && !austrianDash}
+                onCitizenshipFieldsSaved={reloadCitizenshipDashboards}
+              />
+            );
+          }
           return (
             <PortalDashboardTab
               sessionContact={contact}
@@ -91,6 +168,8 @@ const PortalCaseContent: React.FC<{
           );
         case 'stages':
           return <PortalStagesTab />;
+        case 'expert':
+          return <PortalExpertTab kind={isAustrian ? 'austrian' : 'german'} />;
         case 'finance':
           return data?.finances ? (
             <PortalFinanceTab
@@ -112,6 +191,7 @@ const PortalCaseContent: React.FC<{
               sessionContactId={contact?.id}
               navAction={navAction?.tab === 'contacts' ? navAction.action : null}
               onNavActionHandled={() => setNavAction(null)}
+              includeAssignedTeam={isCitizenship}
             />
           );
         case 'meetings':
@@ -130,12 +210,27 @@ const PortalCaseContent: React.FC<{
           return null;
       }
     },
-    [contact, data, goToMeetingsTab, initialLoading, navAction, refresh, refreshSession],
+    [
+      contact,
+      data,
+      austrianDash,
+      germanDash,
+      goToMeetingsTab,
+      initialLoading,
+      isAustrian,
+      isCitizenship,
+      isGerman,
+      leadSummary,
+      navAction,
+      refresh,
+      refreshSession,
+      reloadCitizenshipDashboards,
+    ],
   );
 
   const tabTurn = useMemo(
-    () => <PortalTabPageTurn activeTab={activeTab} tabOrder={TAB_IDS} renderTab={renderTab} />,
-    [activeTab, renderTab],
+    () => <PortalTabPageTurn activeTab={activeTab} tabOrder={tabIds} renderTab={renderTab} />,
+    [activeTab, renderTab, tabIds],
   );
 
   return (
@@ -155,6 +250,8 @@ const PortalCaseContent: React.FC<{
         setActiveTab(tabId as PortalTabId);
         setNavAction({ tab: tabId as PortalTabId, action: actionId });
       }}
+      hamburgerNav={isCitizenship}
+      flagStripe={isGerman ? 'german' : isAustrian ? 'austrian' : null}
     >
       {tabTurn}
     </PortalLayout>
