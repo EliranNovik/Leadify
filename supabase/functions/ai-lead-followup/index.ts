@@ -3,7 +3,11 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { corsHeaders } from '../_shared/cors.ts';
 import { supabase } from '../_shared/supabase-client.ts';
 import { OPENAI_CHAT_COMPLETIONS_URL, buildChatCompletionBody } from '../_shared/openaiModels.ts';
-import { renderCaseSheetsForAi, type CaseSheetAiCell } from '../_shared/caseSheetAiText.ts';
+import {
+  omitHiddenApplicantRowsFromAiSheets,
+  renderCaseSheetsForAi,
+  type CaseSheetAiCell,
+} from '../_shared/caseSheetAiText.ts';
 
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY');
 const CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -243,14 +247,28 @@ async function loadCaseSheetsBlock(ref: {
       bySheet.set(key, cells);
     }
 
+    let hiddenQuery = supabase
+      .from('portal_hidden_case_handling_applicants')
+      .select('applicant_key');
+    hiddenQuery = ref.isLegacy
+      ? hiddenQuery.eq('legacy_lead_id', ref.legacyId)
+      : hiddenQuery.eq('new_lead_id', ref.uuid);
+    const { data: hiddenRows } = await hiddenQuery;
+    const hiddenKeys = (hiddenRows ?? []).map((row: Record<string, unknown>) =>
+      String(row.applicant_key ?? ''),
+    );
+
     return renderCaseSheetsForAi(
-      sheetRows.map((row: Record<string, unknown>) => ({
-        name: String(row.name ?? 'Sheet'),
-        rtl: row.rtl === true,
-        columns: Array.isArray(row.columns) ? (row.columns as string[]) : undefined,
-        updatedAt: row.updated_at ? String(row.updated_at) : null,
-        cells: bySheet.get(String(row.id)) ?? [],
-      })),
+      omitHiddenApplicantRowsFromAiSheets(
+        sheetRows.map((row: Record<string, unknown>) => ({
+          name: String(row.name ?? 'Sheet'),
+          rtl: row.rtl === true,
+          columns: Array.isArray(row.columns) ? (row.columns as string[]) : undefined,
+          updatedAt: row.updated_at ? String(row.updated_at) : null,
+          cells: bySheet.get(String(row.id)) ?? [],
+        })),
+        hiddenKeys,
+      ),
     );
   } catch (error) {
     console.warn('[ai-lead-followup] could not read case handling sheets', error);
@@ -1161,7 +1179,7 @@ serve(async (req) => {
       'The summary must explain THIS client\'s situation: who they are, what they want, eligibility/family/documents, and what was actually said in facts, meeting notes, WhatsApp, and email. ' +
       'Do NOT write a generic recap of last communication channel, stage, and balance — those are shown separately in the UI. Mention them only if they change the follow-up decision. ' +
       'If a source is empty, skip it; do not pad the summary with "no WhatsApp" / "stage is X" / "balance is Y". ' +
-      'When a CASE HANDLING SHEETS block is present, follow its HOW TO READ THEM notes: those are the case manager\'s own tabs, mostly one row per document per contact, where a V means the document was received and an empty cell means it is still missing. Use them to say which documents are outstanding and to ground nextAction — waiting on an archive is a different follow-up from nobody having ordered anything. Never invent a row or a status. ' +
+      'When a CASE HANDLING SHEETS block is present, follow its HOW TO READ THEM notes: those are the case manager\'s own tabs, mostly one row per document per contact, where a V means the document was received and an empty cell means it is still missing. Use them to say which documents are outstanding and to ground nextAction — waiting on an archive is a different follow-up from nobody having ordered anything. Never invent a row or a status. Applicants omitted from the sheets were hidden because they belong to another lead — ignore them for THIS file. ' +
       (!ref.isLegacy
         ? 'This is a NEW lead. Add one short sentence naming the lead source (the source name, never the numeric id) and how many days have passed without contact (daysWithoutContact). Put that sentence at the end, not as the whole summary. '
         : '') +

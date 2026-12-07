@@ -22,5 +22,6 @@ test('Hebrew asks pick the Hebrew table locale', () => {
   assert.equal(caseHandlingTableLabels('he').document, 'מסמך');
   assert.equal(caseHandlingStatusLabelLocalized('outstanding', 'he'), 'ממתין');
   assert.equal(localizeCaseHandlingDocument('תעודת לידה', 'he'), 'תעודת לידה');
+  assert.equal(localizeCaseHandlingDocument('Birth certificate', 'he'), 'תעודת לידה');
   assert.equal(localizeCaseHandlingDetail('התקבל', 'he'), 'התקבל');
 });

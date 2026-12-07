@@ -12,6 +12,7 @@ import PortalDocumentsTab from './tabs/PortalDocumentsTab';
 import PortalContactsTab from './tabs/PortalContactsTab';
 import PortalMeetingsTab from './tabs/PortalMeetingsTab';
 import PortalExpertTab from './tabs/PortalExpertTab';
+import PortalApplicantsPage from './tabs/PortalApplicantsPage';
 import PortalTabPageTurn from './components/PortalTabPageTurn';
 import { PortalTabDataProvider, usePortalTabData } from './context/PortalTabDataContext';
 import { PortalLoading } from './components/portalTheme';
@@ -38,6 +39,7 @@ const TAB_IDS: PortalTabId[] = [
 
 const CITIZENSHIP_TAB_IDS: PortalTabId[] = [
   'summary',
+  'applicants',
   'expert',
   'documents',
   'finance',
@@ -47,6 +49,7 @@ const CITIZENSHIP_TAB_IDS: PortalTabId[] = [
 
 const NAV_LABEL_KEYS: Record<PortalTabId, string> = {
   summary: 'nav.dashboard',
+  applicants: 'nav.applicants',
   stages: 'nav.caseStatus',
   expert: 'nav.expert',
   finance: 'nav.payments',
@@ -67,6 +70,7 @@ const PortalCaseContent: React.FC<{
   const [navAction, setNavAction] = useState<{ tab: PortalTabId; action: string } | null>(null);
   const [germanDash, setGermanDash] = useState<PortalGermanDashboardPayload | null>(null);
   const [austrianDash, setAustrianDash] = useState<PortalAustrianDashboardPayload | null>(null);
+  const [citizenshipDashLoaded, setCitizenshipDashLoaded] = useState(false);
   const { data, initialLoading, refresh } = usePortalTabData();
   const contactProfileImageUrl = contact?.portal_profile_image_path
     ? data?.contactProfileSignedUrls?.[contact.portal_profile_image_path] ?? null
@@ -79,6 +83,7 @@ const PortalCaseContent: React.FC<{
     ]).then(([germanRow, austrianRow]) => {
       setGermanDash(germanRow);
       setAustrianDash(austrianRow);
+      setCitizenshipDashLoaded(true);
     });
   }, []);
 
@@ -110,6 +115,7 @@ const PortalCaseContent: React.FC<{
     if (
       tab === 'meetings'
       || tab === 'summary'
+      || tab === 'applicants'
       || tab === 'stages'
       || tab === 'expert'
       || tab === 'finance'
@@ -121,11 +127,16 @@ const PortalCaseContent: React.FC<{
   }, [searchParams]);
 
   useEffect(() => {
+    if (!isCitizenship && activeTab === 'applicants') setActiveTab('summary');
     if (isCitizenship && activeTab === 'stages') setActiveTab('summary');
   }, [activeTab, isCitizenship]);
 
   const goToMeetingsTab = useCallback(() => {
     setActiveTab('meetings');
+  }, []);
+
+  const openApplicantsPage = useCallback(() => {
+    setActiveTab('applicants');
   }, []);
 
   const renderTab = useCallback(
@@ -144,6 +155,7 @@ const PortalCaseContent: React.FC<{
                 applicantFallback={data?.contacts?.contacts?.length ?? null}
                 loading={initialLoading && !data && !germanDash}
                 onCitizenshipFieldsSaved={reloadCitizenshipDashboards}
+                onOpenApplicants={openApplicantsPage}
               />
             );
           }
@@ -155,6 +167,7 @@ const PortalCaseContent: React.FC<{
                 applicantFallback={data?.contacts?.contacts?.length ?? null}
                 loading={initialLoading && !data && !austrianDash}
                 onCitizenshipFieldsSaved={reloadCitizenshipDashboards}
+                onOpenApplicants={openApplicantsPage}
               />
             );
           }
@@ -168,6 +181,19 @@ const PortalCaseContent: React.FC<{
           );
         case 'stages':
           return <PortalStagesTab />;
+        case 'applicants':
+          return (
+            <PortalApplicantsPage
+              onBack={() => setActiveTab('summary')}
+              kind={isAustrian ? 'austrian' : 'german'}
+              currentStageSlug={
+                isAustrian
+                  ? austrianDash?.current_stage_slug
+                  : germanDash?.current_stage_slug
+              }
+              stageLoaded={citizenshipDashLoaded}
+            />
+          );
         case 'expert':
           return <PortalExpertTab kind={isAustrian ? 'austrian' : 'german'} />;
         case 'finance':
@@ -214,6 +240,7 @@ const PortalCaseContent: React.FC<{
       contact,
       data,
       austrianDash,
+      citizenshipDashLoaded,
       germanDash,
       goToMeetingsTab,
       initialLoading,
@@ -222,6 +249,7 @@ const PortalCaseContent: React.FC<{
       isGerman,
       leadSummary,
       navAction,
+      openApplicantsPage,
       refresh,
       refreshSession,
       reloadCitizenshipDashboards,

@@ -35,6 +35,7 @@ import {
 import { EXPENSE_TYPE_CODE_MARKETING } from './expenseTypes';
 import { resolveEmployeePhotoUrl } from './employeePhotoUrl';
 import { parseSuperuserFlag } from './userRole';
+import { insertWithNextNumericId } from './employeeUserLink';
 
 /** Marketing management lives in firm_management_costs but displays as Marketing. */
 export function isMarketingManagementFinanceRow(row: {
@@ -2392,6 +2393,44 @@ export async function findMarketingChannelMonthExpense(channelId: string, expens
     : null;
 }
 
+/**
+ * Admin media rows use explicit MAX(id)+1, which leaves the identity sequence
+ * behind. Finance inserts that rely on GENERATED identity then collide on
+ * pk_source_media_expense. Allocate the next id the same way as Admin.
+ */
+async function insertSourceMediaExpenseRow(
+  payload: Record<string, unknown>,
+): Promise<{ id: string | number }> {
+  const tryInsert = async (row: Record<string, unknown>) => {
+    try {
+      return await insertWithNextNumericId('source_media_expense', row);
+    } catch (error: any) {
+      if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
+        const stripped = { ...row };
+        delete stripped.paid;
+        delete stripped.paid_at;
+        delete stripped.payment_method;
+        return insertWithNextNumericId('source_media_expense', stripped);
+      }
+      throw error;
+    }
+  };
+  try {
+    const data = await tryInsert(payload);
+    if (data?.id == null) throw new Error('Failed to create media expense');
+    return data;
+  } catch (error: any) {
+    const msg = String(error?.message || '');
+    if (error?.code === '23505' && /channel_month/i.test(msg)) {
+      throw new Error('This channel already has a media expense for that month');
+    }
+    if (error?.code === '23505' && /lead_source_month/i.test(msg)) {
+      throw new Error('This source already has a media expense for that month');
+    }
+    throw error;
+  }
+}
+
 export async function createMarketingFinanceExpense(input: CreateMarketingFinanceExpenseInput) {
   await assertCanManageRestrictedFinanceExpenses('add marketing expenses');
   const expense_month = monthStart(input.expenseMonth);
@@ -2464,7 +2503,7 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
     return { destinationId: String(existing.id), entryId, updated: true, needsConfirm: false };
   }
 
-  let insertPayload: Record<string, unknown> = {
+  const insertPayload: Record<string, unknown> = {
     lead_source_id: leadSourceId,
     channel_id: channelId,
     expense_month,
@@ -2473,22 +2512,7 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
     created_by: createdBy,
     ...paidFields,
   };
-  let { data, error } = await supabase
-    .from('source_media_expense')
-    .insert(insertPayload)
-    .select('id')
-    .single();
-  if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
-    delete insertPayload.paid;
-    delete insertPayload.paid_at;
-    delete insertPayload.payment_method;
-    ({ data, error } = await supabase
-      .from('source_media_expense')
-      .insert(insertPayload)
-      .select('id')
-      .single());
-  }
-  if (error) throw error;
+  const data = await insertSourceMediaExpenseRow(insertPayload);
   const entryId = await upsertRegistry({
     kind: 'marketing',
     destinationId: data.id,
@@ -3846,7 +3870,7 @@ export async function retargetMarketingFinanceExpense(input: {
         throw new Error('This source already has a media expense for that month');
       }
     }
-    let insertPayload: Record<string, unknown> = {
+    const insertPayload: Record<string, unknown> = {
       lead_source_id: leadSourceId,
       channel_id: channelId,
       expense_month,
@@ -3857,23 +3881,7 @@ export async function retargetMarketingFinanceExpense(input: {
       paid_at: paidAt,
       payment_method: paymentMethod,
     };
-    let { data, error } = await supabase
-      .from('source_media_expense')
-      .insert(insertPayload)
-      .select('id')
-      .single();
-    if (error && /paid|payment_method|paid_at|schema cache|column/i.test(error.message || '')) {
-      delete insertPayload.paid;
-      delete insertPayload.paid_at;
-      delete insertPayload.payment_method;
-      ({ data, error } = await supabase
-        .from('source_media_expense')
-        .insert(insertPayload)
-        .select('id')
-        .single());
-    }
-    if (error) throw error;
-    if (!data) throw new Error('Failed to create media expense');
+    const data = await insertSourceMediaExpenseRow(insertPayload);
     newDestinationTable = 'source_media_expense';
     newDestinationId = String(data.id);
     categoryLabel = channelId ? 'Media expense' : 'Source media';

@@ -372,18 +372,28 @@ function compactReferenceQuery(raw: string): string {
     .replace(/[^A-ZÄÖÜ0-9]/g, "");
 }
 
-/** TSIITF-202406140192-E15 and partials like TSIITF-2024 or TSIITF202406140192E15. */
+/** Digit core of an Aktenzeichen, e.g. 202507240145 from TSI19-202507240145-E15. */
+function looksLikeAktenzeichenCoreQuery(raw: string): boolean {
+  const compact = compactReferenceQuery(raw);
+  return /^\d{8,14}$/.test(compact) && /^(19|20)/.test(compact);
+}
+
+/** TSIITF-202406140192-E15, partials, and the numeric core typed alone. */
 export function looksLikeAktenzeichenQuery(raw: string): boolean {
   const t = String(raw || "").trim();
   if (t.length < 4) return false;
   const compact = compactReferenceQuery(t);
   if (compact.length < 4) return false;
+  if (looksLikeAktenzeichenCoreQuery(t)) return true;
   if (/^[A-ZÄÖÜ]{3,}\d{4,}/.test(compact)) return true;
-  return /[A-ZÄÖÜ]{3,}/i.test(t) && /\d{2,}/.test(t) && /[-–_]/.test(t);
+  if (/[A-ZÄÖÜ]{3,}/i.test(t) && /\d{2,}/.test(t) && /[-–_/]/.test(t)) return true;
+  return /[A-ZÄÖÜ]{3,}/.test(compact) && compact.length >= 10 && /\d{6,}/.test(compact);
 }
 
 function aktenzeichenIlikePattern(raw: string): string {
-  const parts = compactReferenceQuery(raw).match(/[A-ZÄÖÜ]+|\d+/g) || [];
+  const compact = compactReferenceQuery(raw);
+  // Keep suffixes like E15 together. Splitting to %E% sequential-scans the huge legacy table.
+  const parts = compact.match(/[A-ZÄÖÜ]+[0-9]{0,4}|[0-9]+/g) || [];
   if (!parts.length) return "";
   return `%${parts.join("%")}%`;
 }
@@ -1594,6 +1604,70 @@ function markFuzzy(intent: SearchIntent, r: CombinedLead): boolean {
 // Main Search (public)
 // -----------------------------------------------------
 
+function annotateReferenceMatches(rows: CombinedLead[]): CombinedLead[] {
+  for (const row of rows) {
+    const aktenzeichen = String(row.reference_number || "").trim();
+    if (!aktenzeichen) continue;
+    row.searchMatchHint = `Aktenzeichen: ${aktenzeichen}`;
+    row.searchMatchKind = "lead";
+  }
+  return rows;
+}
+
+async function searchLeadsByReferenceNumberRpc(
+  raw: string,
+  opts: ResolvedSearchOptions,
+): Promise<CombinedLead[] | null> {
+  const { data, error } = await withTimeout(
+    supabase.rpc("search_leads_by_reference", {
+      p_query: raw,
+      p_limit: opts.limit,
+    }),
+    Math.max(opts.timeoutMs, 4000),
+    "reference rpc search timeout",
+    opts.signal,
+  ).catch(() => ({ data: null, error: { message: "timeout" } }));
+
+  if (error) {
+    const message = String((error as { message?: string }).message || "").toLowerCase();
+    const code = String((error as { code?: string }).code || "");
+    if (
+      code === "42883" ||
+      code === "PGRST202" ||
+      message.includes("could not find the function") ||
+      message.includes("does not exist") ||
+      message.includes("timeout")
+    ) {
+      return null;
+    }
+    return [];
+  }
+
+  let rows: any[] = [];
+  if (Array.isArray(data)) rows = data;
+  else if (typeof data === "string") {
+    try {
+      const parsed = JSON.parse(data);
+      rows = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  } else if (data && typeof data === "object") {
+    return [];
+  }
+
+  return annotateReferenceMatches(
+    rows.map((row: any) => {
+      const mapped =
+        row?.lead_type === "legacy" ? mapLegacyLeadRow(row) : mapNewLeadRow(row);
+      if (row?.reference_number != null) {
+        mapped.reference_number = String(row.reference_number).trim();
+      }
+      return mapped;
+    }),
+  );
+}
+
 async function searchLeadsByReferenceNumber(
   raw: string,
   opts: ResolvedSearchOptions,
@@ -1601,6 +1675,10 @@ async function searchLeadsByReferenceNumber(
   const pattern = aktenzeichenIlikePattern(raw);
   if (!pattern) return [];
 
+  const rpcRows = await searchLeadsByReferenceNumberRpc(raw, opts);
+  if (rpcRows != null) return rpcRows;
+
+  const timeoutMs = Math.max(opts.timeoutMs, 4000);
   const empty = { data: [] as any[] };
   const [newRes, legacyRes] = await Promise.all([
     withTimeout(
@@ -1612,7 +1690,7 @@ async function searchLeadsByReferenceNumber(
           .limit(opts.limit),
         opts.signal,
       ),
-      opts.timeoutMs,
+      timeoutMs,
       "reference new leads search timeout",
       opts.signal,
     ).catch(() => empty),
@@ -1625,24 +1703,16 @@ async function searchLeadsByReferenceNumber(
           .limit(opts.limit),
         opts.signal,
       ),
-      opts.timeoutMs,
+      timeoutMs,
       "reference legacy leads search timeout",
       opts.signal,
     ).catch(() => empty),
   ]);
 
-  const mapped = [
+  return annotateReferenceMatches([
     ...((newRes as { data?: any[] }).data || []).map(mapNewLeadRow),
     ...((legacyRes as { data?: any[] }).data || []).map(mapLegacyLeadRow),
-  ];
-
-  for (const row of mapped) {
-    const aktenzeichen = String(row.reference_number || "").trim();
-    if (!aktenzeichen) continue;
-    row.searchMatchHint = `Aktenzeichen: ${aktenzeichen}`;
-    row.searchMatchKind = "lead";
-  }
-  return mapped;
+  ]);
 }
 
 export async function searchLeads(query: string, options: SearchOptions = {}): Promise<CombinedLead[]> {

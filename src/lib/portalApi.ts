@@ -349,6 +349,102 @@ export async function portalGetExpert(): Promise<PortalExpert | null> {
   return data as PortalExpert;
 }
 
+export type PortalCaseHandlingSheet = {
+  id?: string;
+  name?: string;
+  columns?: string[] | null;
+  rtl?: boolean;
+  cells?: Array<{ rowIndex: number; colIndex: number; value: string }>;
+};
+
+export type PortalCaseHandlingSheetsResult = {
+  ok: boolean;
+  sheets: PortalCaseHandlingSheet[];
+  hiddenKeys: string[];
+  error?: string;
+};
+
+function parseRpcJson<T>(data: unknown): T | null {
+  if (data == null) return null;
+  if (typeof data === 'string') {
+    try {
+      return JSON.parse(data) as T;
+    } catch {
+      return null;
+    }
+  }
+  return data as T;
+}
+
+export async function portalGetCaseHandlingSheets(): Promise<PortalCaseHandlingSheetsResult> {
+  const { data, error } = await supabase.rpc('portal_get_case_handling_sheets', {
+    p_token: tokenOrThrow(),
+  });
+  if (error) {
+    const code = String(error.code || '');
+    const message = String(error.message || '').toLowerCase();
+    if (
+      code === '42883' ||
+      code === 'PGRST202' ||
+      message.includes('could not find the function') ||
+      message.includes('does not exist')
+    ) {
+      return { ok: false, sheets: [], hiddenKeys: [], error: 'missing_rpc' };
+    }
+    throw error;
+  }
+  const parsed = parseRpcJson<PortalCaseHandlingSheetsResult & { hidden_keys?: string[] }>(data);
+  if (!parsed || parsed.ok === false) {
+    return {
+      ok: false,
+      sheets: parsed?.sheets || [],
+      hiddenKeys: [],
+      error: parsed?.error || 'unavailable',
+    };
+  }
+  const sheets = Array.isArray(parsed.sheets) ? parsed.sheets : [];
+  const hiddenKeys = Array.isArray(parsed.hidden_keys)
+    ? parsed.hidden_keys.map((key) => String(key || '').trim()).filter(Boolean)
+    : Array.isArray(parsed.hiddenKeys)
+      ? parsed.hiddenKeys.map((key) => String(key || '').trim()).filter(Boolean)
+      : [];
+  return { ok: true, sheets, hiddenKeys };
+}
+
+export type PortalStaffHideApplicantResult = {
+  ok: boolean;
+  hidden?: boolean;
+  applicant_key?: string;
+  error?: string;
+};
+
+export async function portalStaffSetCaseHandlingApplicantHidden(args: {
+  applicantKey: string;
+  hidden: boolean;
+}): Promise<PortalStaffHideApplicantResult> {
+  const { data, error } = await supabase.rpc('portal_staff_set_case_handling_applicant_hidden', {
+    p_token: tokenOrThrow(),
+    p_applicant_key: args.applicantKey,
+    p_hidden: args.hidden,
+  });
+  if (error) {
+    if (
+      error.code === '42883' ||
+      error.code === 'PGRST202' ||
+      String(error.message || '').includes('could not find the function')
+    ) {
+      return {
+        ok: false,
+        error: 'Run sql/2026-12-07_portal_case_handling_applicants.sql in the Supabase SQL editor.',
+      };
+    }
+    return { ok: false, error: error.message };
+  }
+  const parsed = parseRpcJson<PortalStaffHideApplicantResult>(data);
+  if (!parsed) return { ok: false, error: 'Save failed' };
+  return parsed;
+}
+
 export async function portalGetAustrianDashboard(): Promise<PortalAustrianDashboard | null> {
   const { data, error } = await supabase.rpc('portal_get_austrian_dashboard', {
     p_token: tokenOrThrow(),

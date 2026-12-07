@@ -8,6 +8,7 @@ import {
   CASE_SHEET_AI_MAX_CHARS,
   CASE_SHEET_AI_MAX_COLUMNS,
   CASE_SHEET_AI_MAX_ROWS,
+  omitHiddenApplicantRowsFromAiSheets,
   renderCaseSheetsForAi,
   type CaseSheetAiCell,
 } from './caseSheetAiText';
@@ -38,6 +39,7 @@ test('the notes explain the conventions a handler actually uses', () => {
   assert.match(CASE_SHEET_AI_LEGEND, /empty cell means it has NOT been done/);
   assert.match(CASE_SHEET_AI_LEGEND, /day\/month\/year/);
   assert.match(CASE_SHEET_AI_LEGEND, /never invent a row, a date or a status/);
+  assert.match(CASE_SHEET_AI_LEGEND, /belong to another lead/);
 });
 
 test('a case with no sheets carries no reading notes either', () => {
@@ -304,4 +306,24 @@ test('a cell with a broken row or column reference is skipped, not guessed at', 
   assert.match(text, /kept/);
   assert.equal(text.includes('dropped'), false);
   assert.match(text, /1 rows with content/);
+});
+
+test('hidden applicant rows are omitted from the AI sheet text', () => {
+  const sheets = omitHiddenApplicantRowsFromAiSheets(
+    [
+      {
+        name: 'Documents',
+        cells: [
+          ...row(0, ['שם בלועזית', 'תעודת לידה']),
+          ...row(1, ['Tom Yamin Kaplan', 'V']),
+          ...row(2, ['RONA TRON', '']),
+        ],
+      },
+    ],
+    ['tom yamin kaplan'],
+  );
+  const text = renderCaseSheetsForAi(sheets);
+
+  assert.equal(text.includes('Tom Yamin Kaplan'), false);
+  assert.match(text, /RONA TRON/);
 });

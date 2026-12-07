@@ -13,6 +13,7 @@ import {
 import { PORTAL_DASHBOARD_CONTAINER, PortalLoading } from '../components/portalTheme';
 import PortalTitleFlagWatermark from '../components/PortalTitleFlagWatermark';
 import PortalStaffEditableTile from '../components/PortalStaffEditableTile';
+import PortalApplicantsStatusTile from '../components/PortalApplicantsStatusTile';
 import PortalStaffProgressStages from '../components/PortalStaffProgressStages';
 import { usePortalCitizenshipStaffEdit } from '../usePortalCitizenshipStaffEdit';
 import { usePortalStaffProgressSave } from '../usePortalStaffProgressSave';
@@ -23,6 +24,7 @@ type Props = {
   applicantFallback?: number | null;
   loading?: boolean;
   onCitizenshipFieldsSaved?: () => void;
+  onOpenApplicants?: () => void;
 };
 
 function stageLabel(stage: AustrianPortalStageDef, locale: string): string {
@@ -40,6 +42,7 @@ const PortalAustrianDashboard: React.FC<Props> = ({
   applicantFallback,
   loading = false,
   onCitizenshipFieldsSaved,
+  onOpenApplicants,
 }) => {
   const { t, i18n } = useTranslation();
   const locale = i18n.language || 'en';
@@ -113,13 +116,12 @@ const PortalAustrianDashboard: React.FC<Props> = ({
           label={t('austrianDashboard.fileNumber')}
           value={fileNumber}
         />
-        <PortalStaffEditableTile
+        <PortalApplicantsStatusTile
           label={t('austrianDashboard.applicants')}
-          value={String(applicantCount)}
+          applicantCount={applicantCount}
           canEdit={canEdit}
-          inputType="number"
-          editValue={String(applicantCount)}
-          onSave={saveApplicants}
+          onSaveApplicants={saveApplicants}
+          onOpen={onOpenApplicants}
         />
         <PortalStaffEditableTile
           label={t('austrianDashboard.aktenzeichen')}

@@ -56,7 +56,7 @@ type AiDocument = {
   referenceNumber: string | null;
   eligibilitySection: string | null;
   applicantNames: string[] | null;
-  applicantStatuses: { name: string; status: string }[] | null;
+  applicantStatuses: { name: string; status: string; referenceNumber?: string }[] | null;
   addresseeName: string | null;
 };
 
@@ -127,14 +127,19 @@ function isPdfMime(mime: string, fileName: string) {
 }
 
 function safeFileName(name: string, fallback = 'Document.pdf') {
-  const trimmed = String(name || '')
+  const raw = String(name || '').trim();
+  const extMatch = raw.match(/(\.[A-Za-z0-9]{2,8})$/);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf';
+  const stem = (extMatch ? raw.slice(0, -extMatch[1].length) : raw)
     .replace(/[^\w.\-() ]+/g, '_')
     .replace(/\s+/g, '_')
     .replace(/_+/g, '_')
     .replace(/^_+|_+$/g, '')
-    .slice(0, 160);
-  const base = trimmed || fallback;
-  return /\.pdf$/i.test(base) ? base : `${base}.pdf`;
+    .slice(0, 80);
+  const base = stem || 'scan';
+  const allowedExt = /\.(pdf|png|jpe?g|gif|webp|tif{1,2}|heic)$/i.test(ext) ? ext : '.pdf';
+  if (/^\.pdf$/i.test(base)) return fallback;
+  return /\.[A-Za-z0-9]{2,8}$/.test(base) ? base : `${base}${allowedExt}`;
 }
 
 function matchHebrewDocumentType(raw: string): AllowedType | null {
@@ -153,24 +158,96 @@ function matchHebrewDocumentType(raw: string): AllowedType | null {
 }
 
 const AKTE_RE =
-  /(?<![A-Z0-9])([A-ZÄÖÜ]{3,})\s*[-–_]?\s*(\d{8,})\s*[-–_]?\s*E\s*[-–_]?\s*(15|116)(?![A-Z0-9])/gi;
+  /(?<![A-Z0-9])(TSI[A-ZÄÖÜ]{0,6}[0-9]{0,4})\s*[-–_]?\s*((?:19|20)(?:[\s-]*\d){6,})\s*[-–_]?\s*(?:E\s*[-–_]?\s*(15|116)|([A-ZÄÖÜ]))(?![A-Z0-9])/gi;
+const AKTE_COMPACT_RE =
+  /(TSI[A-ZÄÖÜ]{0,6}[0-9]{0,4})((?:19|20)\d{6,12})(?:E(15|116)|([A-ZÄÖÜ]))/g;
+const BVA_PREFIX_RE = /^TSI[A-ZÄÖÜ]{0,6}[0-9]{0,4}$/;
 
-function extractAktenzeichen(...texts: Array<string | null | undefined>): string | null {
-  const blob = texts.filter(Boolean).join('\n');
-  if (!blob.trim()) return null;
-  const counts = new Map<string, number>();
-  const re = new RegExp(AKTE_RE.source, 'gi');
+const GERMAN_APPLICATION_FORM_PATTERNS = [
+  /antragsformular/i,
+  /\beinwilligungserkl[äa]rung\b/i,
+  /durchf[üu]hrung\s+von\s+staatsangeh[öo]rigkeitsverfahren/i,
+  /e-?mail[- ]kommunikation\s+mit\s+dem\s+(bundesverwaltungsamt|\bbva\b)/i,
+  /\bantrag\b[\s\S]{0,80}(einb[üu]rgerung|staatsangeh[öo]rigkeit)/i,
+  /(einb[üu]rgerungsantrag|einb[üu]rgerungsbegehren)/i,
+  /fragebogen[\s\S]{0,80}staatsangeh[öo]rigkeit/i,
+  /an\s+das\s+bundesverwaltungsamt[\s\S]{0,500}(einwilligung|antragsformular|\bantrag\b|formular|dsgvo)/i,
+];
+
+const AUSTRIAN_APPLICATION_FORM_PATTERNS = [
+  /\bantrag\b[\s\S]{0,80}staatsb[üu]rgerschaft/i,
+  /(anzeige|stbg)[\s\S]{0,40}\b58c\b|\b58c\b[\s\S]{0,60}(anzeige|stbg|staatsb[üu]rgerschaft)/i,
+];
+
+const ENGLISH_APPLICATION_FORM_PATTERNS = [
+  /application\s+(form\s+)?for[\s\S]{0,60}(citizenship|naturalisation|naturalization|nationality)/i,
+  /(citizenship|naturalisation|naturalization|nationality)\s+application(\s+form)?/i,
+];
+
+function compactAktenzeichenValue(value: string): string {
+  return String(value || '').toUpperCase().replace(/[^A-ZÄÖÜ0-9]/g, '');
+}
+
+function suffixFromMatch(section?: string, letter?: string): string {
+  return String(section || letter || '');
+}
+
+function normalizeAkte(prefix: string, digits: string, section: string): string | null {
+  const head = String(prefix || '')
+    .toUpperCase()
+    .replace(/[^A-ZÄÖÜ0-9]/g, '')
+    .replace(/I9$/, '19');
+  const nums = String(digits || '').replace(/\D/g, '');
+  if (!BVA_PREFIX_RE.test(head) || nums.length < 8) return null;
+  const rawSec = String(section || '').toUpperCase().replace(/[^A-ZÄÖÜ0-9]/g, '');
+  if (rawSec === '15' || rawSec === 'E15') return `${head}-${nums}-E15`;
+  if (rawSec === '116' || rawSec === 'E116') return `${head}-${nums}-E116`;
+  if (/^[A-ZÄÖÜ]$/.test(rawSec)) return `${head}-${nums}-${rawSec}`;
+  return null;
+}
+
+function collectSpacedAkte(blob: string, counts: Map<string, number>) {
+  if (!blob) return;
+  const spaced = new RegExp(AKTE_RE.source, 'gi');
   let match: RegExpExecArray | null;
-  while ((match = re.exec(blob))) {
-    const letters = String(match[1] || '').toUpperCase().replace(/[^A-ZÄÖÜ]/g, '');
-    const nums = String(match[2] || '').replace(/\D/g, '');
-    const sec = String(match[3] || '').replace(/\D/g, '');
-    if (letters.length < 3 || nums.length < 8 || (sec !== '15' && sec !== '116')) continue;
-    const normalized = `${letters}-${nums}-E${sec}`;
+  while ((match = spaced.exec(blob))) {
+    const normalized = normalizeAkte(match[1], match[2], suffixFromMatch(match[3], match[4]));
+    if (!normalized) continue;
     counts.set(normalized, (counts.get(normalized) || 0) + 1);
   }
+}
+
+function collectCompactAkte(blob: string, counts: Map<string, number>) {
+  if (!blob) return;
+  const compact = compactAktenzeichenValue(blob);
+  const compactRe = new RegExp(AKTE_COMPACT_RE.source, 'g');
+  let match: RegExpExecArray | null;
+  while ((match = compactRe.exec(compact))) {
+    const normalized = normalizeAkte(match[1], match[2], suffixFromMatch(match[3], match[4]));
+    if (!normalized) continue;
+    counts.set(normalized, (counts.get(normalized) || 0) + 1);
+  }
+}
+
+function winningAkte(counts: Map<string, number>): string | null {
   if (!counts.size) return null;
   return [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+}
+
+function extractAktenzeichen(...texts: Array<string | null | undefined>): string | null {
+  const parts = texts.map((text) => String(text || '')).filter((text) => text.trim());
+  const blob = parts.join('\n');
+  if (!blob.trim()) return null;
+  const counts = new Map<string, number>();
+  collectSpacedAkte(blob, counts);
+  collectSpacedAkte(blob.replace(/(\d)[\s-]+(?=\d)/g, '$1'), counts);
+  const spacedHit = winningAkte(counts);
+  if (spacedHit) return spacedHit;
+  for (const part of parts) {
+    collectCompactAkte(part, counts);
+    collectCompactAkte(part.replace(/(\d)[\s-]+(?=\d)/g, '$1'), counts);
+  }
+  return winningAkte(counts);
 }
 
 function eligibilityFromAktenzeichen(value?: string | null): string | null {
@@ -180,10 +257,82 @@ function eligibilityFromAktenzeichen(value?: string | null): string | null {
   return null;
 }
 
+function somePattern(patterns: RegExp[], blob: string): boolean {
+  return patterns.some((pattern) => pattern.test(blob));
+}
+
+function looksLikeGermanCitizenshipApplication(...texts: Array<string | null | undefined>): boolean {
+  const blob = texts.filter(Boolean).join('\n');
+  if (!blob.trim()) return false;
+  return somePattern(GERMAN_APPLICATION_FORM_PATTERNS, blob);
+}
+
+function looksLikeCitizenshipApplication(...texts: Array<string | null | undefined>): boolean {
+  const blob = texts.filter(Boolean).join('\n');
+  if (!blob.trim()) return false;
+  return (
+    looksLikeGermanCitizenshipApplication(blob) ||
+    somePattern(AUSTRIAN_APPLICATION_FORM_PATTERNS, blob) ||
+    somePattern(ENGLISH_APPLICATION_FORM_PATTERNS, blob)
+  );
+}
+
 function looksLikeErmittlungsschreiben(...texts: Array<string | null | undefined>): boolean {
   const blob = texts.filter(Boolean).join('\n');
-  if (/ermittlungsschreiben/i.test(blob)) return true;
-  return /bundesverwaltungsamt|bva\.bund\.de/i.test(blob) && Boolean(extractAktenzeichen(blob));
+  const hasAkte = Boolean(extractAktenzeichen(blob));
+  if (looksLikeGermanCitizenshipApplication(blob) && !hasAkte) return false;
+  if (/\bermittlungsschreiben\b/i.test(blob)) return true;
+  if (/bundesverwaltungsamt|bva\.bund\.de/i.test(blob) && hasAkte) return true;
+  return (
+    /bundesverwaltungsamt|bva\.bund\.de/i.test(blob) &&
+    /\b(ihr zeichen|mein zeichen|aktenzeichen)\b/i.test(blob) &&
+    /\bhier\s*:/i.test(blob)
+  );
+}
+
+function forceGermanApplicationIfNeeded<T extends {
+  documentType: string;
+  title?: string;
+  summary?: string;
+  suggestedFilename?: string;
+  referenceNumber?: string | null;
+  detectedCountry?: string | null;
+}>(doc: T, extraTexts: Array<string | null | undefined> = []): T {
+  const texts = [
+    ...extraTexts,
+    doc.documentType,
+    doc.title,
+    doc.summary,
+    doc.suggestedFilename,
+    doc.referenceNumber,
+  ];
+  if (!looksLikeGermanCitizenshipApplication(...texts)) return doc;
+  if (
+    extractAktenzeichen(...texts) &&
+    /\b(ihr zeichen|mein zeichen|hier\s*:)/i.test(texts.filter(Boolean).join('\n'))
+  ) {
+    return doc;
+  }
+  const suggested = String(doc.suggestedFilename || '');
+  const dirtyName = /ermittlungsschreiben/i.test(suggested);
+  return {
+    ...doc,
+    documentType: 'Application',
+    suggestedFilename: dirtyName ? '' : suggested,
+    referenceNumber: extractAktenzeichen(doc.referenceNumber) || null,
+    detectedCountry: doc.detectedCountry || 'Germany',
+  };
+}
+
+function packetIsGermanApplication(
+  documents: Array<{ documentType?: string; title?: string; summary?: string; suggestedFilename?: string }>,
+  fileName: string,
+): boolean {
+  const blob = [
+    fileName,
+    ...documents.flatMap((doc) => [doc.documentType, doc.title, doc.summary, doc.suggestedFilename]),
+  ].join('\n');
+  return looksLikeGermanCitizenshipApplication(blob) && !extractAktenzeichen(blob);
 }
 
 function parsePersonNames(value: unknown): string[] {
@@ -210,28 +359,36 @@ function parsePersonNames(value: unknown): string[] {
 function parseApplicantStatuses(
   value: unknown,
   fallbackNames?: unknown,
-): { name: string; status: string }[] {
-  const rows: { name: string; status: string }[] = [];
+): { name: string; status: string; referenceNumber?: string }[] {
+  const rows: { name: string; status: string; referenceNumber?: string }[] = [];
   const seen = new Set<string>();
-  const push = (name: unknown, status: unknown) => {
+  const push = (name: unknown, status: unknown, referenceNumber?: unknown) => {
     const n = String(name || '').replace(/\s+/g, ' ').trim();
     if (n.length < 2) return;
     const key = n.toLowerCase();
     const nextStatus = String(status || '').replace(/\s+/g, ' ').trim();
+    const nextRef = extractAktenzeichen(referenceNumber ? String(referenceNumber) : '');
     if (seen.has(key)) {
       const existing = rows.find((row) => row.name.toLowerCase() === key);
       if (existing && !existing.status && nextStatus) existing.status = nextStatus;
+      if (existing && !existing.referenceNumber && nextRef) existing.referenceNumber = nextRef;
       return;
     }
     seen.add(key);
-    rows.push({ name: n, status: nextStatus });
+    const row: { name: string; status: string; referenceNumber?: string } = { name: n, status: nextStatus };
+    if (nextRef) row.referenceNumber = nextRef;
+    rows.push(row);
   };
   if (Array.isArray(value)) {
     for (const item of value) {
       if (typeof item === 'string') push(item, '');
       else if (item && typeof item === 'object') {
         const row = item as Record<string, unknown>;
-        push(row.name || row.applicantName || row.fullName, row.status || row.role || row.applicationStatus || row.note);
+        push(
+          row.name || row.applicantName || row.fullName,
+          row.status || row.role || row.applicationStatus || row.note,
+          row.referenceNumber || row.aktenzeichen || row.reference || row.ref,
+        );
       }
     }
   }
@@ -249,7 +406,12 @@ function formatApplicantStatusSummary(
   if (!rows.length) return '';
   return [
     'Applicants:',
-    ...rows.map((row) => (row.status ? `- ${row.name} — ${row.status}` : `- ${row.name}`)),
+    ...rows.map((row) => {
+      const bits = [row.name];
+      if (row.referenceNumber) bits.push(row.referenceNumber);
+      if (row.status) bits.push(row.status);
+      return `- ${bits.join(' — ')}`;
+    }),
   ].join('\n');
 }
 
@@ -286,7 +448,9 @@ function withAktenzeichenSummary(
 function normalizeType(value: string | null | undefined): AllowedType {
   const raw = String(value || '').trim();
   if (!raw) return 'Unknown';
+  if (looksLikeGermanCitizenshipApplication(raw) && !extractAktenzeichen(raw)) return 'Application';
   if (looksLikeErmittlungsschreiben(raw)) return 'Ermittlungsschreiben';
+  if (looksLikeCitizenshipApplication(raw)) return 'Application';
   const hebrew = matchHebrewDocumentType(raw);
   if (hebrew) return hebrew;
   const exact = ALLOWED_TYPES.find((type) => type.toLowerCase() === raw.toLowerCase());
@@ -367,12 +531,46 @@ function extractResponsesOutputText(data: Record<string, unknown>): string {
   return texts.join('\n').trim();
 }
 
-function parseModelJson(text: string): AiResult {
-  const trimmed = text.trim().replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+function tryParseJsonObject(text: string): Record<string, unknown> | null {
+  const trimmed = String(text || '').trim().replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
   const start = trimmed.indexOf('{');
+  if (start < 0) return null;
   const end = trimmed.lastIndexOf('}');
-  if (start < 0 || end <= start) throw new Error('Model did not return JSON');
-  const parsed = JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
+  if (end > start) {
+    try {
+      return JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
+    } catch {
+      /* truncated */
+    }
+  }
+  const docsAt = trimmed.search(/"documents"\s*:\s*\[/);
+  if (docsAt < 0) return null;
+  const arrayStart = trimmed.indexOf('[', docsAt);
+  if (arrayStart < 0) return null;
+  const firstObjStart = trimmed.indexOf('{', arrayStart);
+  if (firstObjStart < 0) return null;
+  let depth = 0;
+  for (let i = firstObjStart; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const row = JSON.parse(trimmed.slice(firstObjStart, i + 1));
+          return { documents: [row], splitUncertain: true, notes: 'Recovered from truncated model JSON' };
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseModelJson(text: string): AiResult {
+  const parsed = tryParseJsonObject(text);
+  if (!parsed) throw new Error('Model did not return JSON');
   const docs = Array.isArray(parsed.documents) ? parsed.documents : [];
   return {
     documents: docs.map((row) => {
@@ -393,15 +591,19 @@ function parseModelJson(text: string): AiResult {
           : String(item.eligibilitySection || '').toUpperCase().includes('15')
             ? 'E15'
             : null) || eligibilityFromAktenzeichen(referenceNumber);
-      const documentType = looksLikeErmittlungsschreiben(
-        String(item.documentType || ''),
-        title,
-        summary,
-        suggestedFilename,
-        referenceNumber,
-      )
-        ? 'Ermittlungsschreiben'
-        : String(item.documentType || 'Unknown');
+      const rawType = String(item.documentType || 'Unknown');
+      const documentType =
+        looksLikeCitizenshipApplication(rawType, title, summary, suggestedFilename) && !referenceNumber
+          ? 'Application'
+          : looksLikeErmittlungsschreiben(
+              rawType,
+              title,
+              summary,
+              suggestedFilename,
+              referenceNumber,
+            )
+            ? 'Ermittlungsschreiben'
+            : rawType;
       const applicantNames = parsePersonNames(item.applicantNames);
       const applicantStatuses = parseApplicantStatuses(item.applicantStatuses, applicantNames);
       const addresseeName = item.addresseeName ? String(item.addresseeName).trim() : null;
@@ -412,7 +614,7 @@ function parseModelJson(text: string): AiResult {
           detectedPersonName = null;
         }
       }
-      return {
+      return forceGermanApplicationIfNeeded({
         pageStart: Number(item.pageStart) || 1,
         pageEnd: Number(item.pageEnd) || Number(item.pageStart) || 1,
         documentType,
@@ -435,7 +637,7 @@ function parseModelJson(text: string): AiResult {
         applicantNames: applicantNames.length ? applicantNames : null,
         applicantStatuses: applicantStatuses.length ? applicantStatuses : null,
         addresseeName,
-      };
+      });
     }),
     splitUncertain: parsed.splitUncertain === true,
     notes: String(parsed.notes || '').trim(),
@@ -481,12 +683,20 @@ function normalizeRanges(docs: AiDocument[], pageCount: number): AiDocument[] {
   return clamped;
 }
 
-function classifyPrompt(fileName: string, pageCount: number) {
+const CLASSIFY_PREVIEW_PAGES = 6;
+
+function classifyPrompt(fileName: string, pageCount: number, previewPages = pageCount) {
+  const previewNote =
+    pageCount > previewPages
+      ? `You are seeing only the first ${previewPages} of ${pageCount} pages. Classify the WHOLE scan from those pages. If it is one application packet, return a SINGLE document with pageStart 1 and pageEnd ${pageCount}. Do not emit one JSON object per page.`
+      : '';
   return [
     'You classify citizenship and immigration scans for a law-office CRM.',
     'The attached file is a scanner output. It may contain ONE legal document or SEVERAL stacked in the same scan.',
     `Original filename: "${fileName}". ${pageCount > 0 ? `Page count: ${pageCount}.` : 'Count the pages from the attached file.'} Pages are 1-indexed.`,
+    previewNote,
     'Split only when a new document clearly starts (new certificate, passport, ID, contract, apostille, translation).',
+    'Do not split a German BVA application packet (Einwilligungserklärung, Antragsformular, Fragebogen, and annexes) — that is ONE Application.',
     'Do not split pages that belong to the same document (passport data page + visa page, multi-page certificate).',
     'Skip blank separator pages. Cover every non-blank page without overlapping ranges.',
     `documentType MUST be one of: ${ALLOWED_TYPES.join(', ')}.`,
@@ -494,19 +704,33 @@ function classifyPrompt(fileName: string, pageCount: number) {
     'תמצית רישום / תמצית רישום ממרשם האוכלוסין / Ministry of Interior population extract = Population Registry Extract (not Unknown, not Other).',
     'תעודת זהות = ID Card Copy. תעודת לידה = Birth Certificate. תעודת נישואין = Marriage Certificate. תעודת פטירה = Death Certificate. תעודת גירושין = Divorce Certificate. דרכון = Passport. ייפוי כוח = Power of Attorney.',
     'רשות התאגידים / Israeli Corporations Authority / יחידת אכיפה ובקרה letter titled זימון לדיון or בקשת פירוק (association or company winding-up hearing summons) = Dissolution Hearing Summons (not Other, not Contract, not Unknown). Use the letter date as documentDate. Put hearing date, court, case number, and association/company name in summary.',
-    'A German authority Ermittlungsschreiben (Bundesverwaltungsamt / BVA letter confirming receipt of a citizenship request) = Ermittlungsschreiben (not Application, not Other, not Contract). The Aktenzeichen appears several times but is always the same: capital letters, then digits, then E15 or E116, often hyphenated like TSIITF-202406140192-E15. Put that value in referenceNumber. Set eligibilitySection to "E15" or "E116". Use the letter date as documentDate.',
+    'A citizenship application form = Application (not Ermittlungsschreiben, not Contract, not Other, not Unknown), whether blank, filled in, or signed.',
+    'German BVA packets the applicant sends TO the Bundesverwaltungsamt ("An das Bundesverwaltungsamt") are Application: Einwilligungserklärung für die E-Mail-Kommunikation mit dem BVA, Durchführung von Staatsangehörigkeitsverfahren, Antragsformular, Antrag auf Einbürgerung / Feststellung der deutschen Staatsangehörigkeit (StAG), Einbürgerungsantrag, Fragebogen, and their annexes. Keep the whole packet as ONE Application. Set detectedCountry to Germany. Leave referenceNumber null — these forms have no Aktenzeichen. Never put Ermittlungsschreiben in suggestedFilename for them.',
+    'Austrian: Antrag auf Verleihung/Erstreckung der Staatsbürgerschaft and the §58c StbG Anzeige form. English: Application for citizenship / naturalization. Put the applicant name and the authority it is addressed to in summary; use Naturalization Certificate only for an already-granted certificate, never for the form that requests it.',
+    'A German authority Ermittlungsschreiben is a letter FROM the Bundesverwaltungsamt confirming receipt of a citizenship request = Ermittlungsschreiben (not Application). It already has a printed Aktenzeichen (TSI19 / TSIITF / TSII2 … E15/E116/A next to Ihr Zeichen / Mein Zeichen / Aktenzeichen) and lists applicants after hier:. Never classify an Einwilligungserklärung, Antragsformular, or other form the applicant fills in as Ermittlungsschreiben. Copy that exact Aktenzeichen into referenceNumber. Set eligibilitySection to "E15" for § 15 or "E116" for Artikel 116 GG. Use the letter date as documentDate.',
+    'If the letter lists more than one hier: applicant and EACH has a DIFFERENT printed Aktenzeichen (the long digit block is not the same), put that person\'s own number in applicantStatuses[].referenceNumber. Never copy one shared file number onto every applicant. If the whole letter has a single file number, leave applicantStatuses[].referenceNumber null.',
     'Ermittlungsschreiben names: the address block at the TOP is who the letter is written TO (lawyer, law firm, or office staff). NEVER use that addressee as detectedPersonName, never put them in applicantNames, and never put them in summary. The applicants are listed after the German heading "hier:" (sometimes "Betrifft:" or "in Sachen:"). Those are the clients. Put every applicant full name in applicantNames, in letter order. Set detectedPersonName to ONLY the first applicant under hier:. If hier: is missing, leave detectedPersonName null rather than using the addressee. Put addresseeName for the top recipient so it is not used for matching.',
-    'Ermittlungsschreiben applicantStatuses: for each hier: person, {name, status} with short English status from the letter — role (main applicant / spouse / child / included family member), birth date if given, whether the application was received, documents requested for them, or any other status the letter states.',
+    'Ermittlungsschreiben applicantStatuses: for each hier: person, {name, status, referenceNumber} with short English status from the letter — role (main applicant / spouse / child / included family member), birth date if given, whether the application was received, documents requested for them, or any other status the letter states. referenceNumber is only for that person\'s own different Aktenzeichen; otherwise null.',
     'Ermittlungsschreiben summary MUST list every hier: applicant and that status, one person per line, in English. Example:\nApplicants:\n- First Last — Main applicant; application received; missing documents requested\n- Other Name — Included as spouse\nDo not put the law firm, addressee, or Bundesverwaltungsamt in summary.',
     'suggestedFilename: PersonName_DocumentType_YYYY-MM-DD.pdf using underscores. Use the first hier: applicant, never the addressee. Use undated if no date.',
     'confidence is 0 to 1. Set splitUncertain true if boundaries are unclear.',
     'Return JSON only, no markdown:',
-    '{"documents":[{"pageStart":1,"pageEnd":1,"documentType":"Passport","title":"","suggestedFilename":"","detectedPersonName":null,"detectedCountry":null,"documentDate":null,"expiryDate":null,"summary":"","confidence":0.0,"referenceNumber":null,"eligibilitySection":null,"applicantNames":[],"applicantStatuses":[{"name":"","status":""}],"addresseeName":null}],"splitUncertain":false,"notes":""}',
+    '{"documents":[{"pageStart":1,"pageEnd":1,"documentType":"Passport","title":"","suggestedFilename":"","detectedPersonName":null,"detectedCountry":null,"documentDate":null,"expiryDate":null,"summary":"","confidence":0.0,"referenceNumber":null,"eligibilitySection":null,"applicantNames":[],"applicantStatuses":[{"name":"","status":"","referenceNumber":null}],"addresseeName":null}],"splitUncertain":false,"notes":""}',
+  ].filter(Boolean).join('\n');
+}
+
+function classifyCompactPrompt(fileName: string, pageCount: number, previewPages = pageCount) {
+  return [
+    'Classify this citizenship scan. Return JSON only, no markdown.',
+    `Filename: "${fileName}". Full scan: ${pageCount} pages. You are seeing the first ${Math.min(previewPages, pageCount)} page(s).`,
+    `If this is a German BVA application packet (Einwilligungserklärung, Durchführung von Staatsangehörigkeitsverfahren, Antragsformular, Fragebogen, "An das Bundesverwaltungsamt") return ONE document: documentType Application, detectedCountry Germany, pageStart 1, pageEnd ${pageCount}, referenceNumber null. It is not an Ermittlungsschreiben.`,
+    'Do not split application packets. Do not emit one entry per page.',
+    `JSON shape: {"documents":[{"pageStart":1,"pageEnd":${pageCount},"documentType":"Application","title":"","suggestedFilename":"","detectedPersonName":null,"detectedCountry":"Germany","documentDate":null,"expiryDate":null,"summary":"","confidence":0.9,"referenceNumber":null,"eligibilitySection":null,"applicantNames":[],"applicantStatuses":[],"addresseeName":null}],"splitUncertain":false,"notes":""}`,
   ].join('\n');
 }
 
 async function uploadOpenAiFile(blob: Blob, fileName: string): Promise<string> {
-  const purposes = ['user_data', 'assistants'];
+  const purposes = ['assistants', 'user_data'];
   let lastError = 'OpenAI file upload failed';
   for (const purpose of purposes) {
     const form = new FormData();
@@ -531,37 +755,112 @@ async function deleteOpenAiFile(fileId: string) {
   }).catch(() => undefined);
 }
 
+async function classifyPdfRequest(fileId: string, prompt: string): Promise<Record<string, unknown>> {
+  const res = await fetch(RESPONSES_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: OPENAI_CHAT_MODEL,
+      reasoning: { effort: 'low' },
+      max_output_tokens: 2500,
+      input: [
+        {
+          role: 'user',
+          content: [
+            { type: 'input_text', text: prompt },
+            { type: 'input_file', file_id: fileId },
+          ],
+        },
+      ],
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const msg = (data.error as { message?: string } | undefined)?.message || res.statusText;
+    throw new Error(`OpenAI responses: ${msg}`);
+  }
+  return data;
+}
+
 async function classifyPdf(blob: Blob, fileName: string, pageCount: number): Promise<AiResult> {
-  const fileId = await uploadOpenAiFile(blob, fileName);
-  try {
-    const res = await fetch(RESPONSES_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: OPENAI_CHAT_MODEL,
-        reasoning: { effort: 'low' },
-        input: [
-          {
-            role: 'user',
-            content: [
-              { type: 'input_text', text: classifyPrompt(fileName, pageCount) },
-              { type: 'input_file', file_id: fileId },
-            ],
-          },
-        ],
-      }),
-    });
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      const msg = (data.error as { message?: string } | undefined)?.message || res.statusText;
-      throw new Error(`OpenAI responses: ${msg}`);
+  let upload: Blob = blob;
+  let previewPages = pageCount;
+  if (pageCount > CLASSIFY_PREVIEW_PAGES) {
+    try {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const sliced = await splitPdf(bytes, 1, CLASSIFY_PREVIEW_PAGES);
+      upload = new Blob([sliced], { type: 'application/pdf' });
+      previewPages = CLASSIFY_PREVIEW_PAGES;
+    } catch (error) {
+      console.warn('smart-scan-classify PDF preview slice failed', error);
     }
-    const text = extractResponsesOutputText(data);
-    if (!text) throw new Error('Empty classification from model');
-    return parseModelJson(text);
+  }
+  const fileId = await uploadOpenAiFile(upload, fileName);
+  try {
+    const readParsed = (data: Record<string, unknown>) => {
+      const text = extractResponsesOutputText(data);
+      if (!text) throw new Error('Empty classification from model');
+      return parseModelJson(text);
+    };
+    let parsed: AiResult;
+    try {
+      parsed = readParsed(await classifyPdfRequest(fileId, classifyPrompt(fileName, pageCount, previewPages)));
+    } catch (error) {
+      console.warn('smart-scan-classify JSON failed, retrying compact prompt', error);
+      parsed = readParsed(await classifyPdfRequest(fileId, classifyCompactPrompt(fileName, pageCount, previewPages)));
+    }
+    if (previewPages < pageCount && parsed.documents.length === 1) {
+      parsed = {
+        ...parsed,
+        documents: [{ ...parsed.documents[0], pageStart: 1, pageEnd: pageCount }],
+      };
+    }
+    const needsAkte = parsed.documents.some((doc) => {
+      const isErm = String(doc.documentType || '') === 'Ermittlungsschreiben'
+        || looksLikeErmittlungsschreiben(doc.documentType, doc.title, doc.summary);
+      return isErm && !extractAktenzeichen(doc.referenceNumber, doc.summary, doc.title, text);
+    });
+    if (needsAkte) {
+      const follow = await fetch(RESPONSES_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${OPENAI_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: OPENAI_CHAT_MODEL,
+          reasoning: { effort: 'low' },
+          input: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'input_text',
+                  text: 'This is a German BVA Ermittlungsschreiben. Copy the printed file number from Ihr Zeichen / Mein Zeichen / Aktenzeichen. Examples: TSI19 - 2025 0724 0145-E15 and TSII2 - 2024 0607 0163-A. Ignore handwriting. JSON only: {"referenceNumber":"..."}',
+                },
+                { type: 'input_file', file_id: fileId },
+              ],
+            },
+          ],
+        }),
+      });
+      const followData = (await follow.json().catch(() => ({}))) as Record<string, unknown>;
+      const followText = extractResponsesOutputText(followData);
+      const found = extractAktenzeichen(followText, text);
+      if (found) {
+        parsed = {
+          ...parsed,
+          documents: parsed.documents.map((doc) => ({
+            ...doc,
+            referenceNumber: doc.referenceNumber || found,
+          })),
+        };
+      }
+    }
+    return parsed;
   } finally {
     await deleteOpenAiFile(fileId);
   }
@@ -763,9 +1062,17 @@ serve(async (req) => {
     let bytes: Uint8Array | null = null;
 
     if (isPdfMime(mime, fileName)) {
-      ai = await classifyPdf(blob, fileName, 0);
+      bytes = new Uint8Array(await blob.arrayBuffer());
+      try {
+        const PDFDocument = await loadPdfLib();
+        const pdf = await PDFDocument.load(bytes, { ignoreEncryption: true });
+        pageCount = Math.max(1, pdf.getPageCount());
+      } catch (error) {
+        console.warn('smart-scan-classify pdf-lib page count failed', error);
+      }
+      ai = await classifyPdf(blob, fileName, pageCount);
       pageCount = Math.max(
-        1,
+        pageCount,
         ...ai.documents.map((doc) => Math.max(doc.pageStart || 1, doc.pageEnd || 1)),
       );
     } else if (isImageMime(mime)) {
@@ -777,38 +1084,53 @@ serve(async (req) => {
     }
 
     let documents = normalizeRanges(ai.documents, pageCount).map((doc) => {
-      const referenceNumber = extractAktenzeichen(
-        doc.referenceNumber,
-        doc.summary,
-        doc.title,
-        doc.suggestedFilename,
-        fileName,
-      );
-      const eligibilitySection = doc.eligibilitySection || eligibilityFromAktenzeichen(referenceNumber);
-      const documentType = looksLikeErmittlungsschreiben(
-        doc.documentType,
-        fileName,
-        doc.title,
-        doc.summary,
-        referenceNumber,
-      )
-        ? 'Ermittlungsschreiben'
-        : doc.documentType;
-      return {
+      const next = forceGermanApplicationIfNeeded({
         ...doc,
+        referenceNumber: extractAktenzeichen(
+          doc.referenceNumber,
+          doc.summary,
+          doc.title,
+          doc.suggestedFilename,
+          fileName,
+        ),
+      }, [fileName]);
+      const referenceNumber = next.referenceNumber;
+      const eligibilitySection = next.eligibilitySection || eligibilityFromAktenzeichen(referenceNumber);
+      const isApplication =
+        looksLikeCitizenshipApplication(
+          next.documentType,
+          fileName,
+          next.title,
+          next.summary,
+          next.suggestedFilename,
+        ) && !referenceNumber;
+      const documentType = isApplication
+        ? 'Application'
+        : looksLikeErmittlungsschreiben(
+            next.documentType,
+            fileName,
+            next.title,
+            next.summary,
+            referenceNumber,
+          )
+          ? 'Ermittlungsschreiben'
+          : next.documentType;
+      return forceGermanApplicationIfNeeded({
+        ...next,
         documentType,
         referenceNumber,
         eligibilitySection,
         summary: withAktenzeichenSummary(
-          doc.summary,
+          next.summary,
           referenceNumber,
           eligibilitySection,
-          doc.applicantNames,
-          doc.applicantStatuses,
+          next.applicantNames,
+          next.applicantStatuses,
         ),
-      };
+      }, [fileName]);
     });
-    const wantsSplit = isPdfMime(mime, fileName) && documents.length > 1;
+    const germanPacket = packetIsGermanApplication(documents, fileName);
+    const wantsSplit = isPdfMime(mime, fileName) && documents.length > 1 && !germanPacket;
     if (wantsSplit) {
       try {
         bytes = bytes || new Uint8Array(await blob.arrayBuffer());
@@ -850,7 +1172,8 @@ serve(async (req) => {
 
     if (!shouldSplit) {
       const doc = documents[0];
-      const documentType = normalizeType(doc.documentType);
+      const germanPacketKept = packetIsGermanApplication(documents, fileName);
+      const documentType = germanPacketKept ? 'Application' : normalizeType(doc.documentType);
       const issue = issueFor(doc, ai.splitUncertain, 1, matchedLead);
       const statuses = statusFor(issue, matchedLead);
       const suggestedFilename = buildFilename({ ...doc, documentType });
@@ -868,7 +1191,7 @@ serve(async (req) => {
           title: doc.title || documentType,
           suggested_filename: suggestedFilename,
           detected_person_name: doc.detectedPersonName,
-          detected_country: doc.detectedCountry,
+          detected_country: germanPacketKept ? doc.detectedCountry || 'Germany' : doc.detectedCountry,
           document_date: doc.documentDate,
           expiry_date: doc.expiryDate,
           summary: doc.summary || ai.notes || null,

@@ -72,10 +72,16 @@ function filterLeadsForQuery(rows: CombinedLead[], query: string): CombinedLead[
 
   return rows.filter((lead) => {
     if (phoneQuery && qDigits.length >= 4) {
-      return (
+      if (
         phoneDigitsPrefixMatch(lead.phone || '', qDigits) ||
         phoneDigitsPrefixMatch(lead.mobile || '', qDigits)
-      );
+      ) {
+        return true;
+      }
+      if (qDigits.length >= 8 && referenceFieldMatchesQuery(lead.reference_number, query)) {
+        return true;
+      }
+      return false;
     }
     if (emailQuery) {
       return emailFieldMatchesQuery(lead.email, q);

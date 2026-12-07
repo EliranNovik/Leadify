@@ -14,6 +14,9 @@ const {
   parsePersonNames,
   parseApplicantStatuses,
 } = require('./smartScanAktenzeichen');
+const {
+  applyApplicantReferencesToLeadSheets,
+} = require('./smartScanCaseSheetReferences');
 
 const TABLE = 'smart_scan_documents';
 const REMOVED_TABLE = 'smart_scan_removed';
@@ -1592,6 +1595,20 @@ async function assignLeadByItemId(id, leadInput, actor) {
     aiRaw.referenceNumber = savedReference;
     aiRaw.eligibilitySection = eligibilityFromScanRow(source) || eligibilityFromScanRow(row);
   }
+  try {
+    const sheetWrite = await applyApplicantReferencesToLeadSheets(
+      identity,
+      applicantStatusesFromScanRow(source),
+      actor,
+    );
+    if (sheetWrite?.wrote) {
+      console.log(
+        `📋 Smart Scan wrote ${sheetWrite.wrote} per-applicant reference number(s) onto Case Handling`,
+      );
+    }
+  } catch (error) {
+    console.warn('⚠️  Smart Scan could not write applicant references to Case Handling:', error.message || error);
+  }
   aiRaw.assignedLead = lead;
   aiRaw.leadAssignedBy = 'user';
   aiRaw.leadMatchApplied = true;
@@ -1619,6 +1636,20 @@ async function approveByItemId(id, actor) {
   if (savedReference) {
     savedRaw.referenceNumber = savedReference;
     savedRaw.eligibilitySection = eligibilityFromScanRow(source) || eligibilityFromScanRow(row);
+  }
+  try {
+    const sheetWrite = await applyApplicantReferencesToLeadSheets(
+      identity,
+      applicantStatusesFromScanRow(source),
+      actor,
+    );
+    if (sheetWrite?.wrote) {
+      console.log(
+        `📋 Smart Scan wrote ${sheetWrite.wrote} per-applicant reference number(s) onto Case Handling`,
+      );
+    }
+  } catch (error) {
+    console.warn('⚠️  Smart Scan could not write applicant references to Case Handling:', error.message || error);
   }
   savedRaw.assignedLead = lead;
   savedRaw.leadAssignedBy = savedRaw.leadAssignedBy === 'user' ? 'user' : 'ai';

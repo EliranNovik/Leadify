@@ -1,1 +1,9 @@
-export type PortalTabId = 'summary' | 'stages' | 'finance' | 'documents' | 'contacts' | 'meetings' | 'expert';
+export type PortalTabId =
+  | 'summary'
+  | 'applicants'
+  | 'stages'
+  | 'finance'
+  | 'documents'
+  | 'contacts'
+  | 'meetings'
+  | 'expert';

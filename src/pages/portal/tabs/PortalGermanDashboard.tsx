@@ -14,6 +14,7 @@ import {
 import { PORTAL_DASHBOARD_CONTAINER, PortalLoading } from '../components/portalTheme';
 import PortalTitleFlagWatermark from '../components/PortalTitleFlagWatermark';
 import PortalStaffEditableTile from '../components/PortalStaffEditableTile';
+import PortalApplicantsStatusTile from '../components/PortalApplicantsStatusTile';
 import PortalStaffProgressStages from '../components/PortalStaffProgressStages';
 import { usePortalCitizenshipStaffEdit } from '../usePortalCitizenshipStaffEdit';
 import { usePortalStaffProgressSave } from '../usePortalStaffProgressSave';
@@ -24,6 +25,7 @@ type Props = {
   applicantFallback?: number | null;
   loading?: boolean;
   onCitizenshipFieldsSaved?: () => void;
+  onOpenApplicants?: () => void;
 };
 
 function stageLabel(stage: GermanPortalStageDef, locale: string): string {
@@ -41,6 +43,7 @@ const PortalGermanDashboard: React.FC<Props> = ({
   applicantFallback,
   loading = false,
   onCitizenshipFieldsSaved,
+  onOpenApplicants,
 }) => {
   const { t, i18n } = useTranslation();
   const locale = i18n.language || 'en';
@@ -118,13 +121,12 @@ const PortalGermanDashboard: React.FC<Props> = ({
           label={t('germanDashboard.fileNumber')}
           value={fileNumber}
         />
-        <PortalStaffEditableTile
+        <PortalApplicantsStatusTile
           label={t('germanDashboard.applicants')}
-          value={String(applicantCount)}
+          applicantCount={applicantCount}
           canEdit={canEdit}
-          inputType="number"
-          editValue={String(applicantCount)}
-          onSave={saveApplicants}
+          onSaveApplicants={saveApplicants}
+          onOpen={onOpenApplicants}
         />
         <PortalStaffEditableTile
           label={t('germanDashboard.aktenzeichen')}

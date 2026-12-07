@@ -64,7 +64,7 @@ export type SmartScanItem = {
   /** Ermittlungsschreiben applicants from the "hier:" line — never the letter addressee. */
   applicantNames?: string[];
   /** Per-applicant role/status taken from the Ermittlungsschreiben body. */
-  applicantStatuses?: { name: string; status: string }[];
+  applicantStatuses?: { name: string; status: string; referenceNumber?: string }[];
   detectedCountry?: string;
   documentDate?: string;
   expiryDate?: string;

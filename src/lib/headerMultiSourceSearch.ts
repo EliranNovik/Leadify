@@ -315,8 +315,10 @@ export async function unifiedHeaderLeadSearch(
   const primaryPromise = searchLeads(trimmed, {
     limit: trimmed.length <= 2 ? Math.min(limit, 12) : limit,
     signal: options.signal,
-    timeoutMs: isEmailLikeQuery(trimmed)
-      ? 2800
+    timeoutMs: looksLikeAktenzeichenQuery(trimmed)
+      ? 4000
+      : isEmailLikeQuery(trimmed)
+        ? 2800
       : trimmed.length <= 2
         ? 900
         : 1500,

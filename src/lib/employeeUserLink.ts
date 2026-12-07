@@ -56,6 +56,11 @@ export async function insertWithNextNumericId<T = any>(
     if (error.code !== '23505') {
       throw error;
     }
+    // Month/business unique keys cannot be fixed by allocating a new id.
+    const msg = String(error.message || '');
+    if (!/\bpk_|_pkey\b/i.test(msg)) {
+      throw error;
+    }
 
     // Collision — re-read max and bump past the failed candidate.
     const freshNext = await fetchNextNumericId(tableName);

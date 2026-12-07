@@ -5,19 +5,34 @@ export type CaseHandlingChatLocale = 'en' | 'he';
 const DOCUMENT_EN: Record<string, string> = {
   'ייפוי כוח עברית': 'Power of attorney (Hebrew)',
   'ייפוי כוח גרמנית': 'Power of attorney (German)',
+  'ייפוי כוח': 'Power of attorney',
   'תעודת לידה': 'Birth certificate',
   'תמצית רישום': 'Registry extract',
+  'תמצית רישום ממרשם האוכלוסין': 'Population registry extract',
   'צילום דרכון': 'Passport copy',
+  דרכון: 'Passport',
+  'תמונת פספורט': 'Passport photo',
+  'שם לועזי להשלמה מהדרכון': 'Name in Latin (from passport)',
+  'שם לועזי': 'Name in Latin',
   'תעודת נישואין': 'Marriage certificate',
   'תעודת גירושין': 'Divorce certificate',
+  'תעודת פטירה': 'Death certificate',
+  'תעודת זהות': 'ID card',
+  'צילום ת.ז': 'ID card copy',
   'טופס בקשה בגרמנית': 'Application form (German)',
+  'טופס בקשה': 'Application form',
   'קשר לנרדף': 'Relation to persecuted person',
   'מצב אישי': 'Marital status',
+  אפוסטיל: 'Apostille',
   שם: 'Name',
   'תאריך לידה + ת.ז': 'Date of birth + ID',
   'שם בלועזית (כפי שכתוב בדרכון)': 'Name in Latin (as in passport)',
   'שם בלועזית': 'Name in Latin',
 };
+
+const DOCUMENT_HE: Record<string, string> = Object.fromEntries(
+  Object.entries(DOCUMENT_EN).map(([hebrew, english]) => [english.toLowerCase(), hebrew]),
+);
 
 const DETAIL_EN: Record<string, string> = {
   התקבל: 'Received',
@@ -92,7 +107,7 @@ export function localizeCaseHandlingDocument(
 ): string {
   const text = String(document || '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
-  if (locale === 'he') return text;
+  if (locale === 'he') return DOCUMENT_HE[text.toLowerCase()] || text;
   return DOCUMENT_EN[text] || text;
 }
 

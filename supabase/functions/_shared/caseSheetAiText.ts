@@ -44,6 +44,54 @@ export const CASE_SHEET_AI_MAX_COLUMNS = 24;
 export const CASE_SHEET_AI_MAX_CELL_CHARS = 200;
 export const CASE_SHEET_AI_MAX_CHARS = 9000;
 
+/** Same key the portal Hide button stores on `portal_hidden_case_handling_applicants`. */
+export function normalizeCaseHandlingApplicantKey(value: string): string {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[?؟!.,;:!'"()[\]{}]/g, ' ')
+    .replace(/[^a-z0-9\u0590-\u05ff]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Drop applicant rows staff hid on this lead. Those people belong to another file, so the AI
+ * must not treat them as applicants here.
+ */
+export function omitHiddenApplicantRowsFromAiSheets(
+  sheets: CaseSheetAiSheet[],
+  hiddenKeys: Iterable<string> | null | undefined,
+): CaseSheetAiSheet[] {
+  const hidden = new Set(
+    [...(hiddenKeys ?? [])]
+      .map((key) => normalizeCaseHandlingApplicantKey(String(key || '')))
+      .filter(Boolean),
+  );
+  if (!hidden.size) return sheets;
+
+  return sheets.map((sheet) => {
+    const drop = new Set<number>();
+    const valuesByRow = new Map<number, string[]>();
+    for (const cell of sheet.cells ?? []) {
+      const rowIndex = Number(cell?.rowIndex);
+      if (!Number.isInteger(rowIndex)) continue;
+      const list = valuesByRow.get(rowIndex) ?? [];
+      list.push(String(cell?.value ?? ''));
+      valuesByRow.set(rowIndex, list);
+    }
+    for (const [rowIndex, values] of valuesByRow) {
+      if (values.some((value) => hidden.has(normalizeCaseHandlingApplicantKey(value)))) {
+        drop.add(rowIndex);
+      }
+    }
+    if (!drop.size) return sheet;
+    return {
+      ...sheet,
+      cells: (sheet.cells ?? []).filter((cell) => !drop.has(Number(cell.rowIndex))),
+    };
+  });
+}
+
 function cellText(value: unknown): string {
   return String(value ?? '')
     // One line per row, so a stray newline cannot invent a record.
@@ -162,6 +210,7 @@ export const CASE_SHEET_AI_LEGEND = [
   'A "V" in a cell means YES — that document was received, or that step is done. Treat V, v, ✓, ✔ and וי as the same yes. An empty cell means it has NOT been done yet, not that it does not apply.',
   'Dates are written as the case manager typed them, usually day/month/year, and usually the date the document was ordered or requested. Do not reformat them and do not infer a year that is not written.',
   'This is the record of what has actually been done on the case, so use it for what is still outstanding and what the next step is. Where a row or cell is unclear, say that it is unclear rather than guessing what it means, and never invent a row, a date or a status.',
+  'Applicants staff hid on this lead are omitted: they belong to another lead and must be ignored for this file. Do not name them, count them, or ask for their documents on this case.',
 ].join(' ');
 
 /**

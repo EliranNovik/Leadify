@@ -146,6 +146,12 @@ export function germanPortalStageIndex(
   return idx < 0 ? 0 : idx;
 }
 
+/** Document collection table is replaced by application-progress status from this stage on. */
+export function citizenshipPortalDispatchedOrLater(slug: string | null | undefined): boolean {
+  const idx = GERMAN_PORTAL_STAGE_SLUGS.indexOf(slug as GermanPortalStageSlug);
+  return idx >= GERMAN_PORTAL_STAGE_SLUGS.indexOf('applications_dispatched');
+}
+
 export function germanPortalProgressPercent(
   slug: string | null | undefined,
   criminalRecordApplicable: boolean,

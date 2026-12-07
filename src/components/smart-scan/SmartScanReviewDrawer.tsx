@@ -70,9 +70,13 @@ function isPreviewableImage(contentType?: string, filename?: string): boolean {
 function aktenzeichenFromItem(item: SmartScanItem | null | undefined) {
   if (!item) return { referenceNumber: '', eligibilitySection: '', eligibilityLabel: '' };
   const referenceNumber =
-    item.referenceNumber ||
-    extractAktenzeichen(item.summary, item.title, item.originalFilename, item.suggestedFilename) ||
-    '';
+    extractAktenzeichen(
+      item.referenceNumber,
+      item.summary,
+      item.title,
+      item.originalFilename,
+      item.suggestedFilename,
+    ) || '';
   const eligibilitySection =
     item.eligibilitySection || eligibilityFromAktenzeichen(referenceNumber) || '';
   return {
@@ -92,12 +96,29 @@ function firstDetectedPerson(item?: SmartScanItem | null): string {
 }
 
 function AktenzeichenSummary({ item }: { item: SmartScanItem }) {
+  if (/^application$/i.test(String(item.documentType || item.suggestedDocumentType || ''))) return null;
   const { referenceNumber, eligibilitySection, eligibilityLabel } = aktenzeichenFromItem(item);
-  if (!referenceNumber && !eligibilityLabel) return null;
+  const perApplicant = (item.applicantStatuses || []).filter((row) =>
+    Boolean(String(row.referenceNumber || '').trim()),
+  );
+  const distinctRefs = new Set(
+    perApplicant.map((row) => String(row.referenceNumber || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase()),
+  );
+  const showPerApplicant = distinctRefs.size >= 2;
+  if (!referenceNumber && !eligibilityLabel && !showPerApplicant) return null;
   return (
     <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-3 text-sm text-amber-950">
       <p className={fieldLabel}>Ermittlungsschreiben</p>
-      {referenceNumber ? (
+      {showPerApplicant ? (
+        <ul className="mt-2 space-y-1">
+          {perApplicant.map((row) => (
+            <li key={`${row.name}-${row.referenceNumber}`} className="text-sm text-gray-900">
+              <span className="font-medium">{row.name}</span>
+              <span className="ms-2 font-semibold tracking-wide">{row.referenceNumber}</span>
+            </li>
+          ))}
+        </ul>
+      ) : referenceNumber ? (
         <p className="mt-1 text-base font-semibold tracking-wide text-gray-900">{referenceNumber}</p>
       ) : null}
       {eligibilityLabel ? (

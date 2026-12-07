@@ -10,7 +10,12 @@
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 
 import { leadSubEffortIdentityFromClientId } from './leadSubEfforts';
-import { type CaseSheetAiCell, renderCaseSheetsForAi } from './caseSheetAiText';
+import {
+  type CaseSheetAiCell,
+  normalizeCaseHandlingApplicantKey,
+  omitHiddenApplicantRowsFromAiSheets,
+  renderCaseSheetsForAi,
+} from './caseSheetAiText';
 import {
   type CaseSheetCellChange,
   type CaseSheetGrid,
@@ -343,6 +348,84 @@ export function nextCaseSheetName(existing: Iterable<string>): string {
 }
 
 /**
+ * Applicants staff hid on these leads — they belong to another file and the AI must skip them.
+ */
+export async function fetchHiddenCaseHandlingApplicantKeys(
+  supabase: SupabaseClient,
+  args: { newLeadIds?: string[]; legacyLeadIds?: number[] },
+): Promise<{
+  byNewLead: Map<string, Set<string>>;
+  byLegacyLead: Map<number, Set<string>>;
+}> {
+  const byNewLead = new Map<string, Set<string>>();
+  const byLegacyLead = new Map<number, Set<string>>();
+  const newLeadIds = [...new Set((args.newLeadIds ?? []).map((id) => String(id || '').trim()).filter(Boolean))];
+  const legacyLeadIds = [
+    ...new Set(
+      (args.legacyLeadIds ?? []).filter((id): id is number => id != null && Number.isFinite(id)),
+    ),
+  ];
+  if (!newLeadIds.length && !legacyLeadIds.length) return { byNewLead, byLegacyLead };
+
+  try {
+    let query = supabase
+      .from('portal_hidden_case_handling_applicants')
+      .select('new_lead_id, legacy_lead_id, applicant_key');
+    if (newLeadIds.length && legacyLeadIds.length) {
+      query = query.or(
+        `new_lead_id.in.(${newLeadIds.join(',')}),legacy_lead_id.in.(${legacyLeadIds.join(',')})`,
+      );
+    } else if (newLeadIds.length) {
+      query = query.in('new_lead_id', newLeadIds);
+    } else {
+      query = query.in('legacy_lead_id', legacyLeadIds);
+    }
+    const { data, error } = await query;
+    if (error) throw error;
+    for (const row of data ?? []) {
+      const key = normalizeCaseHandlingApplicantKey(String((row as any).applicant_key || ''));
+      if (!key) continue;
+      const newLeadId = (row as any).new_lead_id ? String((row as any).new_lead_id) : '';
+      const legacyLeadId =
+        (row as any).legacy_lead_id != null ? Number((row as any).legacy_lead_id) : null;
+      if (newLeadId) {
+        const set = byNewLead.get(newLeadId) ?? new Set<string>();
+        set.add(key);
+        byNewLead.set(newLeadId, set);
+      }
+      if (legacyLeadId != null && Number.isFinite(legacyLeadId)) {
+        const set = byLegacyLead.get(legacyLeadId) ?? new Set<string>();
+        set.add(key);
+        byLegacyLead.set(legacyLeadId, set);
+      }
+    }
+  } catch (error) {
+    console.warn('[CaseHandling] could not read hidden applicants for AI', error);
+  }
+  return { byNewLead, byLegacyLead };
+}
+
+function hiddenKeysForSheetLead(
+  hidden: {
+    byNewLead: Map<string, Set<string>>;
+    byLegacyLead: Map<number, Set<string>>;
+  },
+  sheet: { newLeadId?: string | null; legacyLeadId?: number | null },
+): Set<string> | undefined {
+  if (sheet.newLeadId) return hidden.byNewLead.get(sheet.newLeadId);
+  if (sheet.legacyLeadId != null) return hidden.byLegacyLead.get(sheet.legacyLeadId);
+  return undefined;
+}
+
+function rowHasHiddenApplicant(
+  cells: Array<{ value: string }>,
+  hiddenKeys: Set<string> | undefined,
+): boolean {
+  if (!hiddenKeys?.size) return false;
+  return cells.some((cell) => hiddenKeys.has(normalizeCaseHandlingApplicantKey(cell.value)));
+}
+
+/**
  * Every sheet the case has, in tab order.
  *
  * Records only — the cells of one sheet are fetched separately, when its tab is opened, so a case
@@ -417,14 +500,25 @@ export async function fetchCaseSheetsTextForAi(
       bySheet.set(key, cells);
     }
 
+    const hidden = await fetchHiddenCaseHandlingApplicantKeys(supabase, {
+      newLeadIds: identity.newLeadId ? [identity.newLeadId] : [],
+      legacyLeadIds: identity.legacyLeadId != null ? [identity.legacyLeadId] : [],
+    });
+    const hiddenKeys =
+      (identity.newLeadId && hidden.byNewLead.get(identity.newLeadId))
+      || (identity.legacyLeadId != null ? hidden.byLegacyLead.get(identity.legacyLeadId) : undefined);
+
     return renderCaseSheetsForAi(
-      sheets.map((sheet) => ({
-        name: sheet.name,
-        rtl: sheet.rtl,
-        columns: sheet.columns,
-        updatedAt: sheet.updatedAt,
-        cells: bySheet.get(sheet.id) ?? [],
-      })),
+      omitHiddenApplicantRowsFromAiSheets(
+        sheets.map((sheet) => ({
+          name: sheet.name,
+          rtl: sheet.rtl,
+          columns: sheet.columns,
+          updatedAt: sheet.updatedAt,
+          cells: bySheet.get(sheet.id) ?? [],
+        })),
+        hiddenKeys,
+      ),
     );
   } catch (error) {
     // Worth a line in the console, not worth failing a summary or an email over.
@@ -1084,11 +1178,18 @@ export async function searchCaseHandlingApplicantsForHeader(
       }
     }
 
+    const hiddenApplicants = await fetchHiddenCaseHandlingApplicantKeys(supabase, {
+      newLeadIds,
+      legacyLeadIds,
+    });
+
     const out: HeaderCaseHandlingApplicantHit[] = [];
     const seenLeads = new Set<string>();
     for (const cell of cellHits) {
       const sheet = sheetById.get(cell.sheetId);
       if (!sheet) continue;
+      const hiddenKeys = hiddenKeysForSheetLead(hiddenApplicants, sheet);
+      if (hiddenKeys?.has(normalizeCaseHandlingApplicantKey(cell.value))) continue;
       const lead =
         (sheet.newLeadId && leadByKey.get(`new:${sheet.newLeadId}`)) ||
         (sheet.legacyLeadId != null && leadByKey.get(`legacy:${sheet.legacyLeadId}`)) ||
@@ -1301,7 +1402,13 @@ export async function searchCaseHandlingForAi(
     }
   }
 
+  const hiddenApplicants = await fetchHiddenCaseHandlingApplicantKeys(supabase, {
+    newLeadIds,
+    legacyLeadIds,
+  });
+
   const hits: CaseHandlingSearchHit[] = [];
+  let skippedHidden = 0;
   for (const key of rowKeys) {
     const match = firstMatchByRow.get(key);
     if (!match) continue;
@@ -1314,9 +1421,19 @@ export async function searchCaseHandlingForAi(
       null;
     if (!lead) continue;
 
+    const hiddenKeys = hiddenKeysForSheetLead(hiddenApplicants, sheet);
+    const rowCells = cellsByRow.get(key) ?? [{ colIndex: match.colIndex, value: match.value }];
+    if (
+      rowHasHiddenApplicant(rowCells, hiddenKeys)
+      || (hiddenKeys?.has(normalizeCaseHandlingApplicantKey(match.value)) ?? false)
+    ) {
+      skippedHidden += 1;
+      continue;
+    }
+
     const summary = summarizeMatchedCaseSheetRow({
       columns: sheet.columns,
-      cells: cellsByRow.get(key) ?? [{ colIndex: match.colIndex, value: match.value }],
+      cells: rowCells,
       matchedColIndex: match.colIndex,
       documentFilter: document && name ? document : undefined,
     });
@@ -1348,7 +1465,9 @@ export async function searchCaseHandlingForAi(
     fuzzy: fuzzySearch || fuzzyHits.length > 0,
     note:
       hits.length === 0
-        ? 'Matched cells were found but no linked lead could be resolved.'
+        ? skippedHidden > 0
+          ? 'That applicant is hidden on the matching Case Handling sheet(s) because they belong to another lead. Ignore them for those files. Do not treat them as an applicant there.'
+          : 'Matched cells were found but no linked lead could be resolved.'
         : fuzzyHits.length > 0
           ? `Close name match (spelling differed). Sheet has: ${fuzzyHits
               .map((hit) => hit.matchedValue)

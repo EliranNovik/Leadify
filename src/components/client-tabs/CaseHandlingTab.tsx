@@ -126,6 +126,7 @@ import {
   viewerColor,
 } from '../../lib/caseSheetApi';
 import { CaseSheetSaveQueue, type CaseSheetSaveStatus } from '../../lib/caseSheetSaveQueue';
+import { saveRecognizedLeadReferenceFromCaseSheets } from '../../lib/caseSheetReference';
 import { CaseSheetShareMenu } from './CaseSheetShareMenu';
 
 /** Long enough to batch a burst of typing, short enough that a handler never doubts it saved. */
@@ -351,7 +352,7 @@ function exportCellStyle(
   return Object.keys(style).length > 0 ? style : undefined;
 }
 
-const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
+const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, onClientUpdate, readOnly }) => {
   const { user, userFullName, isAdmin } = useAuthContext();
 
   const identity = useMemo(() => caseSheetIdentity(client?.id), [client?.id]);
@@ -1406,6 +1407,19 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
             ? `Imported ${sourceFilename}${created.length > 1 ? ` — ${created.length} tabs` : ''}`
             : 'Sheet created',
         );
+
+        if (sourceFilename) {
+          const savedReference = await saveRecognizedLeadReferenceFromCaseSheets({
+            supabase,
+            identity,
+            grids: incoming.map((entry) => entry.grid),
+            existingReference: client?.reference_number,
+          });
+          if (savedReference) {
+            toast.success(`Saved official reference ${savedReference}`);
+            await onClientUpdate?.();
+          }
+        }
       } catch (err) {
         console.error('[CaseHandling] failed to create sheet', err);
         toast.error(err instanceof Error ? err.message : 'Could not create the sheet');
@@ -1413,7 +1427,7 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, readOnly }) => {
         setBusy(false);
       }
     },
-    [identity, selfKey],
+    [client?.reference_number, identity, onClientUpdate, selfKey],
   );
 
   const startSheet = useCallback(

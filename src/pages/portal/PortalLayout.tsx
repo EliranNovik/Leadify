@@ -6,6 +6,7 @@ import {
   ChevronDownIcon,
   DocumentTextIcon,
   FlagIcon,
+  IdentificationIcon,
   Squares2X2Icon,
   UserGroupIcon,
 } from '@heroicons/react/24/outline';
@@ -36,6 +37,7 @@ const PORTAL_NAV_MENUS: Record<string, { id: string; labelKey: string }[]> = {
 
 const PORTAL_NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   summary: Squares2X2Icon,
+  applicants: IdentificationIcon,
   stages: FlagIcon,
   expert: AcademicCapIcon,
   finance: BanknotesIcon,

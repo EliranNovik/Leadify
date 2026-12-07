@@ -143,6 +143,8 @@ export function looksLikePhoneSearchQuery(raw: string): boolean {
 
   const d = phoneDigitsOnly(trimmed);
   if (!d || d.length < 4) return false;
+  // BVA serial typed alone (202507240145) is an Aktenzeichen core, not a phone.
+  if (/^(19|20)\d{6,12}$/.test(d)) return false;
 
   const hasFormatting = trimmed.length > d.length;
   if (hasFormatting && d.length >= 4) return true;
