@@ -4962,8 +4962,9 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     const total = data.rows.reduce((sum: number, r: any) => sum + Number(r.total), 0);
     const totalWithVat = data.addVat ? Math.round(total * 1.18 * 100) / 100 : total;
 
-    // Generate proforma name
-    const proformaName = await generateProformaName();
+    const proformaName =
+      (typeof data.proformaName === 'string' && data.proformaName.trim()) ||
+      (await generateProformaName());
 
     return JSON.stringify({
       client: data.client,
@@ -5004,6 +5005,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
       client: contactName,
       clientId: client?.id, // Keep lead ID for navigation
       contactId: payment.client_id || null, // Add contact ID (client_id from payment plan)
+      proformaName,
       paymentRowId: payment.id,
       payment: payment.value + payment.valueVat,
       base: payment.value,

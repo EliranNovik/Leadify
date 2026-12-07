@@ -54,6 +54,7 @@ import {
   createPaidByOfficeFinanceExpense,
   createPartnerDrawFinanceExpense,
   createRentFinanceExpense,
+  createRentOffice,
   createSubcontractorFinanceExpense,
   ensureFinanceExpenseRegistry,
   fetchActiveLoans,
@@ -290,6 +291,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
   const [marketingSubtype, setMarketingSubtype] = useState<MarketingExpenseSubtype>('media');
   const [rentOffices, setRentOffices] = useState<RentOfficeOption[]>([]);
   const [rentOfficeId, setRentOfficeId] = useState('');
+  const [addingRentOffice, setAddingRentOffice] = useState(false);
+  const [newRentOfficeName, setNewRentOfficeName] = useState('');
+  const [creatingRentOffice, setCreatingRentOffice] = useState(false);
   const [employees, setEmployees] = useState<ActiveStaffEmployee[]>([]);
   const [employeeId, setEmployeeId] = useState('');
   const [employeeSearch, setEmployeeSearch] = useState('');
@@ -420,6 +424,9 @@ const AddExpenseDrawer: React.FC<Props> = ({
     setChannelId('');
     setMarketingSubtype('media');
     setRentOfficeId('');
+    setAddingRentOffice(false);
+    setNewRentOfficeName('');
+    setCreatingRentOffice(false);
     setEmployeeId('');
     setEmployeeSearch('');
     setLoanId('');
@@ -601,6 +608,8 @@ const AddExpenseDrawer: React.FC<Props> = ({
         }
         setAddingOfficeCategory(false);
         setNewOfficeCategoryLabel('');
+        setAddingRentOffice(false);
+        setNewRentOfficeName('');
         if (details.currencyId) setCurrencyId(String(details.currencyId));
         if (details.currencyCode) setIsoCurrency(details.currencyCode);
         if (details.contactId != null) setContactId(String(details.contactId));
@@ -850,6 +859,33 @@ const AddExpenseDrawer: React.FC<Props> = ({
       toast.error(err?.message || 'Could not add the category');
     } finally {
       setCreatingOfficeCategory(false);
+    }
+  };
+
+  const handleCreateRentOffice = async () => {
+    const name = newRentOfficeName.trim();
+    if (!name) {
+      toast.error('Enter an office name');
+      return;
+    }
+    setCreatingRentOffice(true);
+    try {
+      const { office, alreadyExisted } = await createRentOffice({ name });
+      setRentOffices((prev) => {
+        if (prev.some((row) => row.id === office.id)) {
+          return prev.map((row) => (row.id === office.id ? office : row));
+        }
+        return [...prev, office];
+      });
+      setRentOfficeId(String(office.id));
+      setAddingRentOffice(false);
+      setNewRentOfficeName('');
+      toast.success(alreadyExisted ? `${office.name} already exists — selected it` : `${office.name} added`);
+    } catch (err: any) {
+      console.error('[AddExpenseDrawer] create rent office:', err);
+      toast.error(err?.message || 'Could not add the office');
+    } finally {
+      setCreatingRentOffice(false);
     }
   };
 
@@ -2320,18 +2356,85 @@ const AddExpenseDrawer: React.FC<Props> = ({
 
           {kind === 'rent' ? (
             <FinanceOutlinedField label="Office">
-              <select
-                className={FINANCE_OUTLINED_SELECT}
-                value={rentOfficeId}
-                onChange={(e) => setRentOfficeId(e.target.value)}
-              >
-                <option value="">Select office</option>
-                {rentOffices.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.name}
-                  </option>
-                ))}
-              </select>
+              {addingRentOffice ? (
+                <div className="space-y-2">
+                  <input
+                    className={FINANCE_OUTLINED_CONTROL}
+                    placeholder="e.g. Ramat Gan Agent"
+                    value={newRentOfficeName}
+                    onChange={(e) => setNewRentOfficeName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setAddingRentOffice(false);
+                        setNewRentOfficeName('');
+                        return;
+                      }
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (!creatingRentOffice) void handleCreateRentOffice();
+                      }
+                    }}
+                    disabled={saving || editLoading || creatingRentOffice}
+                    autoFocus
+                  />
+                  <div className="flex items-center gap-2 px-1">
+                    <button
+                      type="button"
+                      className="inline-flex h-9 items-center justify-center gap-1.5 rounded-full bg-[#391BC8] px-4 text-sm font-semibold text-white transition hover:bg-[#2f16aa] disabled:opacity-50"
+                      onClick={() => void handleCreateRentOffice()}
+                      disabled={
+                        saving || editLoading || creatingRentOffice || !newRentOfficeName.trim()
+                      }
+                    >
+                      {creatingRentOffice ? (
+                        <span className="loading loading-spinner loading-xs" />
+                      ) : (
+                        <PlusIcon className="h-4 w-4" />
+                      )}
+                      Save office
+                    </button>
+                    <button
+                      type="button"
+                      className="inline-flex h-9 items-center justify-center rounded-full px-3 text-sm font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                      onClick={() => {
+                        setAddingRentOffice(false);
+                        setNewRentOfficeName('');
+                      }}
+                      disabled={creatingRentOffice}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <select
+                    className={FINANCE_OUTLINED_SELECT}
+                    value={rentOfficeId}
+                    onChange={(e) => setRentOfficeId(e.target.value)}
+                    disabled={saving || editLoading}
+                  >
+                    <option value="">Select office</option>
+                    {rentOffices.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1.5 px-1 text-sm font-medium text-[#391BC8] transition hover:text-[#2f16aa]"
+                    onClick={() => {
+                      setAddingRentOffice(true);
+                      setNewRentOfficeName('');
+                    }}
+                    disabled={saving || editLoading}
+                  >
+                    <PlusIcon className="h-4 w-4" />
+                    Add office location
+                  </button>
+                </div>
+              )}
             </FinanceOutlinedField>
           ) : null}
 

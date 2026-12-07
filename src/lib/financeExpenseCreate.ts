@@ -2508,6 +2508,94 @@ export async function createMarketingFinanceExpense(input: CreateMarketingFinanc
   return { destinationId: String(data.id), entryId, updated: false, needsConfirm: false };
 }
 
+export type RentOfficeRecord = { id: number; name: string };
+
+/**
+ * Creates (or reactivates) an office location used by rent expenses.
+ * Duplicate names are reused instead of inserting a second row.
+ */
+export async function createRentOffice(input: { name: string }): Promise<{
+  office: RentOfficeRecord;
+  alreadyExisted: boolean;
+}> {
+  const name = String(input.name ?? '').trim();
+  if (!name) throw new Error('Enter an office name');
+  if (name.length > 200) throw new Error('Office name is too long');
+
+  const { data: existingRows, error: existingError } = await supabase
+    .from('rent_offices')
+    .select('id, name, is_active, sort_order')
+    .ilike('name', name)
+    .limit(10);
+  if (existingError) throw existingError;
+
+  const exact = (existingRows || []).find(
+    (row: { name?: string | null }) =>
+      String(row.name ?? '')
+        .trim()
+        .toLowerCase() === name.toLowerCase(),
+  ) as { id: number; name: string | null; is_active: boolean | null } | undefined;
+
+  if (exact) {
+    if (!exact.is_active) {
+      const { data: reactivated, error: reactivateError } = await supabase
+        .from('rent_offices')
+        .update({ is_active: true })
+        .eq('id', exact.id)
+        .select('id, name')
+        .single();
+      if (reactivateError) throw reactivateError;
+      return {
+        office: {
+          id: Number(reactivated.id),
+          name: String(reactivated.name || name),
+        },
+        alreadyExisted: false,
+      };
+    }
+    return {
+      office: { id: Number(exact.id), name: String(exact.name || name) },
+      alreadyExisted: true,
+    };
+  }
+
+  const { data: maxRow } = await supabase
+    .from('rent_offices')
+    .select('sort_order')
+    .order('sort_order', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const sortOrder = (Number(maxRow?.sort_order) || 0) + 1;
+
+  const { data, error } = await supabase
+    .from('rent_offices')
+    .insert({
+      name,
+      is_active: true,
+      sort_order: sortOrder,
+    })
+    .select('id, name')
+    .single();
+
+  if (error) {
+    const code = (error as { code?: string }).code;
+    if (code === '23505') {
+      throw new Error(`${name} already exists`);
+    }
+    if (code === '42703' && /created_by/i.test(error.message || '')) {
+      throw new Error(
+        'Office locations are missing a database column. Run sql/2026-12-07_rent_offices_created_by.sql in Supabase, then try again.',
+      );
+    }
+    throw error;
+  }
+
+  return {
+    office: { id: Number(data.id), name: String(data.name || name) },
+    alreadyExisted: false,
+  };
+}
+
 export type CreateRentFinanceExpenseInput = {
   officeId: number;
   officeName: string;
