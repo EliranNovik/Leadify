@@ -57,6 +57,7 @@ import {
   normalizeHighlight,
   parseCellKey,
   parsePastedBlock,
+  serializeRangeAsClipboard,
   renameColumn,
   resolveCellBackground,
   setCell,
@@ -148,6 +149,47 @@ test('a clipboard block splits on tabs and newlines the way Excel writes it', ()
   // Excel appends a trailing newline to a copied selection.
   assert.deepEqual(parsePastedBlock('a\tb\r\n'), [['a', 'b']]);
   assert.deepEqual(parsePastedBlock(''), []);
+});
+
+test('a selected block copies as tab-separated rows the way Excel reads it', () => {
+  let grid = createEmptyGrid();
+  grid = setCell(grid, 0, 0, 'Name').grid;
+  grid = setCell(grid, 0, 1, 'Birthdate').grid;
+  grid = setCell(grid, 1, 0, 'Caley').grid;
+  grid = setCell(grid, 1, 1, '26.02.1997').grid;
+
+  const copied = serializeRangeAsClipboard(grid, {
+    anchor: { rowIndex: 0, colIndex: 0 },
+    focus: { rowIndex: 1, colIndex: 1 },
+  });
+  assert.deepEqual(parsePastedBlock(copied), [
+    ['Name', 'Birthdate'],
+    ['Caley', '26.02.1997'],
+  ]);
+});
+
+test('a selected row copies every column, including blank cells in the middle', () => {
+  let grid = createEmptyGrid();
+  grid = setCell(grid, 2, 0, 'Sumi').grid;
+  grid = setCell(grid, 2, 2, '18.04.1962').grid;
+
+  const copied = serializeRangeAsClipboard(grid, {
+    anchor: { rowIndex: 2, colIndex: 0 },
+    focus: { rowIndex: 2, colIndex: 2 },
+  });
+  assert.deepEqual(parsePastedBlock(copied), [['Sumi', '', '18.04.1962']]);
+});
+
+test('a selected column copies every row in that column', () => {
+  let grid = createEmptyGrid();
+  grid = setCell(grid, 0, 1, 'Birthdate').grid;
+  grid = setCell(grid, 1, 1, '26.02.1997').grid;
+
+  const copied = serializeRangeAsClipboard(grid, {
+    anchor: { rowIndex: 0, colIndex: 1 },
+    focus: { rowIndex: 1, colIndex: 1 },
+  });
+  assert.deepEqual(parsePastedBlock(copied), [['Birthdate'], ['26.02.1997']]);
 });
 
 test('a paste lands at the anchor and reports every cell it changed', () => {

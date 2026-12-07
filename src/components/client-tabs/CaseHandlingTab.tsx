@@ -85,6 +85,7 @@ import {
   isRowFullySelected,
   normalizeHighlight,
   parsePastedBlock,
+  serializeRangeAsClipboard,
   rangeBounds,
   rangeCellCount,
   rangeCells,
@@ -163,6 +164,33 @@ const CELL_BORDER = '1.5px solid #374151';
 /** Aliases for the library's selection types, so the markup below reads as it did before. */
 type Selection = CaseSheetCellRef;
 type SelectionRange = CaseSheetRange;
+
+function isEditableClipboardTarget(target: EventTarget | null): boolean {
+  const el = target instanceof HTMLElement ? target : null;
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = (el as HTMLInputElement).type?.toLowerCase() || 'text';
+    return (
+      type !== 'button'
+      && type !== 'checkbox'
+      && type !== 'radio'
+      && type !== 'file'
+      && type !== 'submit'
+      && type !== 'reset'
+      && type !== 'hidden'
+      && type !== 'range'
+    );
+  }
+  return Boolean(el.closest('textarea, select, [contenteditable="true"]'));
+}
+
+function isInsideCaseSheetEditor(target: EventTarget | null): boolean {
+  const el = target instanceof HTMLElement ? target : null;
+  return Boolean(el?.closest('[data-case-sheet-editor]'));
+}
 
 /**
  * The inline style for a cell, shared by the text and the input that floats over it.
@@ -378,6 +406,14 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, onClientUpdate, rea
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<string>('');
   const [editingHeader, setEditingHeader] = useState<number | null>(null);
+  const rangeRef = useRef<SelectionRange | null>(null);
+  const editingRef = useRef(false);
+  const editingHeaderRef = useRef<number | null>(null);
+  const sheetClipboardActiveRef = useRef(false);
+  const editorRootRef = useRef<HTMLDivElement | null>(null);
+  rangeRef.current = range;
+  editingRef.current = editing;
+  editingHeaderRef.current = editingHeader;
   /** Mirrors the stacks' depth, which lives in a ref: the buttons have to re-render when it moves. */
   const [historyDepth, setHistoryDepth] = useState({ past: 0, future: 0 });
 
@@ -1004,6 +1040,7 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, onClientUpdate, rea
       setDragging(true);
       setEditing(false);
       setRange(bandRange(band, from, index, current));
+      editorRootRef.current?.focus({ preventScroll: true });
     },
     [range, commitPending],
   );
@@ -1138,6 +1175,8 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, onClientUpdate, rea
               ? getCell(gridRef.current, current.anchor.rowIndex, current.anchor.colIndex)
               : '',
           );
+        } else {
+          editorRootRef.current?.focus({ preventScroll: true });
         }
         return current;
       });
@@ -1259,30 +1298,114 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, onClientUpdate, rea
 
   /**
    * A pasted block from Excel or Sheets fills the cells to the right and below, rather than landing
-   * as one long value in the selected cell.
+   * as one long value in the selected cell. Anchored at the top-left of the selection, the way Excel
+   * does, so a row copied from the gutter pastes into the row that is marked rather than the cell
+   * the drag happened to start on.
    */
-  const handlePaste = useCallback(
-    (event: React.ClipboardEvent<HTMLInputElement>) => {
-      if (!range || !gridRef.current) return;
+  const pasteBlock = useCallback(
+    (text: string, options?: { allowSingle?: boolean }): boolean => {
+      if (!canEdit) return false;
       const current = gridRef.current;
-      const anchor = range.anchor;
+      const selection = rangeRef.current;
+      if (!current || !selection) return false;
 
-      const text = event.clipboardData?.getData('text/plain') ?? '';
       const block = parsePastedBlock(text);
-      // A single value is an ordinary edit, so the input keeps its own behaviour.
-      if (block.length <= 1 && (block[0]?.length ?? 0) <= 1) return;
+      if (block.length === 0) return false;
+      if (!options?.allowSingle && block.length <= 1 && (block[0]?.length ?? 0) <= 1) {
+        return false;
+      }
 
-      event.preventDefault();
-      const result = applyPastedBlock(current, anchor.rowIndex, anchor.colIndex, block);
+      const { rowFrom, colFrom } = rangeBounds(selection);
+      const result = applyPastedBlock(current, rowFrom, colFrom, block);
+      if (result.changes.length === 0 && result.grid === current) return false;
+
       shapeDirtyRef.current = true;
       recordHistory(current, result.grid);
       setGrid(result.grid);
-      setDraft(getCell(result.grid, anchor.rowIndex, anchor.colIndex));
+      setDraft(getCell(result.grid, rowFrom, colFrom));
       queueChanges(result.changes);
       toast.success(`Pasted ${result.changes.length} cells`);
+      return true;
     },
-    [range, queueChanges, recordHistory],
+    [canEdit, queueChanges, recordHistory],
   );
+
+  const handlePaste = useCallback(
+    (event: React.ClipboardEvent<HTMLInputElement>) => {
+      const text = event.clipboardData?.getData('text/plain') ?? '';
+      if (!pasteBlock(text)) return;
+      event.preventDefault();
+    },
+    [pasteBlock],
+  );
+
+  const copySelection = useCallback((): string | null => {
+    const current = gridRef.current;
+    const selection = rangeRef.current;
+    if (!current || !selection) return null;
+    return serializeRangeAsClipboard(current, selection);
+  }, []);
+
+  const shouldHandleSheetClipboard = useCallback((target: EventTarget | null): boolean => {
+    if (!rangeRef.current) return false;
+    if (editingHeaderRef.current != null && isEditableClipboardTarget(target)) return false;
+    // A focused cell input keeps native copy so a handler can copy part of the value they typed.
+    if (editingRef.current && isEditableClipboardTarget(target)) return false;
+    if (isEditableClipboardTarget(target) && !isInsideCaseSheetEditor(target)) return false;
+    if (isInsideCaseSheetEditor(target)) return true;
+    return sheetClipboardActiveRef.current;
+  }, []);
+
+  /*
+   * The grid is not a native text selection: only the active cell is an input, and a row or column
+   * click leaves no caret at all. Without this, ⌘C copies nothing (or the last focused field).
+   */
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      sheetClipboardActiveRef.current = isInsideCaseSheetEditor(event.target);
+    };
+
+    const onCopy = (event: ClipboardEvent) => {
+      if (!shouldHandleSheetClipboard(event.target)) return;
+      const text = copySelection();
+      if (text == null) return;
+      event.preventDefault();
+      event.clipboardData?.setData('text/plain', text);
+    };
+
+    const onPaste = (event: ClipboardEvent) => {
+      if (!canEdit) return;
+      if (editingRef.current || editingHeaderRef.current != null) return;
+      if (!shouldHandleSheetClipboard(event.target)) return;
+      const text = event.clipboardData?.getData('text/plain') ?? '';
+      if (!pasteBlock(text, { allowSingle: true })) return;
+      event.preventDefault();
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.metaKey && !event.ctrlKey) return;
+      if (event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== 'c') return;
+      if (!shouldHandleSheetClipboard(event.target)) return;
+      const text = copySelection();
+      if (text == null) return;
+      event.preventDefault();
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(text).catch(() => undefined);
+      }
+    };
+
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('copy', onCopy);
+    document.addEventListener('paste', onPaste);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('copy', onCopy);
+      document.removeEventListener('paste', onPaste);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [canEdit, copySelection, pasteBlock, shouldHandleSheetClipboard]);
 
   const handleDeleteRow = useCallback(
     (rowIndex: number) => {
@@ -1833,7 +1956,12 @@ const CaseHandlingTab: React.FC<ClientTabProps> = ({ client, onClientUpdate, rea
 
   const sheetView = (
     /* Full page, the column is the window's height, which is what lets the grid take the slack. */
-    <div className={`flex flex-col gap-3 ${fullscreen ? 'h-full' : ''}`}>
+    <div
+      ref={editorRootRef}
+      data-case-sheet-editor="true"
+      tabIndex={0}
+      className={`flex flex-col gap-3 outline-none ${fullscreen ? 'h-full' : ''}`}
+    >
       <div className="flex flex-wrap items-center gap-3 px-1">
         <div className="flex items-center gap-2 font-semibold text-gray-900">
           <TableCellsIcon className="w-5 h-5 text-primary" />

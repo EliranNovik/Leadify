@@ -847,6 +847,34 @@ export function parsePastedBlock(text: string): string[][] {
 }
 
 /**
+ * Serialises a selection the way Excel and Sheets put it on the clipboard: columns tab-separated,
+ * rows newline-separated. Empty cells stay as empty fields so the rectangle keeps its shape.
+ */
+export function serializeRangeAsClipboard(
+  grid: CaseSheetGrid,
+  range: CaseSheetRange | null,
+): string {
+  if (!range) return '';
+  const { rowFrom, rowTo, colFrom, colTo } = rangeBounds(range);
+  if (rowTo < rowFrom || colTo < colFrom) return '';
+
+  const lines: string[] = [];
+  for (let rowIndex = rowFrom; rowIndex <= rowTo; rowIndex += 1) {
+    const cells: string[] = [];
+    for (let colIndex = colFrom; colIndex <= colTo; colIndex += 1) {
+      cells.push(
+        getCell(grid, rowIndex, colIndex)
+          .replace(/\t/g, ' ')
+          .replace(/\r?\n/g, ' '),
+      );
+    }
+    lines.push(cells.join('\t'));
+  }
+  // Excel appends a trailing newline to a copied block; parsePastedBlock strips it on the way back.
+  return `${lines.join('\n')}\n`;
+}
+
+/**
  * Lays a pasted block down with its top-left corner at the given cell.
  *
  * Returns the changes as well as the grid because each one has to be saved and broadcast; a paste is

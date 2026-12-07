@@ -8,6 +8,7 @@ import {
   applicantKeyFromRow,
   collectApplicantDocumentColumns,
   extractCaseHandlingApplicants,
+  isCaseHandlingMetaColumn,
   rowMatchesHiddenApplicant,
 } from './caseHandlingApplicants';
 
@@ -181,4 +182,88 @@ test('header rows are not treated as applicants', () => {
     },
   ]);
   assert.deepEqual(applicants, []);
+});
+
+test('a new in-app Name and Birthdate sheet lists applicants without document columns', () => {
+  const applicants = extractCaseHandlingApplicants([
+    {
+      columns: ['A', 'B', 'C', 'D', 'E', 'F'],
+      cells: [
+        { rowIndex: 0, colIndex: 0, value: 'Name' },
+        { rowIndex: 0, colIndex: 1, value: 'Birthdate' },
+        { rowIndex: 1, colIndex: 0, value: 'Caley' },
+        { rowIndex: 1, colIndex: 1, value: '26.02.1997' },
+        { rowIndex: 2, colIndex: 0, value: 'Daniel' },
+        { rowIndex: 2, colIndex: 1, value: '14.10.1991' },
+        { rowIndex: 3, colIndex: 0, value: 'Sumi' },
+        { rowIndex: 3, colIndex: 1, value: '18.04.1962' },
+        { rowIndex: 4, colIndex: 0, value: 'Julian' },
+        { rowIndex: 4, colIndex: 1, value: '16.07.2003' },
+      ],
+    },
+  ]);
+
+  assert.equal(applicants.length, 4);
+  assert.deepEqual(
+    applicants.map((row) => row.nameEn).sort(),
+    ['Caley', 'Daniel', 'Julian', 'Sumi'],
+  );
+  assert.equal(applicants.find((row) => row.nameEn === 'Caley')?.birthDate, '26.02.1997');
+  assert.equal(applicants.find((row) => row.nameEn === 'Julian')?.birthDate, '16.07.2003');
+  assert.equal(applicants.every((row) => row.documents.length === 0), true);
+});
+
+test('Birth Certificate is a document column, not the date of birth', () => {
+  assert.equal(isCaseHandlingMetaColumn('Birthdate'), true);
+  assert.equal(isCaseHandlingMetaColumn('Birth Certificate'), false);
+  assert.equal(isCaseHandlingMetaColumn('Marriage Cert.'), false);
+
+  const applicants = extractCaseHandlingApplicants([
+    {
+      columns: ['A', 'B', 'C', 'D', 'E', 'F'],
+      cells: [
+        { rowIndex: 0, colIndex: 0, value: 'Name' },
+        { rowIndex: 0, colIndex: 1, value: 'Birthdate' },
+        { rowIndex: 0, colIndex: 2, value: 'German Forms' },
+        { rowIndex: 0, colIndex: 3, value: 'POA' },
+        { rowIndex: 0, colIndex: 4, value: 'Birth Certificate' },
+        { rowIndex: 0, colIndex: 5, value: 'Marriage Cert.' },
+        { rowIndex: 1, colIndex: 0, value: 'Caley Joseph Berney' },
+        { rowIndex: 1, colIndex: 1, value: '26.02.1997' },
+        { rowIndex: 1, colIndex: 2, value: 'done' },
+        { rowIndex: 1, colIndex: 3, value: 'done' },
+        { rowIndex: 1, colIndex: 4, value: 'done' },
+        { rowIndex: 1, colIndex: 5, value: 'done' },
+      ],
+    },
+  ]);
+
+  assert.equal(applicants.length, 1);
+  assert.equal(applicants[0].nameEn, 'Caley Joseph Berney');
+  assert.equal(applicants[0].birthDate, '26.02.1997');
+  assert.deepEqual(
+    collectApplicantDocumentColumns(applicants, 'en').map((column) => column.label),
+    ['German Forms', 'POA', 'Birth Certificate', 'Marriage Cert.'],
+  );
+  assert.equal(
+    applicants[0].documents.find((doc) => doc.column === 'Birth Certificate')?.status,
+    'received',
+  );
+});
+
+test('a Hebrew name column without documents still lists the applicant', () => {
+  const applicants = extractCaseHandlingApplicants([
+    {
+      columns: ['שם', 'תאריך לידה'],
+      cells: [
+        { rowIndex: 0, colIndex: 0, value: 'שם' },
+        { rowIndex: 0, colIndex: 1, value: 'תאריך לידה' },
+        { rowIndex: 1, colIndex: 0, value: 'סומי ברני' },
+        { rowIndex: 1, colIndex: 1, value: '18.04.1962' },
+      ],
+    },
+  ]);
+  assert.equal(applicants.length, 1);
+  assert.equal(applicants[0].nameHe, 'סומי ברני');
+  assert.equal(applicants[0].birthDate, '18.04.1962');
 });

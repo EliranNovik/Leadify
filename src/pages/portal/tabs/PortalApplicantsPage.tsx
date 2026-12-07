@@ -81,6 +81,28 @@ function hasHebrew(text: string): boolean {
   return /[\u0590-\u05FF]/.test(text);
 }
 
+function ApplicantNameBlock({
+  name,
+  birthDate,
+  birthdateLabel,
+}: {
+  name: string;
+  birthDate?: string;
+  birthdateLabel: string;
+}) {
+  const dob = String(birthDate || '').trim();
+  return (
+    <div className="min-w-0">
+      <p className="font-semibold text-[#16161d]">{name}</p>
+      {dob ? (
+        <p className="mt-0.5 text-[11px] font-medium text-[#9ca3af]">
+          {birthdateLabel}: {dob}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function ReferenceBox({ value }: { value?: string }) {
   const text = String(value || '').trim();
   if (!text) {
@@ -274,8 +296,12 @@ const PortalApplicantsPage: React.FC<Props> = ({
                       key={`${key || name}-progress-${index}`}
                       className="border-b border-[rgba(20,20,30,0.06)] last:border-b-0"
                     >
-                      <th className="px-5 py-4 text-start align-middle font-semibold text-[#16161d]">
-                        {name || t('applicantsPanel.title')}
+                      <th className="px-5 py-4 text-start align-middle">
+                        <ApplicantNameBlock
+                          name={name || t('applicantsPanel.title')}
+                          birthDate={applicant.birthDate}
+                          birthdateLabel={t('applicantsPanel.birthdate')}
+                        />
                       </th>
                       {showReferenceColumn ? (
                         <td className="px-5 py-4">
@@ -337,10 +363,14 @@ const PortalApplicantsPage: React.FC<Props> = ({
                           key={`${key || name}-${index}`}
                           className={`border-b border-[rgba(20,20,30,0.06)] last:border-b-0 ${hidden ? 'opacity-55' : ''}`}
                         >
-                          <th className="sticky start-0 bg-white px-4 py-3 text-start font-semibold text-[#16161d]">
+                          <th className="sticky start-0 bg-white px-4 py-3 text-start">
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0">
-                                <p>{name || t('applicantsPanel.title')}</p>
+                                <ApplicantNameBlock
+                                  name={name || t('applicantsPanel.title')}
+                                  birthDate={applicant.birthDate}
+                                  birthdateLabel={t('applicantsPanel.birthdate')}
+                                />
                                 {canEdit && hidden ? (
                                   <p className="mt-0.5 text-[11px] font-medium text-[#9ca3af]">
                                     {t('applicantsPanel.hiddenFromClients')}
@@ -412,6 +442,11 @@ const PortalApplicantsPage: React.FC<Props> = ({
                       <h3 className="text-lg font-semibold text-[#16161d]">
                         {name || t('applicantsPanel.title')}
                       </h3>
+                      {applicant.birthDate ? (
+                        <p className="mt-0.5 text-xs font-medium text-[#9ca3af]">
+                          {t('applicantsPanel.birthdate')}: {applicant.birthDate}
+                        </p>
+                      ) : null}
                       {canEdit && hidden ? (
                         <p className="mt-0.5 text-[11px] font-medium text-[#9ca3af]">
                           {t('applicantsPanel.hiddenFromClients')}

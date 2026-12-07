@@ -40,6 +40,7 @@ export type CaseHandlingApplicantDocument = {
 export type CaseHandlingApplicant = {
   nameHe: string;
   nameEn: string;
+  birthDate?: string;
   referenceNumber?: string;
   documents: CaseHandlingApplicantDocument[];
 };
@@ -58,13 +59,26 @@ function hasLatin(text: string): boolean {
   return /[A-Za-z]/.test(text);
 }
 
+function looksLikeDocumentColumn(title: string): boolean {
+  const text = String(title || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return false;
+  return /תעודת|ייפוי|דרכון|פספורט|טופס|אפוסטיל|תמצית|צילום|certificate|\bcerts?\b|passport|apostille|application|\bpoa\b|power of attorney|registry|id card|\bforms?\b/i.test(
+    text,
+  );
+}
+
 export function isCaseHandlingMetaColumn(column: string): boolean {
   const text = String(column || '').trim();
   if (!text) return true;
   if (/^[A-Z]{1,2}$/.test(text)) return true;
   if (isCaseHandlingReferenceColumn(text)) return true;
+  if (isBirthdateColumn(text)) return true;
+  // Birth Certificate / ID card / POA are documents. A naive /^birth/ match used to hide them.
+  if (looksLikeDocumentColumn(text)) return false;
   return (
-    /^(שם|name|מצב|status|סטטוס|תאריך|date|dob|birth|id\b|ת\.?\s*ז|קשר|relation|הערות|notes?|age|גיל)/i.test(
+    /^(שם|name|מצב|status|סטטוס|תאריך|date|dob|id\b|ת\.?\s*ז|קשר|relation|הערות|notes?|age|גיל)/i.test(
       text,
     ) || /בלועזית|latin|english name|full name|passport name/i.test(text)
   );
@@ -76,7 +90,16 @@ function isLatinNameColumn(title: string): boolean {
     .trim();
   if (!text) return false;
   return /בלועזית|latin|english name|full name|passport name|שם לועזי|לועזי/i.test(text)
-    || /^(name|english name|latin name)$/i.test(text);
+    || /^(name|english name|latin name|first name|applicant)$/i.test(text);
+}
+
+function isBirthdateColumn(title: string): boolean {
+  const text = String(title || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return false;
+  return /^(birth\s*date|birthdate|date of birth|d\.?o\.?b\.?|תאריך לידה)$/i.test(text)
+    || /birth\s*date|date of birth|תאריך\s*לידה/i.test(text);
 }
 
 function isHebrewNameColumn(title: string): boolean {
@@ -93,9 +116,7 @@ function isDocumentColumnTitle(title: string): boolean {
     .trim();
   if (!text || isCaseHandlingMetaColumn(text)) return false;
   if (/^[A-Z]{1,2}$/.test(text)) return false;
-  return /תעודת|ייפוי|דרכון|פספורט|טופס|אפוסטיל|תמצית|צילום|certificate|passport|apostille|application|poa|power of attorney|registry|id card/i.test(
-    text,
-  );
+  return looksLikeDocumentColumn(text);
 }
 
 function looksLikePersonName(value: string): boolean {
@@ -219,6 +240,25 @@ function referenceColumnIndex(columns: string[]): number | null {
     if (isCaseHandlingReferenceColumn(columns[col] || '')) return col;
   }
   return null;
+}
+
+function birthdateColumnIndex(columns: string[]): number | null {
+  for (let col = 0; col < columns.length; col += 1) {
+    if (isBirthdateColumn(columns[col] || '')) return col;
+  }
+  return null;
+}
+
+function birthdateFromRow(
+  cells: Array<{ colIndex: number; value: string }>,
+  colIndex: number | null,
+): string {
+  const text = valueAt(cells, colIndex);
+  if (!text) return '';
+  if (/^\d{1,2}[./-]\d{1,2}([./-]\d{2,4})?$/.test(text)) return text;
+  if (/^\d{4}[./-]\d{1,2}[./-]\d{1,2}$/.test(text)) return text;
+  if (text.length <= 32 && /\d/.test(text) && /[./-]/.test(text)) return text;
+  return text.length <= 24 ? text : '';
 }
 
 function referenceFromRow(
@@ -364,8 +404,11 @@ export function extractCaseHandlingApplicants(
     const { columns, headerRowIndex } = resolveSheetColumns(storedColumns(sheet.columns), rows);
     const nameCols = nameColumnIndexes(columns);
     const refCol = referenceColumnIndex(columns);
+    const birthCol = birthdateColumnIndex(columns);
     const skipCols = new Set(
-      [nameCols.he, nameCols.en, nameCols.any, refCol].filter((col): col is number => col != null),
+      [nameCols.he, nameCols.en, nameCols.any, refCol, birthCol].filter(
+        (col): col is number => col != null,
+      ),
     );
 
     const rowIndexes = [...rows.keys()].sort((a, b) => a - b);
@@ -376,13 +419,20 @@ export function extractCaseHandlingApplicants(
       if (!names) continue;
       const documents = documentsFromRow(columns, rowCells, skipCols);
       const referenceNumber = referenceFromRow(rowCells, refCol);
-      if (!rowHasDocumentActivity(documents) && !referenceNumber) {
-        const strongName = looksLikePersonName(names.nameHe) && looksLikePersonName(names.nameEn);
-        if (!strongName) continue;
+      const birthDate = birthdateFromRow(rowCells, birthCol);
+      // New in-app sheets are often Name + Birthdate with no document ticks yet.
+      // Keep Latin name-column rows and bilingual rows; skip Hebrew-only labels
+      // such as a partial name sitting above the filled English row.
+      if (!rowHasDocumentActivity(documents) && !referenceNumber && !birthDate) {
+        const fromLatinNameColumn =
+          Boolean(names.nameEn) && (nameCols.en != null || nameCols.any != null);
+        const bilingual = Boolean(names.nameHe && names.nameEn);
+        if (!fromLatinNameColumn && !bilingual) continue;
       }
       const applicant: CaseHandlingApplicant = {
         nameHe: names.nameHe,
         nameEn: names.nameEn,
+        birthDate: birthDate || undefined,
         referenceNumber: referenceNumber || undefined,
         documents,
       };
@@ -396,6 +446,7 @@ export function extractCaseHandlingApplicants(
       merged.set(key, {
         nameHe: existing.nameHe || applicant.nameHe,
         nameEn: existing.nameEn || applicant.nameEn,
+        birthDate: existing.birthDate || applicant.birthDate,
         referenceNumber: existing.referenceNumber || applicant.referenceNumber,
         documents: mergeDocuments(existing.documents, applicant.documents),
       });
