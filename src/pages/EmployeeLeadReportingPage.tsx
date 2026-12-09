@@ -12,14 +12,19 @@ import LeadAllocationSliders, {
 import AddLeadToAllocationModal from '../components/employeeLeadReporting/AddLeadToAllocationModal';
 import LeadAllocationBudgetAssistModal from '../components/employeeLeadReporting/LeadAllocationBudgetAssistModal';
 import LeadAllocationSavedModal from '../components/employeeLeadReporting/LeadAllocationSavedModal';
+import LeadAllocationHoursShortfallModal from '../components/employeeLeadReporting/LeadAllocationHoursShortfallModal';
 import LeadAllocationOvertimeApprovalModal from '../components/employeeLeadReporting/LeadAllocationOvertimeApprovalModal';
 import WorkEffortAllocator from '../components/employeeLeadReporting/WorkEffortAllocator';
 import AllocationAreaSidebar from '../components/employeeLeadReporting/AllocationAreaSidebar';
 import {
   addLeadToAllocationBuckets,
+  allocationHoursOverflowMs,
+  allocationHoursShortfallMs,
   allocationOverflowPercent,
   allocationRowFromCombinedLead,
   allocationPercentToWorkedMs,
+  balanceFilledDayAllocationToWorkedHours,
+  dayAllocationHasFilledShares,
   buildAllocationDayWorkedMs,
   canAccessLeadTimeReport,
   dailyAllocationGrandTotal,
@@ -33,7 +38,6 @@ import {
   enrichAllocationLeadDisplayMeta,
   formatAllocationPercent,
   formatAllocationWorkedDuration,
-  isAllocationDisplayTotalComplete,
   formatLeadAllocationMissingDayMenuLabel,
   formatLeadAllocationMissingDayTabLabel,
   getJerusalemTodayIsoDate,
@@ -49,6 +53,7 @@ import {
   rebalanceFlexAllocationBuckets,
   resolveLegacyLeadDisplayNumbers,
   replaceDailyEffortAllocations,
+  rescaleDayAllocationToWorkedMs,
   saveDailyAllocation,
   scaleSharesTo100,
   setLeadAllocationPercentDraft,
@@ -225,6 +230,21 @@ function timeInputPlusHours(fromTime: string, hours: number): string {
   return `${hh}:${mm}`;
 }
 
+function timeInputPlusMs(fromTime: string, ms: number): string {
+  return timeInputPlusHours(fromTime, Math.max(0, ms) / 3_600_000);
+}
+
+type SaveAllocationOptions = {
+  overtimeReason?: string;
+  skipHoursShortfall?: boolean;
+  nextRows?: LeadAllocationRow[];
+  nextOtherWorkPercent?: number;
+  nextEffortDrafts?: Record<string, EffortTimeDraft>;
+  nextFromTime?: string;
+  nextToTime?: string;
+  nextHoursAdjusted?: boolean;
+};
+
 type HoursEditSnapshot = {
   fromTime: string;
   toTime: string;
@@ -329,6 +349,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
   const [editSnapshot, setEditSnapshot] = useState<AllocationEditSnapshot | null>(null);
   const [addLeadModalOpen, setAddLeadModalOpen] = useState(false);
   const [savedThanksOpen, setSavedThanksOpen] = useState(false);
+  const [hoursShortfallOpen, setHoursShortfallOpen] = useState(false);
   const [recordedDayWorkedMs, setRecordedDayWorkedMs] = useState(0);
   const [budgetHints, setBudgetHints] = useState<LeadAllocationBudgetHint[]>([]);
   const [budgetViolations, setBudgetViolations] = useState<LeadAllocationBudgetViolation[]>([]);
@@ -875,20 +896,34 @@ const EmployeeLeadReportingPage: React.FC = () => {
       ? allocationOverflowPercent(includedRows, otherWorkPercent)
       : Math.max(0, Math.round(grandTotal) - 100);
   const isOverAllocated = overAllocatedBy > 0;
-  const dayTotalLabel = formatAllocationPercent(grandTotal);
+  const allocatedMs = allocationPercentToWorkedMs(dayWorkedMs, grandTotal);
+  const hoursShortfallMsValue = allocationHoursShortfallMs(dayWorkedMs, grandTotal);
+  const hoursOverflowMsValue = allocationHoursOverflowMs(dayWorkedMs, grandTotal);
+  const isHoursOverAllocated =
+    dayWorkedMs > 0 ? hoursOverflowMsValue > 0 : isOverAllocated;
+  const isHoursShort = dayWorkedMs > 0 && hoursShortfallMsValue > 0;
   const allocationStatus = isAllocationLocked
     ? null
-    : isOverAllocated
-      ? `This day is ${dayTotalLabel}%. Take off ${formatAllocationPercent(overAllocatedBy)}% to save.`
-      : isAllocationDisplayTotalComplete(grandTotal)
-        ? 'This day is 100%. Ready to save.'
-        : grandTotal > 0.01
-          ? `This day is ${dayTotalLabel}%. Ready to save as entered.`
+    : isHoursOverAllocated
+      ? dayWorkedMs > 0
+        ? `Allocated ${formatAllocationWorkedDuration(allocatedMs)} of ${formatAllocationWorkedDuration(dayWorkedMs)} worked. Take off ${formatAllocationWorkedDuration(hoursOverflowMsValue || allocationPercentToWorkedMs(dayWorkedMs, overAllocatedBy))} to save.`
+        : `This day is over-allocated. Take time off and save.`
+      : isHoursShort
+        ? `Allocated ${formatAllocationWorkedDuration(allocatedMs)} of ${formatAllocationWorkedDuration(dayWorkedMs)} worked.`
+        : allocatedMs > 0 || grandTotal > 0.01
+          ? dayWorkedMs > 0
+            ? `Allocated ${formatAllocationWorkedDuration(allocatedMs)} of ${formatAllocationWorkedDuration(dayWorkedMs)} worked. Ready to save.`
+            : 'Ready to save as entered.'
           : 'Nothing allocated yet.';
-  // Save is allowed whenever something is allocated and the day is not over 100%.
   const canSave = handlingSelected
     ? includedRows.length > 0 || Number(otherWorkPercent) > 0 || effortItems.length > 0
     : effortItems.length > 0;
+  const hourShareState = {
+    rows,
+    otherWorkPercent,
+    effortDrafts,
+  };
+  const canAutoBalanceHours = dayAllocationHasFilledShares(hourShareState);
   const existingLeadKeys = useMemo(() => new Set(rows.map((row) => row.key)), [rows]);
 
   const handleStartEdit = () => {
@@ -1039,25 +1074,63 @@ const EmployeeLeadReportingPage: React.FC = () => {
     setToTime(nextTo);
   };
 
-  const handleSave = async (options: { overtimeReason?: string } = {}) => {
+  const handleSave = async (options: SaveAllocationOptions = {}) => {
     if (!employeeContext) return;
-    if (!canSave) {
+
+    const saveRows = options.nextRows ?? rows;
+    const saveOtherWorkPercent = options.nextOtherWorkPercent ?? otherWorkPercent;
+    const saveEffortDrafts = options.nextEffortDrafts ?? effortDrafts;
+    const saveFromTime = options.nextFromTime ?? fromTime;
+    const saveToTime = options.nextToTime ?? toTime;
+    const saveIncluded = saveRows.filter((row) => row.included);
+    const saveEffortItems = effortInputsFromDrafts(
+      WORK_AREAS.map((area) => area.id),
+      saveEffortDrafts,
+      customEfforts,
+    );
+    const saveGrandTotal =
+      (handlingSelected ? dailyAllocationGrandTotal(saveIncluded, saveOtherWorkPercent) : 0)
+      + saveEffortItems.reduce((sum, item) => sum + item.percent, 0);
+    const saveManualIntervalMs = workIntervalDurationMs(workDate, saveFromTime, saveToTime);
+    const saveWritingHours = Boolean(options.nextHoursAdjusted) || writingHours;
+    const saveWorkedMs =
+      saveWritingHours && saveManualIntervalMs > 0 ? saveManualIntervalMs : recordedDayWorkedMs;
+    const saveCanSave = handlingSelected
+      ? saveIncluded.length > 0 || Number(saveOtherWorkPercent) > 0 || saveEffortItems.length > 0
+      : saveEffortItems.length > 0;
+    const saveOverflowMs = allocationHoursOverflowMs(saveWorkedMs, saveGrandTotal);
+    const saveShortfallMs = allocationHoursShortfallMs(saveWorkedMs, saveGrandTotal);
+    const saveOverAllocated =
+      saveWorkedMs > 0
+        ? saveOverflowMs > 0
+        : (handlingSelected && saveEffortItems.length === 0
+            ? allocationOverflowPercent(saveIncluded, saveOtherWorkPercent)
+            : Math.max(0, Math.round(saveGrandTotal) - 100)) > 0;
+
+    if (!saveCanSave) {
       toast.error('Allocate time on a lead, other work, or an effort before saving.');
       return;
     }
-    if (isOverAllocated) {
+    if (saveOverAllocated) {
+      const allocated = allocationPercentToWorkedMs(saveWorkedMs, saveGrandTotal);
       toast.error(
-        `Your day adds up to ${formatAllocationPercent(grandTotal)}%. You can allocate at most 100% — take off ${formatAllocationPercent(overAllocatedBy)}% and save again.`,
+        saveWorkedMs > 0
+          ? `You've allocated ${formatAllocationWorkedDuration(allocated)} but only worked ${formatAllocationWorkedDuration(saveWorkedMs)}. Reduce the allocations and save again.`
+          : 'Allocated time is more than the work day. Reduce the allocations and save again.',
       );
       return;
     }
+    if (!options.skipHoursShortfall && saveShortfallMs > 0) {
+      setHoursShortfallOpen(true);
+      return;
+    }
 
-    if (writingHours) {
-      if (!fromTime || !toTime) {
+    if (saveWritingHours) {
+      if (!saveFromTime || !saveToTime) {
         toast.error('Enter from and to times for your work day.');
         return;
       }
-      if (manualIntervalMs <= 0) {
+      if (saveManualIntervalMs <= 0) {
         toast.error('To time must be after from time.');
         return;
       }
@@ -1070,14 +1143,14 @@ const EmployeeLeadReportingPage: React.FC = () => {
     setSaving(true);
     setCheckingBudget(true);
     try {
-      let effectiveWorkedMs = dayWorkedMs;
+      let effectiveWorkedMs = saveWorkedMs;
 
-      if (writingHours && fromTime && toTime && locationId) {
-        const needsApproval = clockSessionExceedsOvertimeBase(fromTime, toTime, minHours);
+      if (saveWritingHours && saveFromTime && saveToTime && locationId) {
+        const needsApproval = clockSessionExceedsOvertimeBase(saveFromTime, saveToTime, minHours);
         const reason = options.overtimeReason?.trim() || '';
 
         if (needsApproval && (storedHoursApproved || storedHoursAwaitingReply)) {
-          effectiveWorkedMs = workIntervalDurationMs(workDate, fromTime, toTime);
+          effectiveWorkedMs = workIntervalDurationMs(workDate, saveFromTime, saveToTime);
         } else if (needsApproval && !reason) {
           setOvertimePrompt('before-save');
           return;
@@ -1088,15 +1161,15 @@ const EmployeeLeadReportingPage: React.FC = () => {
               employeeId: employeeContext.employeeId,
               userId: employeeContext.userId,
               date: workDate,
-              clockInTime: fromTime,
-              clockOutTime: toTime,
+              clockInTime: saveFromTime,
+              clockOutTime: saveToTime,
               locationId: Number(locationId),
               approvalDeferred: true,
             });
             setStoredOvertime({
               sessionId,
-              clockInTime: fromTime,
-              clockOutTime: toTime,
+              clockInTime: saveFromTime,
+              clockOutTime: saveToTime,
               notes: null,
               locationId: Number(locationId),
               clockOutLocationId: Number(locationId),
@@ -1106,7 +1179,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
               mimeType: null,
             });
           }
-          const totalMinutes = Math.round(workIntervalDurationMs(workDate, fromTime, toTime) / 60000);
+          const totalMinutes = Math.round(workIntervalDurationMs(workDate, saveFromTime, saveToTime) / 60000);
           const workplace = locations.find((item) => item.id === Number(locationId))?.name || 'Not set';
           await requestMichaelOvertimeApproval({
             employeeId: employeeContext.employeeId,
@@ -1114,8 +1187,8 @@ const EmployeeLeadReportingPage: React.FC = () => {
             hours: formatOvertimeHoursPlaceholder({
               minutes: overtimeMinutesBeyondBase(totalMinutes, minHours),
               dateKey: workDate,
-              from: fromTime,
-              to: toTime,
+              from: saveFromTime,
+              to: saveToTime,
             }),
             workplace,
             date: formatOvertimeDatePlaceholder([workDate]),
@@ -1123,7 +1196,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
           });
           setOvertimeRequestStatus('pending');
           persistLastSelectedWorkplaceId(Number(locationId));
-          effectiveWorkedMs = workIntervalDurationMs(workDate, fromTime, toTime);
+          effectiveWorkedMs = workIntervalDurationMs(workDate, saveFromTime, saveToTime);
           setRecordedDayWorkedMs(effectiveWorkedMs);
           toast.success('Message sent to Michael Decker. Your extra hours are waiting for his approval.');
         } else {
@@ -1131,12 +1204,12 @@ const EmployeeLeadReportingPage: React.FC = () => {
             employeeId: employeeContext.employeeId,
             userId: employeeContext.userId,
             date: workDate,
-            clockInTime: fromTime,
-            clockOutTime: toTime,
+            clockInTime: saveFromTime,
+            clockOutTime: saveToTime,
             locationId: Number(locationId),
           });
           persistLastSelectedWorkplaceId(Number(locationId));
-          effectiveWorkedMs = workIntervalDurationMs(workDate, fromTime, toTime);
+          effectiveWorkedMs = workIntervalDurationMs(workDate, saveFromTime, saveToTime);
           setRecordedDayWorkedMs(effectiveWorkedMs);
           setStoredOvertime(null);
           setOvertimeRequestStatus(null);
@@ -1147,18 +1220,18 @@ const EmployeeLeadReportingPage: React.FC = () => {
       }
 
       const effectiveOtherMax = otherWorkPercentCap(effectiveWorkedMs, minHours);
-      const handlingOnly = handlingSelected && effortItems.length === 0;
+      const handlingOnly = handlingSelected && saveEffortItems.length === 0;
 
       let saved: EmployeeDailyAllocation;
       if (handlingOnly) {
-        const normalized = normalizeAllocationForSave(rows, otherWorkPercent, effectiveOtherMax);
+        const normalized = normalizeAllocationForSave(saveRows, saveOtherWorkPercent, effectiveOtherMax);
         setRows(normalized.rows);
         setOtherWorkPercent(normalized.otherWorkPercent);
 
         const normalizedIncluded = normalized.rows.filter((row) => row.included);
         if (!isDailyAllocationValid(normalizedIncluded, normalized.otherWorkPercent, effectiveOtherMax)) {
           toast.error(
-            `Allocation must be at most 100%, with other work capped at ${effectiveOtherMax}%. Adjust and try again.`,
+            'Could not save this allocation. Check other-work hours and try again.',
           );
           return;
         }
@@ -1216,18 +1289,18 @@ const EmployeeLeadReportingPage: React.FC = () => {
         }
         setEffortDrafts({});
       } else {
-        const leadRows = handlingSelected ? rows.filter((row) => row.included) : [];
-        const otherShare = handlingSelected ? Number(otherWorkPercent) || 0 : 0;
+        const leadRows = handlingSelected ? saveRows.filter((row) => row.included) : [];
+        const otherShare = handlingSelected ? Number(saveOtherWorkPercent) || 0 : 0;
         const scaled = scaleSharesTo100([
           ...leadRows.map((row) => row.percent),
           otherShare,
-          ...effortItems.map((item) => item.percent),
+          ...saveEffortItems.map((item) => item.percent),
         ]);
         const scaledOther = scaled[leadRows.length] ?? 0;
         const scaledSum = scaled.reduce((sum, value) => sum + value, 0);
         if (scaledSum > 100.01) {
           toast.error(
-            `Your day adds up to ${formatAllocationPercent(scaledSum)}%. You can allocate at most 100%.`,
+            'Allocated time is more than the hours worked. Reduce the allocations and save again.',
           );
           return;
         }
@@ -1243,12 +1316,12 @@ const EmployeeLeadReportingPage: React.FC = () => {
           leadRows.map((row, index) => [row.key, scaledLeadPercents[index] ?? row.percent]),
         );
         const nextRows = handlingSelected
-          ? rows.map((row) =>
+          ? saveRows.map((row) =>
               row.included ? { ...row, percent: leadPercentByKey.get(row.key) ?? row.percent } : row,
             )
-          : rows.map((row) => ({ ...row, included: false, percent: 0, pinned: false }));
-        const nextEffortDrafts = { ...effortDrafts };
-        const savedEfforts = effortItems.map((item, index) => {
+          : saveRows.map((row) => ({ ...row, included: false, percent: 0, pinned: false }));
+        const nextEffortDrafts = { ...saveEffortDrafts };
+        const savedEfforts = saveEffortItems.map((item, index) => {
           const percent = scaledEffortPercents[index] ?? item.percent;
           nextEffortDrafts[item.effortId] = {
             percent,
@@ -1325,6 +1398,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
         excludedDates: employeeContext.leadTimeReportingExcludedDates,
       });
       notifyLeadAllocationSaved(workDate);
+      setHoursShortfallOpen(false);
       setSavedThanksOpen(true);
     } catch (error) {
       console.error('[EmployeeLeadReportingPage] save failed:', error);
@@ -1333,6 +1407,70 @@ const EmployeeLeadReportingPage: React.FC = () => {
       setCheckingBudget(false);
       setSaving(false);
     }
+  };
+
+  const handleAutoBalanceHoursAndSubmit = () => {
+    const balanced = balanceFilledDayAllocationToWorkedHours({
+      rows,
+      otherWorkPercent,
+      effortDrafts,
+    }, otherWorkMax);
+    const nextEffortItems = effortInputsFromDrafts(
+      WORK_AREAS.map((area) => area.id),
+      balanced.effortDrafts,
+      customEfforts,
+    );
+    const nextGrand =
+      (handlingSelected
+        ? dailyAllocationGrandTotal(
+            balanced.rows.filter((row) => row.included),
+            balanced.otherWorkPercent,
+          )
+        : 0)
+      + nextEffortItems.reduce((sum, item) => sum + item.percent, 0);
+    if (allocationHoursShortfallMs(dayWorkedMs, nextGrand) > 0) {
+      toast.error(
+        'Leftover time cannot go on other work — it is capped. Add hours on a lead, or match time worked to allocated hours.',
+      );
+      return;
+    }
+    setRows(balanced.rows);
+    setOtherWorkPercent(balanced.otherWorkPercent);
+    setEffortDrafts(balanced.effortDrafts);
+    setHoursShortfallOpen(false);
+    void handleSave({
+      skipHoursShortfall: true,
+      nextRows: balanced.rows,
+      nextOtherWorkPercent: balanced.otherWorkPercent,
+      nextEffortDrafts: balanced.effortDrafts,
+    });
+  };
+
+  const handleMatchWorkedHoursToAllocated = () => {
+    if (!(allocatedMs > 0) || !(dayWorkedMs > 0)) return;
+    const start = fromTime || DEFAULT_BASE_HOURS_FROM;
+    const end = timeInputPlusMs(start, allocatedMs);
+    const rescaled = rescaleDayAllocationToWorkedMs(
+      { rows, otherWorkPercent, effortDrafts },
+      dayWorkedMs,
+      allocatedMs,
+    );
+    setFromTime(start);
+    setToTime(end);
+    setHoursAdjusted(true);
+    setRows(rescaled.rows);
+    setOtherWorkPercent(rescaled.otherWorkPercent);
+    setEffortDrafts(rescaled.effortDrafts);
+    setHoursShortfallOpen(false);
+    void handleSave({
+      skipHoursShortfall: true,
+      nextRows: rescaled.rows,
+      nextOtherWorkPercent: rescaled.otherWorkPercent,
+      nextEffortDrafts: rescaled.effortDrafts,
+      nextFromTime: start,
+      nextToTime: end,
+      nextHoursAdjusted: true,
+    });
   };
 
   /** Send Michael the reason for overtime that is already saved on this day. */
@@ -1471,7 +1609,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
     <div className="flex w-full flex-col gap-2 rounded-[18px] bg-white p-3 shadow-sm">
       <p
         className={`text-xs leading-snug ${
-          isOverAllocated && !isAllocationLocked ? 'font-semibold text-rose-600' : 'text-gray-500'
+          isHoursOverAllocated && !isAllocationLocked ? 'font-semibold text-rose-600' : 'text-gray-500'
         }`}
       >
         {isAllocationLocked && lastSavedAt
@@ -1485,11 +1623,13 @@ const EmployeeLeadReportingPage: React.FC = () => {
         type="button"
         className="btn btn-primary btn-sm h-9 min-h-9 w-full rounded-xl"
         disabled={
-          isAllocationLocked ? saving : !canSave || isOverAllocated || saving || checkingBudget
+          isAllocationLocked ? saving : !canSave || isHoursOverAllocated || saving || checkingBudget
         }
         title={
-          isOverAllocated && !isAllocationLocked
-            ? `Take off ${formatAllocationPercent(overAllocatedBy)}% to save`
+          isHoursOverAllocated && !isAllocationLocked
+            ? dayWorkedMs > 0
+              ? `Take off ${formatAllocationWorkedDuration(hoursOverflowMsValue)} to save`
+              : 'Reduce allocated time to save'
             : undefined
         }
         onClick={() => {
@@ -1541,7 +1681,7 @@ const EmployeeLeadReportingPage: React.FC = () => {
         <AllocationAreaSidebar
           className="flex flex-col"
           activeId={activeAreaId}
-          overAllocated={isOverAllocated && !isAllocationLocked}
+          overAllocated={isHoursOverAllocated && !isAllocationLocked}
           dayTotal={
             dayWorkedMs > 0
               ? formatAllocationWorkedDuration(allocationPercentToWorkedMs(dayWorkedMs, grandTotal))
@@ -1883,6 +2023,23 @@ const EmployeeLeadReportingPage: React.FC = () => {
             onClose={() => {
               if (saving) return;
               setOvertimePrompt(null);
+            }}
+          />
+
+          <LeadAllocationHoursShortfallModal
+            open={hoursShortfallOpen}
+            workedMs={dayWorkedMs}
+            allocatedMs={allocatedMs}
+            shortfallMs={hoursShortfallMsValue}
+            canAutoBalance={canAutoBalanceHours}
+            canMatchWorkedHours={allocatedMs > 0}
+            busy={saving || checkingBudget}
+            onAutoBalance={handleAutoBalanceHoursAndSubmit}
+            onCorrectManually={() => setHoursShortfallOpen(false)}
+            onMatchWorkedHours={handleMatchWorkedHoursToAllocated}
+            onClose={() => {
+              if (saving) return;
+              setHoursShortfallOpen(false);
             }}
           />
 

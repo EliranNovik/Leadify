@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 
 import {
   ALLOCATION_MAX_TOTAL_PERCENT,
+  allocationHoursOverflowMs,
+  allocationHoursShortfallMs,
   allocationOverflowPercent,
+  allocationPercentToWorkedMs,
+  balanceFilledDayAllocationToWorkedHours,
+  dayAllocationHasFilledShares,
   formatLeadAllocationMissingDayMenuLabel,
   formatLeadAllocationMissingDayTabLabel,
   isAllocationOverAllocated,
@@ -11,6 +16,8 @@ import {
   isAllocationDisplayTotalComplete,
   isDailyAllocationValid,
   normalizeAllocationForSave,
+  rescaleDayAllocationToWorkedMs,
+  scalePositiveSharesTo100,
   scaleSharesTo100,
   setLeadAllocationPercentDraft,
   setOtherWorkAllocationPercentDraft,
@@ -260,4 +267,89 @@ test('today and yesterday keep their names in the menu, with the date beside the
 test('an unusable date is handed back as it came, not as a broken label', () => {
   assert.equal(formatLeadAllocationMissingDayMenuLabel('', '2026-10-14'), '');
   assert.equal(formatLeadAllocationMissingDayMenuLabel('not-a-date', '2026-10-14'), 'not-a-date');
+});
+
+test('a minute of unallocated time counts as a shortfall, a rounding gap does not', () => {
+  const eightHours = 8 * 3_600_000;
+  assert.equal(allocationHoursShortfallMs(eightHours, 100), 0);
+  assert.ok(allocationHoursShortfallMs(eightHours, 75) > 0);
+  assert.equal(allocationHoursShortfallMs(eightHours, 75), eightHours - allocationPercentToWorkedMs(eightHours, 75));
+  assert.equal(allocationHoursOverflowMs(eightHours, 100), 0);
+  assert.equal(allocationHoursShortfallMs(0, 40), 0);
+});
+
+test('positive shares absorb leftover time and zeros stay empty', () => {
+  assert.deepEqual(scalePositiveSharesTo100([20, 0, 30]), [40, 0, 60]);
+  assert.deepEqual(scalePositiveSharesTo100([0, 0, 0]), [0, 0, 0]);
+  const balanced = scalePositiveSharesTo100([10, 10, 5]);
+  assert.equal(Math.round(balanced.reduce((sum, value) => sum + value, 0)), 100);
+});
+
+test('auto-balance only adds time to leads and efforts that already have hours', () => {
+  const rows = draftRows(
+    { key: 'a', percent: 20 },
+    { key: 'b', percent: 0 },
+    { key: 'c', percent: 30 },
+  );
+  const next = balanceFilledDayAllocationToWorkedHours({
+    rows,
+    otherWorkPercent: 0,
+    effortDrafts: { 'sales.meetings': { percent: 10 } },
+  });
+  assert.equal(next.rows.find((row) => row.key === 'b')?.percent, 0);
+  assert.equal(next.otherWorkPercent, 0);
+  assert.equal(Math.round(next.rows.find((row) => row.key === 'a')?.percent || 0), 33);
+  assert.equal(Math.round(next.rows.find((row) => row.key === 'c')?.percent || 0), 50);
+  assert.equal(Math.round(next.effortDrafts['sales.meetings'].percent), 17);
+  assert.equal(
+    Math.round(
+      next.rows.filter((row) => row.included).reduce((sum, row) => sum + row.percent, 0)
+        + next.otherWorkPercent
+        + next.effortDrafts['sales.meetings'].percent,
+    ),
+    100,
+  );
+  assert.equal(dayAllocationHasFilledShares({ rows, otherWorkPercent: 0, effortDrafts: {} }), true);
+});
+
+test('auto-balance keeps other work within its cap and fills leftover time on leads', () => {
+  const rows = draftRows({ key: 'a', percent: 20 }, { key: 'b', percent: 0 });
+  const next = balanceFilledDayAllocationToWorkedHours({
+    rows,
+    otherWorkPercent: 20,
+    effortDrafts: {},
+  }, 30);
+  assert.ok((next.otherWorkPercent || 0) <= 30);
+  assert.equal(next.rows.find((row) => row.key === 'b')?.percent, 0);
+  assert.equal(
+    Math.round(
+      next.rows.filter((row) => row.included).reduce((sum, row) => sum + row.percent, 0)
+        + next.otherWorkPercent,
+    ),
+    100,
+  );
+});
+
+test('auto-balance cannot fill the day when only capped other work has hours', () => {
+  const next = balanceFilledDayAllocationToWorkedHours({
+    rows: draftRows({ key: 'a', percent: 0 }),
+    otherWorkPercent: 20,
+    effortDrafts: {},
+  }, 30);
+  assert.equal(next.otherWorkPercent, 30);
+  assert.equal(next.rows.find((row) => row.key === 'a')?.percent, 0);
+});
+
+test('shortening the work day keeps the same minutes on each filled line', () => {
+  const eightHours = 8 * 3_600_000;
+  const sixHours = 6 * 3_600_000;
+  const rows = draftRows({ key: 'a', percent: 50 }, { key: 'b', percent: 25 });
+  const next = rescaleDayAllocationToWorkedMs(
+    { rows, otherWorkPercent: 0, effortDrafts: {} },
+    eightHours,
+    sixHours,
+  );
+  // 4h + 2h of an 8h day become 66.67% + 33.33% of a 6h day.
+  assert.equal(Math.round(next.rows.find((row) => row.key === 'a')?.percent || 0), 67);
+  assert.equal(Math.round(next.rows.find((row) => row.key === 'b')?.percent || 0), 33);
 });

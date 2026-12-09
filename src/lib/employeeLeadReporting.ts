@@ -1957,6 +1957,179 @@ export function scaleSharesTo100(values: number[]): number[] {
   return scaled;
 }
 
+/** One minute — below this, worked vs allocated is treated as a rounding match. */
+export const ALLOCATION_HOUR_MATCH_MS = 60_000;
+
+export function allocationHoursShortfallMs(
+  dayWorkedMs: number,
+  allocatedPercent: number,
+): number {
+  const worked = Math.max(0, Number(dayWorkedMs) || 0);
+  if (worked <= 0) return 0;
+  const allocated = allocationPercentToWorkedMs(worked, allocatedPercent);
+  const short = worked - allocated;
+  return short >= ALLOCATION_HOUR_MATCH_MS ? short : 0;
+}
+
+export function allocationHoursOverflowMs(
+  dayWorkedMs: number,
+  allocatedPercent: number,
+): number {
+  const worked = Math.max(0, Number(dayWorkedMs) || 0);
+  if (worked <= 0) return 0;
+  const allocated = allocationPercentToWorkedMs(worked, allocatedPercent);
+  const over = allocated - worked;
+  return over >= ALLOCATION_HOUR_MATCH_MS ? over : 0;
+}
+
+/**
+ * Stretch every positive share so they fill 100% of the day. Zeros stay zero — only lines the
+ * person already put time on absorb the remainder.
+ */
+export function scalePositiveSharesToTarget(values: number[], target: number): number[] {
+  const safe = values.map((value) => Math.max(0, Number(value) || 0));
+  const clampedTarget = Math.max(0, Math.min(ALLOCATION_MAX_TOTAL_PERCENT, Math.round(Number(target) || 0)));
+  const positiveIndexes = safe
+    .map((value, index) => (value > 0 ? index : -1))
+    .filter((index) => index >= 0);
+  if (positiveIndexes.length === 0) return safe;
+  if (clampedTarget <= 0) {
+    const next = [...safe];
+    positiveIndexes.forEach((index) => {
+      next[index] = 0;
+    });
+    return next;
+  }
+
+  const positives = positiveIndexes.map((index) => safe[index]);
+  const sum = positives.reduce((total, value) => total + value, 0);
+  if (sum <= 0) return safe;
+
+  const rounded = positives.map((value) => Math.round((value / sum) * clampedTarget * 100) / 100);
+  const drift =
+    Math.round((clampedTarget - rounded.reduce((total, value) => total + value, 0)) * 100) / 100;
+  if (drift !== 0) {
+    let index = 0;
+    rounded.forEach((value, i) => {
+      if (value > rounded[index]) index = i;
+    });
+    rounded[index] = Math.max(0, Math.round((rounded[index] + drift) * 100) / 100);
+  }
+
+  const next = [...safe];
+  positiveIndexes.forEach((sourceIndex, i) => {
+    next[sourceIndex] = rounded[i];
+  });
+  return next;
+}
+
+export function scalePositiveSharesTo100(values: number[]): number[] {
+  return scalePositiveSharesToTarget(values, ALLOCATION_MAX_TOTAL_PERCENT);
+}
+
+export type DayAllocationHourState<T extends { percent: number }> = {
+  rows: LeadAllocationRowState[];
+  otherWorkPercent: number;
+  effortDrafts: Record<string, T>;
+};
+
+function mapDayAllocationShares<T extends { percent: number }>(
+  state: DayAllocationHourState<T>,
+  mapPercent: (percent: number) => number,
+  thenBalancePositive: boolean,
+): DayAllocationHourState<T> {
+  const effortIds = Object.keys(state.effortDrafts);
+  const included = state.rows.filter((row) => row.included);
+  const values = [
+    ...included.map((row) => mapPercent(Number(row.percent) || 0)),
+    mapPercent(Number(state.otherWorkPercent) || 0),
+    ...effortIds.map((id) => mapPercent(Number(state.effortDrafts[id]?.percent) || 0)),
+  ];
+  const nextValues = thenBalancePositive ? scalePositiveSharesTo100(values) : values;
+
+  let cursor = 0;
+  const rows = state.rows.map((row) => {
+    if (!row.included) return { ...row, percent: 0 };
+    const percent = Math.max(0, nextValues[cursor] ?? 0);
+    cursor += 1;
+    return { ...row, percent };
+  });
+  const otherWorkPercent = Math.max(0, nextValues[cursor] ?? 0);
+  cursor += 1;
+  const effortDrafts = { ...state.effortDrafts };
+  for (const id of effortIds) {
+    const current = effortDrafts[id];
+    if (!current) continue;
+    effortDrafts[id] = {
+      ...current,
+      percent: Math.max(0, nextValues[cursor] ?? current.percent),
+    };
+    cursor += 1;
+  }
+  return { rows, otherWorkPercent, effortDrafts };
+}
+
+/** Spread leftover worked time onto every line that already has hours, then the day is full. */
+export function balanceFilledDayAllocationToWorkedHours<T extends { percent: number }>(
+  state: DayAllocationHourState<T>,
+  maxOtherWorkPercent: number = 100,
+): DayAllocationHourState<T> {
+  const balanced = mapDayAllocationShares(state, (percent) => percent, true);
+  const cap = normalizeOtherWorkCap(maxOtherWorkPercent);
+  if (balanced.otherWorkPercent <= cap) return balanced;
+
+  const leftover = Math.max(0, ALLOCATION_MAX_TOTAL_PERCENT - cap);
+  const effortIds = Object.keys(balanced.effortDrafts);
+  const rest = [
+    ...balanced.rows.filter((row) => row.included).map((row) => Number(row.percent) || 0),
+    ...effortIds.map((id) => Number(balanced.effortDrafts[id]?.percent) || 0),
+  ];
+  const scaledRest = scalePositiveSharesToTarget(rest, leftover);
+  let cursor = 0;
+  const rows = balanced.rows.map((row) => {
+    if (!row.included) return { ...row, percent: 0 };
+    const percent = scaledRest[cursor] ?? 0;
+    cursor += 1;
+    return { ...row, percent };
+  });
+  const effortDrafts = { ...balanced.effortDrafts };
+  for (const id of effortIds) {
+    const current = effortDrafts[id];
+    if (!current) continue;
+    effortDrafts[id] = { ...current, percent: scaledRest[cursor] ?? current.percent };
+    cursor += 1;
+  }
+  return { rows, otherWorkPercent: cap, effortDrafts };
+}
+
+export function dayAllocationHasFilledShares<T extends { percent: number }>(
+  state: DayAllocationHourState<T>,
+): boolean {
+  if (state.rows.some((row) => row.included && Number(row.percent) > 0)) return true;
+  if (Number(state.otherWorkPercent) > 0) return true;
+  return Object.values(state.effortDrafts).some((draft) => Number(draft?.percent) > 0);
+}
+
+/**
+ * Keep the same clocked minutes on each line after the work-day length changes, so shortening
+ * From–To to the allocated total does not shrink those minutes a second time.
+ */
+export function rescaleDayAllocationToWorkedMs<T extends { percent: number }>(
+  state: DayAllocationHourState<T>,
+  fromWorkedMs: number,
+  toWorkedMs: number,
+): DayAllocationHourState<T> {
+  const fromMs = Math.max(0, Number(fromWorkedMs) || 0);
+  const toMs = Math.max(0, Number(toWorkedMs) || 0);
+  if (fromMs <= 0 || toMs <= 0) return state;
+  const mapped = mapDayAllocationShares(
+    state,
+    (percent) => (allocationPercentToWorkedMs(fromMs, percent) / toMs) * 100,
+    false,
+  );
+  return mapDayAllocationShares(mapped, (percent) => percent, true);
+}
+
 export async function saveDailyAllocation(params: {
   employeeId: number;
   userId: string;

@@ -11,7 +11,6 @@ import {
   formatAllocationPercent,
   formatAllocationWorkedDuration,
   allocationPercentToWorkedMs,
-  isAllocationDisplayTotalComplete,
   snapAllocationPercent,
   setLeadAllocationPercentDraft,
   setOtherWorkAllocationPercentDraft,
@@ -577,15 +576,18 @@ const LeadAllocationSliders: React.FC<LeadAllocationSlidersProps> = ({
   const grandTotal = dailyAllocationGrandTotal(includedRows, otherWorkPercent);
   const shownTotal = dayTotalPercent ?? grandTotal;
   const reservedOutsidePercent = Math.max(0, shownTotal - grandTotal);
-  // Match the badge label (rounded whole %), not a raw float equality check.
-  const isTotalValid = isAllocationDisplayTotalComplete(shownTotal);
-  /*
-   * Over 100% is refused (and drafts clamp so it should not be reachable). Under 100% is saved as
-   * entered — no silent balance-up — so the amber total only means the day is not full yet.
-   */
+  const allocatedMs = allocationPercentToWorkedMs(dayWorkedMs, shownTotal);
+  const hoursComplete =
+    dayWorkedMs > 0
+      ? Math.abs(dayWorkedMs - allocatedMs) < 60_000
+      : Math.round(shownTotal) === 100;
   const overAllocatedBy = allocationOverflowPercent(includedRows, otherWorkPercent);
   const isOverAllocated =
-    dayTotalPercent != null ? shownTotal > 100.01 : overAllocatedBy > 0;
+    dayWorkedMs > 0
+      ? allocatedMs - dayWorkedMs >= 60_000
+      : dayTotalPercent != null
+        ? shownTotal > 100.01
+        : overAllocatedBy > 0;
   const otherWorkCap = Math.max(0, Math.min(100, Math.round(otherWorkMaxPercent)));
 
   const applyChange = (next: LeadAllocationChangeState) => {
@@ -628,27 +630,33 @@ const LeadAllocationSliders: React.FC<LeadAllocationSlidersProps> = ({
             className={`inline-flex items-center gap-2.5 rounded-full pl-2.5 pr-4 py-1.5 shadow-sm ${
               isOverAllocated
                 ? 'bg-gradient-to-r from-rose-500 to-red-600 text-white'
-                : isTotalValid
+                : hoursComplete
                   ? 'bg-gradient-to-r from-emerald-500 to-teal-600 text-white'
                   : 'bg-gradient-to-r from-amber-400 to-orange-500 text-white'
             }`}
             title={
               isOverAllocated
-                ? `${formatAllocationPercent(shownTotal)}% allocated across every area — the maximum is 100%`
-                : isTotalValid
-                  ? 'Every area together is 100%'
-                  : `Every area together is ${formatAllocationPercent(shownTotal)}%`
+                ? dayWorkedMs > 0
+                  ? `Allocated ${formatAllocationWorkedDuration(allocatedMs)} of ${formatAllocationWorkedDuration(dayWorkedMs)} worked`
+                  : `${formatAllocationPercent(shownTotal)}% allocated — more than the work day`
+                : hoursComplete
+                  ? 'Worked hours are fully allocated'
+                  : dayWorkedMs > 0
+                    ? `Allocated ${formatAllocationWorkedDuration(allocatedMs)} of ${formatAllocationWorkedDuration(dayWorkedMs)} worked`
+                    : `Allocated ${formatAllocationPercent(shownTotal)}%`
             }
           >
             <span className="flex h-8 w-8 items-center justify-center rounded-full bg-white/20 text-xs font-bold">
-              {isTotalValid ? '✓' : '!'}
+              {hoursComplete ? '✓' : '!'}
             </span>
             <span className="leading-tight">
               <span className="block text-[10px] font-semibold uppercase tracking-wider opacity-90">
                 {isOverAllocated ? 'Over the day' : 'Day total'}
               </span>
               <span className="text-base font-bold">
-                {formatAllocationPercent(shownTotal)}%
+                {dayWorkedMs > 0
+                  ? formatAllocationWorkedDuration(allocatedMs)
+                  : `${formatAllocationPercent(shownTotal)}%`}
               </span>
             </span>
           </div>
