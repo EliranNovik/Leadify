@@ -1314,91 +1314,16 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     }, 100);
   };
 
-  // Track which messages we've already attempted to fix to prevent infinite loops
-  const fixedMessageIdsRef = useRef<Set<number>>(new Set());
-
-  // Automatically fix message status when whatsapp_message_id exists but status is "failed"
-  // This means the message was sent successfully but DB status update failed
-  const autoFixMessageStatus = useCallback(async (messagesToFix: WhatsAppMessage[]) => {
-    const messagesNeedingFix = messagesToFix.filter(
-      msg =>
-        msg.whatsapp_status === 'failed' &&
-        msg.whatsapp_message_id &&
-        msg.id &&
-        !fixedMessageIdsRef.current.has(msg.id) // Don't re-fix messages we've already fixed
-    );
-
-    if (messagesNeedingFix.length === 0) return;
-
-    // Mark these messages as being fixed to prevent duplicate fixes
-    messagesNeedingFix.forEach(msg => {
-      if (msg.id) fixedMessageIdsRef.current.add(msg.id);
-    });
-
-    // Update all messages in batch
-    const updatePromises = messagesNeedingFix.map(async (message) => {
-      try {
-        const { error } = await supabase
-          .from('whatsapp_messages')
-          .update({
-            whatsapp_status: 'delivered', // Update to delivered since message was accepted by WhatsApp
-            error_message: null // Clear error message since it was a DB update failure, not a send failure
-          })
-          .eq('id', message.id);
-
-        if (error) {
-          console.error(`Error auto-fixing message status for message ${message.id}:`, error);
-          // Remove from fixed set if update failed so we can retry
-          if (message.id) fixedMessageIdsRef.current.delete(message.id);
-          return null;
-        }
-
-        return message.id;
-      } catch (error) {
-        console.error(`Error auto-fixing message status for message ${message.id}:`, error);
-        // Remove from fixed set if update failed so we can retry
-        if (message.id) fixedMessageIdsRef.current.delete(message.id);
-        return null;
-      }
-    });
-
-    const fixedIds = (await Promise.all(updatePromises)).filter(Boolean);
-
-    if (fixedIds.length > 0) {
-      console.log(`✅ Auto-fixed ${fixedIds.length} message status(es) from "failed" to "delivered"`);
-
-      // Update local state to reflect the fix
-      const updateMessageState = (prevMessages: WhatsAppMessage[]) =>
-        prevMessages.map(msg =>
-          fixedIds.includes(msg.id)
-            ? { ...msg, whatsapp_status: 'delivered' as const, error_message: undefined }
-            : msg
-        );
-
-      setMessages(updateMessageState);
-      setAllMessages(updateMessageState as any);
-
-      // Also update tab-specific message states
-      setMyContactsMessages(updateMessageState);
-      setAllContactsMessages(updateMessageState);
-    }
-  }, []);
-
   // Helper function to render WhatsApp-style message status
   const renderMessageStatus = (message?: WhatsAppMessage | { whatsapp_status?: string; whatsapp_message_id?: string; error_message?: string }, readColor?: string) => {
     if (!message) return null;
 
     const whatsappMessageId = message.whatsapp_message_id;
-    const status = message.whatsapp_status || (whatsappMessageId ? 'delivered' : 'sent');
-
-    // Special case: If status is "failed" but whatsapp_message_id exists,
-    // but DB status update failed. Show as "delivered" (will be auto-fixed in background).
-    // Don't show "failed" in UI if message was actually sent.
-    const effectiveStatus = (status === 'failed' && whatsappMessageId) ? 'delivered' : status;
+    const status = message.whatsapp_status || (whatsappMessageId ? 'sent' : 'pending');
 
     const baseClasses = WHATSAPP_RECEIPT_ICON_CLASS;
 
-    switch (effectiveStatus) {
+    switch (status) {
       case 'sent':
       case 'pending':
         return (
@@ -1420,10 +1345,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           </svg>
         );
       case 'failed':
-        // Only show "failed" if message was NOT actually sent (no whatsapp_message_id)
-        // If whatsapp_message_id exists, it means message was sent, so we show "delivered" above
         const errorMessage = message.error_message;
-        let errorExplanation = 'Message failed to send.';
+        let errorExplanation = 'WhatsApp did not deliver this message.';
         if (errorMessage) {
           errorExplanation = `Failed: ${errorMessage}`;
         } else {
@@ -4652,20 +4575,6 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   };
 
   // Sidebar list uses conversation index (loadWhatsAppConversationIndexState), not a full-table message download.
-
-  // Auto-fix message statuses when messages are loaded (if status is "failed" but whatsapp_message_id exists)
-  useEffect(() => {
-    if (messages.length > 0) {
-      autoFixMessageStatus(messages);
-    }
-  }, [messages, autoFixMessageStatus]);
-
-  // Auto-fix message statuses in allMessages as well
-  useEffect(() => {
-    if (allMessages.length > 0) {
-      autoFixMessageStatus(allMessages as WhatsAppMessage[]);
-    }
-  }, [allMessages, autoFixMessageStatus]);
 
   // Get last message for client preview from all messages
   const getLastMessageForClient = (client: Client) => {

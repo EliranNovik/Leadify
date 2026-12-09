@@ -10365,7 +10365,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                                 <div className="flex items-center gap-1">
                                   {renderMessageStatus(row.status, (row as any).error_message)}
                                   {row.status === 'failed' && (
-                                    <span className="px-2 py-1 rounded-full font-medium shadow-sm bg-red-100 text-red-700 text-sm sm:text-xs">
+                                    <span
+                                      className="px-2 py-1 rounded-full font-medium shadow-sm bg-red-100 text-red-700 text-sm sm:text-xs"
+                                      title={(row as any).error_message || 'WhatsApp did not deliver this message'}
+                                    >
                                       Failed
                                     </span>
                                   )}
@@ -10417,6 +10420,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                               direction={getTextDirection(row.content)}
                               subject={row.subject}
                             />
+                          )}
+                          {row.kind === 'whatsapp' && row.status === 'failed' && (
+                            <p className="mt-2 text-sm text-red-600">
+                              {(row as any).error_message ||
+                                'WhatsApp accepted the send, then did not deliver it.'}
+                            </p>
                           )}
 
                           {(row.kind === 'email' || row.kind === 'whatsapp') && (

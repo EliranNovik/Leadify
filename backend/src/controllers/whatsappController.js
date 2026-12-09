@@ -2000,28 +2000,55 @@ const getFileExtension = (mimeType) => {
 };
 
 // Update message status
+function formatWhatsAppStatusError(status) {
+  const errors = Array.isArray(status?.errors) ? status.errors : [];
+  const first = errors[0];
+  if (!first) return null;
+  const parts = [
+    first.code,
+    first.title,
+    first.message,
+    first.error_data && (first.error_data.details || first.error_data),
+  ]
+    .map((value) => (value == null ? '' : String(value).trim()))
+    .filter(Boolean);
+  return parts.length ? parts.join(' — ') : null;
+}
+
 const updateMessageStatus = async (status) => {
   try {
     const { id: whatsappMessageId, status: messageStatus, timestamp } = status;
+    const errorMessage = formatWhatsAppStatusError(status);
     
     console.log('📱 WhatsApp Status Update:', {
       messageId: whatsappMessageId,
       status: messageStatus,
-      timestamp: timestamp
+      timestamp: timestamp,
+      error: errorMessage,
     });
+
+    const patch = {
+      whatsapp_status: messageStatus,
+      whatsapp_timestamp: new Date(parseInt(timestamp) * 1000).toISOString(),
+    };
+    if (errorMessage) patch.error_message = errorMessage;
 
     const { error } = await supabase
       .from('whatsapp_messages')
-      .update({
-        whatsapp_status: messageStatus,
-        whatsapp_timestamp: new Date(parseInt(timestamp) * 1000).toISOString()
-      })
+      .update(patch)
       .eq('whatsapp_message_id', whatsappMessageId);
 
     if (error) {
       console.error('Error updating message status:', error);
     } else {
       console.log('✅ Message status updated successfully:', messageStatus);
+      if (String(messageStatus).toLowerCase() === 'failed') {
+        try {
+          require('../services/whatsappDeliveryHealthService').scheduleCheck();
+        } catch (healthError) {
+          console.warn('WhatsApp delivery health schedule failed:', healthError.message || healthError);
+        }
+      }
     }
 
   } catch (error) {
@@ -2247,13 +2274,21 @@ const sendMessage = async (req, res) => {
 
     let whatsappMessageId;
     let responseData;
+    const sendTo = canonicalWhatsAppPhone(phoneNumber) || digitsOnlyPhone(phoneNumber);
+    if (!sendTo) {
+      return res.status(400).json({ error: 'Phone number is invalid' });
+    }
+
     const routeViaPex = await pexCrmChatWebhookService.isPexWhatsAppConversation({
       leadId: leadId === null ? null : (isLegacyLead ? null : leadId),
       legacyId: isLegacyLead ? lead.id : null,
-      phoneNumber,
+      phoneNumber: sendTo,
+    });
+    const skipMeta = pexCrmChatWebhookService.shouldSkipMetaWhatsAppSend({
+      isPexThread: routeViaPex,
     });
 
-    if (routeViaPex) {
+    if (skipMeta) {
       console.log('📣 PEX WhatsApp thread — skip Meta send, save row + notify PEX');
       whatsappMessageId = pexCrmChatWebhookService.buildPexCrmMessageId();
       responseData = {
@@ -2310,7 +2345,7 @@ const sendMessage = async (req, res) => {
 
         messagePayload = {
           messaging_product: 'whatsapp',
-          to: phoneNumber,
+          to: sendTo,
           type: 'template',
           template: {
             name: finalTemplateName,
@@ -2423,7 +2458,7 @@ const sendMessage = async (req, res) => {
         // Send regular text message
         messagePayload = {
           messaging_product: 'whatsapp',
-          to: phoneNumber,
+          to: sendTo,
           type: 'text',
           text: { body: message }
         };
@@ -2453,7 +2488,7 @@ const sendMessage = async (req, res) => {
       lead_id: leadId === null ? null : (isLegacyLead ? null : leadId), // Set to null for new WhatsApp leads and legacy leads
       legacy_id: isLegacyLead ? lead.id : null, // Set legacy_id for legacy leads
       contact_id: contactId || null, // Store contact_id if provided
-      phone_number: phoneNumber, // Store phone number for new WhatsApp leads
+      phone_number: sendTo, // Canonical digits for Meta + inbound matching
       sender_name: req.body.sender_name || 'You',
       direction: 'out',
       message: isTemplate 
@@ -2462,7 +2497,7 @@ const sendMessage = async (req, res) => {
       template_id: finalTemplateId, // Store template ID for proper matching (converted to number)
       sent_at: new Date().toISOString(),
       whatsapp_message_id: whatsappMessageId,
-      whatsapp_status: routeViaPex ? 'sent' : 'pending', // PEX has no Meta status webhook
+      whatsapp_status: skipMeta ? 'sent' : 'pending', // PEX-only skip has no Meta status webhook
       message_type: 'text', // Always use 'text' as the database doesn't support 'template' type
       whatsapp_timestamp: new Date().toISOString()
     };
@@ -2617,13 +2652,21 @@ const sendMedia = async (req, res) => {
 
     let whatsappMessageId;
     let responseData;
+    const sendTo = canonicalWhatsAppPhone(phoneNumber) || digitsOnlyPhone(phoneNumber);
+    if (!sendTo) {
+      return res.status(400).json({ error: 'Phone number is invalid' });
+    }
+
     const routeViaPex = await pexCrmChatWebhookService.isPexWhatsAppConversation({
       leadId: leadId === null ? null : (isLegacyLead ? null : leadId),
       legacyId: isLegacyLead ? lead.id : null,
-      phoneNumber,
+      phoneNumber: sendTo,
+    });
+    const skipMeta = pexCrmChatWebhookService.shouldSkipMetaWhatsAppSend({
+      isPexThread: routeViaPex,
     });
 
-    if (routeViaPex) {
+    if (skipMeta) {
       console.log('📣 PEX WhatsApp thread — skip Meta media send, save row + notify PEX');
       whatsappMessageId = pexCrmChatWebhookService.buildPexCrmMessageId();
       responseData = {
@@ -2645,7 +2688,7 @@ const sendMedia = async (req, res) => {
       // Send media message using the mediaUrl (which should be the media ID from upload)
       const messagePayload = {
         messaging_product: 'whatsapp',
-        to: phoneNumber,
+        to: sendTo,
         type: mediaType,
         [mediaType]: {
           id: mediaUrl // Use the media ID from the upload step
@@ -2682,13 +2725,13 @@ const sendMedia = async (req, res) => {
       lead_id: isLegacyLead ? null : leadId, // Set to null for legacy leads
       legacy_id: isLegacyLead ? lead.id : null, // Set legacy_id for legacy leads
       contact_id: contactId || null, // Store contact_id if provided
-      phone_number: phoneNumber, // Store phone number
+      phone_number: sendTo,
       sender_name: req.body.sender_name || 'You',
       direction: 'out',
       message: caption || `${mediaType} message`,
       sent_at: new Date().toISOString(),
       whatsapp_message_id: whatsappMessageId,
-      whatsapp_status: routeViaPex ? 'sent' : 'pending',
+      whatsapp_status: skipMeta ? 'sent' : 'pending',
       message_type: mediaType,
       media_url: mediaUrl,
       media_id: mediaUrl, // Also store as media_id for consistency
@@ -2800,9 +2843,13 @@ const uploadMedia = async (req, res) => {
       return res.status(400).json({ error: 'No file uploaded' });
     }
 
+    const sendTo = canonicalWhatsAppPhone(phoneNumber) || digitsOnlyPhone(phoneNumber);
     const routeViaPex = await pexCrmChatWebhookService.isPexWhatsAppConversation({
       leadId,
-      phoneNumber,
+      phoneNumber: sendTo || phoneNumber,
+    });
+    const skipMeta = pexCrmChatWebhookService.shouldSkipMetaWhatsAppSend({
+      isPexThread: routeViaPex,
     });
 
     // Upload file to your server first
@@ -2822,8 +2869,8 @@ const uploadMedia = async (req, res) => {
     let mediaId;
     let responseData;
 
-    if (routeViaPex || isDevelopmentMode) {
-      if (routeViaPex) {
+    if (skipMeta || isDevelopmentMode) {
+      if (skipMeta) {
         console.log('📣 PEX WhatsApp thread — skip Meta media upload, store file for PEX');
       }
       mediaId = fileName;
@@ -2831,7 +2878,7 @@ const uploadMedia = async (req, res) => {
         success: true,
         mediaId,
         fileName,
-        via: routeViaPex ? 'pex' : undefined,
+        via: skipMeta ? 'pex' : undefined,
       };
     } else {
       // Upload to WhatsApp

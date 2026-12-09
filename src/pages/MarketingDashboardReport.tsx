@@ -43,6 +43,11 @@ import {
 } from '../lib/invoicedInstallments';
 import { isPaymentPlanInvoiceSent } from '../lib/markPaymentPlanInvoiceSent';
 import {
+  FINANCE_EXPENSE_RECURRENCE_HORIZON,
+  shiftFinanceExpenseDueDate,
+  type FinanceExpenseRecurrenceFrequency,
+} from '../lib/financeExpenseCreate';
+import {
   ResponsiveContainer,
   BarChart,
   Bar,
@@ -346,26 +351,235 @@ function listExpenseMonthsInRange(fromDate: string, toDate: string): string[] {
   return out;
 }
 
-async function fetchMediaExpensesBySource(
+function addExpenseAmount(
+  map: Record<string, number>,
+  key: string | null | undefined,
+  amount: number,
+) {
+  const id = String(key ?? '').trim();
+  if (!id || id === 'null' || !Number.isFinite(amount) || amount === 0) return;
+  map[id] = (map[id] || 0) + amount;
+}
+
+function asRecurrenceFrequency(value: unknown): FinanceExpenseRecurrenceFrequency | null {
+  const raw = String(value || '').trim();
+  if (raw === 'weekly' || raw === 'monthly' || raw === 'yearly') return raw;
+  return null;
+}
+
+type MarketingDashboardExpenseTotals = {
+  bySource: Record<string, number>;
+  byChannel: Record<string, number>;
+  byFirm: Record<string, number>;
+};
+
+/**
+ * Finance recurring media/management with mode first_only only persist the first month.
+ * Later months in the report range are projected from the series template.
+ */
+async function addFirstOnlyRecurringMarketingExpenses(
+  monthSet: Set<string>,
+  seen: { media: Set<string>; firm: Set<string> },
+  totals: MarketingDashboardExpenseTotals,
+): Promise<void> {
+  if (monthSet.size === 0) return;
+  let { data, error } = await supabase
+    .from('finance_expense_entries')
+    .select(
+      'id, kind, destination_table, destination_id, amount, currency_code, due_date, expense_date, recurrence_frequency, recurrence_mode, recurrence_group_id, recurrence_end_date, firm_id',
+    )
+    .eq('recurrence_mode', 'first_only')
+    .in('destination_table', ['source_media_expense', 'firm_management_costs'])
+    .limit(4000);
+  if (error && /recurrence_end_date|schema cache|column/i.test(error.message || '')) {
+    ({ data, error } = await supabase
+      .from('finance_expense_entries')
+      .select(
+        'id, kind, destination_table, destination_id, amount, currency_code, due_date, expense_date, recurrence_frequency, recurrence_mode, recurrence_group_id, firm_id',
+      )
+      .eq('recurrence_mode', 'first_only')
+      .in('destination_table', ['source_media_expense', 'firm_management_costs'])
+      .limit(4000));
+  }
+  if (error) {
+    if (!/recurrence_|schema cache|does not exist/i.test(error.message || '')) {
+      console.warn('finance recurring marketing expenses:', error.message);
+    }
+    return;
+  }
+
+  const groups = new Map<string, any[]>();
+  for (const row of data || []) {
+    const frequency = asRecurrenceFrequency(row.recurrence_frequency);
+    if (!frequency) continue;
+    const groupId =
+      row.recurrence_group_id != null ? String(row.recurrence_group_id) : `entry:${row.id}`;
+    const list = groups.get(groupId) || [];
+    list.push(row);
+    groups.set(groupId, list);
+  }
+
+  const mediaIds: string[] = [];
+  const firmIds: string[] = [];
+  for (const rows of groups.values()) {
+    const destTable = String(rows[0]?.destination_table || '');
+    const destId = String(rows[0]?.destination_id || '');
+    if (!destId) continue;
+    if (destTable === 'source_media_expense') mediaIds.push(destId);
+    if (destTable === 'firm_management_costs') firmIds.push(destId);
+  }
+
+  const mediaById = new Map<string, { lead_source_id: string | null; channel_id: string | null }>();
+  if (mediaIds.length > 0) {
+    const { data: mediaRows, error: mediaError } = await supabase
+      .from('source_media_expense')
+      .select('id, lead_source_id, channel_id')
+      .in('id', mediaIds);
+    if (mediaError) {
+      console.warn('source_media_expense recurrence lookup:', mediaError.message);
+    } else {
+      for (const row of mediaRows || []) {
+        mediaById.set(String(row.id), {
+          lead_source_id: row.lead_source_id != null ? String(row.lead_source_id) : null,
+          channel_id: row.channel_id != null ? String(row.channel_id) : null,
+        });
+      }
+    }
+  }
+
+  const firmById = new Map<string, string>();
+  if (firmIds.length > 0) {
+    const { data: firmRows, error: firmError } = await supabase
+      .from('firm_management_costs')
+      .select('id, firm_id')
+      .in('id', firmIds);
+    if (firmError) {
+      console.warn('firm_management_costs recurrence lookup:', firmError.message);
+    } else {
+      for (const row of firmRows || []) {
+        if (row.firm_id != null) firmById.set(String(row.id), String(row.firm_id));
+      }
+    }
+  }
+
+  for (const groupRows of groups.values()) {
+    const template = [...groupRows].sort((a, b) => {
+      const da =
+        (a.due_date != null ? String(a.due_date).slice(0, 10) : '') ||
+        (a.expense_date != null ? String(a.expense_date).slice(0, 10) : '');
+      const db =
+        (b.due_date != null ? String(b.due_date).slice(0, 10) : '') ||
+        (b.expense_date != null ? String(b.expense_date).slice(0, 10) : '');
+      return da.localeCompare(db);
+    })[0];
+    const frequency = asRecurrenceFrequency(template.recurrence_frequency);
+    if (!frequency) continue;
+    const anchor =
+      (template.due_date != null ? String(template.due_date).slice(0, 10) : '') ||
+      (template.expense_date != null ? String(template.expense_date).slice(0, 10) : '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(anchor)) continue;
+    const endDate =
+      template.recurrence_end_date != null
+        ? String(template.recurrence_end_date).slice(0, 10)
+        : null;
+    const destTable = String(template.destination_table || '');
+    const destId = String(template.destination_id || '');
+    const amount = Number(template.amount) || 0;
+    if (!(amount > 0) || !destId) continue;
+    const horizon = FINANCE_EXPENSE_RECURRENCE_HORIZON[frequency];
+    const addedMonths = new Set<string>();
+
+    for (let i = 0; i < horizon; i += 1) {
+      const due = shiftFinanceExpenseDueDate(anchor, i, frequency);
+      if (endDate && due >= endDate) break;
+      const month = `${due.slice(0, 7)}-01`;
+      if (addedMonths.has(month)) continue;
+      addedMonths.add(month);
+      if (!monthSet.has(month)) continue;
+      // First persisted month is already in source_media_expense / firm_management_costs.
+      if (i === 0) continue;
+
+      if (destTable === 'source_media_expense') {
+        const target = mediaById.get(destId);
+        if (!target) continue;
+        if (target.lead_source_id) {
+          const key = `${target.lead_source_id}|${month}`;
+          if (seen.media.has(key)) continue;
+          seen.media.add(key);
+          addExpenseAmount(totals.bySource, target.lead_source_id, amount);
+        } else if (target.channel_id) {
+          const key = `${target.channel_id}|${month}`;
+          if (seen.media.has(key)) continue;
+          seen.media.add(key);
+          addExpenseAmount(totals.byChannel, target.channel_id, amount);
+        }
+      } else if (destTable === 'firm_management_costs') {
+        const firmId = (template.firm_id != null ? String(template.firm_id) : null) || firmById.get(destId);
+        if (!firmId) continue;
+        const key = `${firmId}|${month}`;
+        if (seen.firm.has(key)) continue;
+        seen.firm.add(key);
+        addExpenseAmount(
+          totals.byFirm,
+          firmId,
+          managementAmountToNis(amount, template.currency_code),
+        );
+      }
+    }
+  }
+}
+
+async function fetchMarketingDashboardExpenses(
   fromDate: string,
   toDate: string,
-): Promise<Record<string, number>> {
+): Promise<MarketingDashboardExpenseTotals> {
   const monthKeys = listExpenseMonthsInRange(fromDate, toDate);
-  let q = supabase.from('source_media_expense').select('lead_source_id, amount');
-  if (monthKeys.length > 0) {
-    q = q.in('expense_month', monthKeys);
+  const totals: MarketingDashboardExpenseTotals = { bySource: {}, byChannel: {}, byFirm: {} };
+  if (monthKeys.length === 0) return totals;
+
+  const seen = { media: new Set<string>(), firm: new Set<string>() };
+  const [mediaRes, mgmtRes] = await Promise.all([
+    supabase
+      .from('source_media_expense')
+      .select('lead_source_id, channel_id, expense_month, amount')
+      .in('expense_month', monthKeys),
+    supabase
+      .from('firm_management_costs')
+      .select('firm_id, amount, currency, billing_month')
+      .in('billing_month', monthKeys),
+  ]);
+
+  if (mediaRes.error) {
+    console.warn('source_media_expense:', mediaRes.error.message);
+  } else {
+    for (const row of mediaRes.data || []) {
+      const month = String(row.expense_month || '').slice(0, 10);
+      const amount = Number(row.amount) || 0;
+      if (row.lead_source_id != null) {
+        const sid = String(row.lead_source_id);
+        seen.media.add(`${sid}|${month}`);
+        addExpenseAmount(totals.bySource, sid, amount);
+      } else if (row.channel_id != null) {
+        const cid = String(row.channel_id);
+        seen.media.add(`${cid}|${month}`);
+        addExpenseAmount(totals.byChannel, cid, amount);
+      }
+    }
   }
-  const { data, error } = await q;
-  if (error) {
-    console.warn('source_media_expense:', error.message);
-    return {};
+
+  if (mgmtRes.error) {
+    console.warn('firm_management_costs:', mgmtRes.error.message);
+  } else {
+    for (const row of mgmtRes.data || []) {
+      const firmId = String(row.firm_id);
+      const month = String(row.billing_month || '').slice(0, 10);
+      seen.firm.add(`${firmId}|${month}`);
+      addExpenseAmount(totals.byFirm, firmId, managementAmountToNis(row.amount, row.currency));
+    }
   }
-  const bySource: Record<string, number> = {};
-  for (const row of data || []) {
-    const sid = String(row.lead_source_id);
-    bySource[sid] = (bySource[sid] || 0) + (Number(row.amount) || 0);
-  }
-  return bySource;
+
+  await addFirstOnlyRecurringMarketingExpenses(new Set(monthKeys), seen, totals);
+  return totals;
 }
 
 function managementAmountToNis(amount: unknown, currency: string | null | undefined): number {
@@ -377,28 +591,6 @@ function managementAmountToNis(amount: unknown, currency: string | null | undefi
   } catch {
     return raw;
   }
-}
-
-async function fetchManagementExpensesByFirm(
-  fromDate: string,
-  toDate: string,
-): Promise<Record<string, number>> {
-  const monthKeys = listExpenseMonthsInRange(fromDate, toDate);
-  let q = supabase.from('firm_management_costs').select('firm_id, amount, currency');
-  if (monthKeys.length > 0) {
-    q = q.in('billing_month', monthKeys);
-  }
-  const { data, error } = await q;
-  if (error) {
-    console.warn('firm_management_costs:', error.message);
-    return {};
-  }
-  const byFirm: Record<string, number> = {};
-  for (const row of data || []) {
-    const firmId = String(row.firm_id);
-    byFirm[firmId] = (byFirm[firmId] || 0) + managementAmountToNis(row.amount, row.currency);
-  }
-  return byFirm;
 }
 
 function extractCountryCodeFromPhone(phone: string | null | undefined): string | null {
@@ -1370,6 +1562,7 @@ type AggRow = {
   _providerNames?: Set<string>;
   _sourceIds?: Set<string>;
   _firmIds?: Set<string>;
+  _channelIds?: Set<string>;
   /** One meeting count per lead id within this aggregate row. */
   _countedMeetingLeadIds?: Set<string>;
 };
@@ -1929,6 +2122,8 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
   const [employeeDisplayNameToId, setEmployeeDisplayNameToId] = useState<Map<string, number>>(() => new Map());
   /** Sum of source_media_expense.amount per lead_source_id for months in the report date range. */
   const [mediaExpenseBySourceId, setMediaExpenseBySourceId] = useState<Record<string, number>>({});
+  /** Channel-booked media (Finance media expenses without a lead source). */
+  const [mediaExpenseByChannelId, setMediaExpenseByChannelId] = useState<Record<string, number>>({});
   /** Sum of firm_management_costs.amount per firm_id for months in the report date range. */
   const [managementExpenseByFirmId, setManagementExpenseByFirmId] = useState<Record<string, number>>({});
   const [fetchTruncated, setFetchTruncated] = useState(false);
@@ -2363,15 +2558,14 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       });
 
       if (!isExternalVariant) {
-        const [mediaBySource, managementByFirm] = await Promise.all([
-          fetchMediaExpensesBySource(fromDate, toDate),
-          fetchManagementExpensesByFirm(fromDate, toDate),
-        ]);
+        const expenses = await fetchMarketingDashboardExpenses(fromDate, toDate);
         if (!isCurrent()) return;
-        setMediaExpenseBySourceId(mediaBySource);
-        setManagementExpenseByFirmId(managementByFirm);
+        setMediaExpenseBySourceId(expenses.bySource);
+        setMediaExpenseByChannelId(expenses.byChannel);
+        setManagementExpenseByFirmId(expenses.byFirm);
       } else {
         setMediaExpenseBySourceId({});
+        setMediaExpenseByChannelId({});
         setManagementExpenseByFirmId({});
       }
 
@@ -2543,6 +2737,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
         setCohortSignedDealLeads([]);
         setInvoicedNisByLeadId(new Map());
         setMediaExpenseBySourceId({});
+        setMediaExpenseByChannelId({});
         setManagementExpenseByFirmId({});
         setFetchTruncated(false);
         setHistoryByLead(new Map());
@@ -2640,6 +2835,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       .on('postgres_changes', { event: '*', schema: 'public', table: 'sources_firms' }, scheduleRefetch)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'source_media_expense' }, scheduleReportRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'firm_management_costs' }, scheduleReportRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'finance_expense_entries' }, scheduleReportRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'leads' }, scheduleReportRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'leads_lead' }, scheduleReportRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'meetings' }, scheduleReportRefresh)
@@ -2714,6 +2910,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
           _providerNames: new Set<string>(),
           _sourceIds: new Set<string>(),
           _firmIds: new Set<string>(),
+          _channelIds: new Set<string>(),
           _countedMeetingLeadIds: new Set<string>(),
         });
       }
@@ -2721,6 +2918,8 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       const srcRow = resolveSourceRow(l);
       const trackSourceId = (sourceId: string) => {
         row._sourceIds!.add(sourceId);
+        const live = lookup.sourceIdToRow.get(sourceId);
+        if (live?.channel_id) row._channelIds!.add(String(live.channel_id));
         for (const firmId of sourceIdToFirmIds.get(sourceId) || []) {
           row._firmIds!.add(firmId);
         }
@@ -2779,6 +2978,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
           _providerNames: new Set<string>(),
           _sourceIds: new Set<string>(),
           _firmIds: new Set<string>(),
+          _channelIds: new Set<string>(),
           _countedMeetingLeadIds: new Set<string>(),
         });
       }
@@ -2786,12 +2986,15 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       const srcRow = resolveSourceRow(l);
       if (srcRow?.id) {
         row._sourceIds!.add(String(srcRow.id));
+        if (srcRow.channel_id) row._channelIds!.add(String(srcRow.channel_id));
         for (const firmId of sourceIdToFirmIds.get(String(srcRow.id)) || []) {
           row._firmIds!.add(firmId);
         }
       } else if (l.source_id != null && String(l.source_id).trim() !== '') {
         const sid = String(l.source_id);
         row._sourceIds!.add(sid);
+        const live = lookup.sourceIdToRow.get(sid);
+        if (live?.channel_id) row._channelIds!.add(String(live.channel_id));
         for (const firmId of sourceIdToFirmIds.get(sid) || []) {
           row._firmIds!.add(firmId);
         }
@@ -2809,6 +3012,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
     const seedEmptyAggRow = (key: string, channel: string, source: string, sourceId?: string) => {
       if (map.has(key)) return;
       const providerName = sourceId ? sourceIdToFirmName.get(sourceId) || '—' : '—';
+      const live = sourceId ? lookup.sourceIdToRow.get(sourceId) : undefined;
       map.set(key, {
         key,
         channel,
@@ -2830,6 +3034,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
         _providerNames: new Set(providerName !== '—' ? [providerName] : []),
         _sourceIds: new Set(sourceId ? [sourceId] : []),
         _firmIds: new Set(sourceId ? sourceIdToFirmIds.get(sourceId) || [] : []),
+        _channelIds: new Set(live?.channel_id ? [String(live.channel_id)] : []),
         _countedMeetingLeadIds: new Set<string>(),
       });
     };
@@ -2868,6 +3073,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       for (const c of channelsToSeed) {
         const label = channelLabel(c.id);
         seedEmptyAggRow(label, label, '—');
+        map.get(label)!._channelIds!.add(c.id);
       }
     }
 
@@ -2904,16 +3110,124 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       }
     }
 
+    const sourcePassesFilters = (sid: string) => {
+      if (sourceIds.length > 0 && !sourceIds.map(String).includes(String(sid))) return false;
+      if (channelIds.length > 0) {
+        const srcRow = lookup.sourceIdToRow.get(String(sid));
+        const cid = srcRow?.channel_id ? String(srcRow.channel_id) : '';
+        if (!cid || !channelIds.includes(cid)) return false;
+      }
+      if (isExternalVariant && lockedSourceIdSet.size > 0 && !lockedSourceIdSet.has(String(sid))) {
+        return false;
+      }
+      return true;
+    };
+    const channelPassesFilters = (cid: string) => {
+      if (channelIds.length > 0 && !channelIds.includes(cid)) return false;
+      if (sourceIds.length > 0) {
+        return allSources.some(
+          (s) => String(s.channel_id) === cid && sourceIds.map(String).includes(String(s.id)),
+        );
+      }
+      if (isExternalVariant && lockedSourceIdSet.size > 0) {
+        return allSources.some(
+          (s) => String(s.channel_id) === cid && lockedSourceIdSet.has(String(s.id)),
+        );
+      }
+      return true;
+    };
+
+    // Finance / Admin costs with no leads in range still need a row.
+    if (groupMode === 'source') {
+      for (const sid of Object.keys(mediaExpenseBySourceId)) {
+        if ((mediaExpenseBySourceId[sid] || 0) <= 0) continue;
+        if (!sourcePassesFilters(sid)) continue;
+        seedEmptySourceRow(sid);
+      }
+      for (const cid of Object.keys(mediaExpenseByChannelId)) {
+        if ((mediaExpenseByChannelId[cid] || 0) <= 0) continue;
+        if (!channelPassesFilters(cid)) continue;
+        const already = [...map.values()].some((r) => r._channelIds?.has(cid));
+        if (already) continue;
+        const firstSid = allSources.find(
+          (s) => String(s.channel_id) === cid && sourcePassesFilters(String(s.id)),
+        );
+        if (firstSid) {
+          seedEmptySourceRow(String(firstSid.id));
+        } else {
+          const label = channelLabel(cid);
+          const key = `${label}|||—`;
+          seedEmptyAggRow(key, label, '—');
+          map.get(key)!._channelIds!.add(cid);
+        }
+      }
+      for (const firmId of Object.keys(managementExpenseByFirmId)) {
+        if ((managementExpenseByFirmId[firmId] || 0) <= 0) continue;
+        const already = [...map.values()].some((r) => r._firmIds?.has(firmId));
+        if (already) continue;
+        const firstSid = (firmIdToSourceIds.get(firmId) || []).find((sid) =>
+          sourcePassesFilters(String(sid)),
+        );
+        if (firstSid) seedEmptySourceRow(String(firstSid));
+      }
+    } else {
+      for (const cid of Object.keys(mediaExpenseByChannelId)) {
+        if ((mediaExpenseByChannelId[cid] || 0) <= 0) continue;
+        if (!channelPassesFilters(cid)) continue;
+        const label = channelLabel(cid);
+        seedEmptyAggRow(label, label, '—');
+        map.get(label)!._channelIds!.add(cid);
+      }
+      for (const sid of Object.keys(mediaExpenseBySourceId)) {
+        if ((mediaExpenseBySourceId[sid] || 0) <= 0) continue;
+        if (!sourcePassesFilters(sid)) continue;
+        const srcRow = lookup.sourceIdToRow.get(sid);
+        const cid = srcRow?.channel_id ? String(srcRow.channel_id) : '';
+        const label = channelLabel(cid || null);
+        seedEmptyAggRow(label, label, '—');
+        const row = map.get(label);
+        if (!row) continue;
+        row._sourceIds!.add(sid);
+        if (cid) row._channelIds!.add(cid);
+        for (const firmId of sourceIdToFirmIds.get(sid) || []) row._firmIds!.add(firmId);
+      }
+      for (const firmId of Object.keys(managementExpenseByFirmId)) {
+        if ((managementExpenseByFirmId[firmId] || 0) <= 0) continue;
+        const already = [...map.values()].some((r) => r._firmIds?.has(firmId));
+        if (already) continue;
+        const firstSid = (firmIdToSourceIds.get(firmId) || []).find((sid) =>
+          sourcePassesFilters(String(sid)),
+        );
+        if (!firstSid) continue;
+        const srcRow = lookup.sourceIdToRow.get(String(firstSid));
+        const cid = srcRow?.channel_id ? String(srcRow.channel_id) : '';
+        const label = channelLabel(cid || null);
+        seedEmptyAggRow(label, label, '—');
+        const row = map.get(label);
+        if (!row) continue;
+        row._firmIds!.add(firmId);
+        row._sourceIds!.add(String(firstSid));
+        if (cid) row._channelIds!.add(cid);
+      }
+    }
+
     // Management cost is attached after sort (top visible row per firm) — keep _firmIds here.
     return Array.from(map.values()).map((r) => {
       const names = r._providerNames;
       let provider = '—';
       if (names && names.size === 1) provider = [...names][0];
       else if (names && names.size > 1) provider = 'Multiple providers';
-      const mediaNis = [...(r._sourceIds || [])].reduce(
+      const sourceMediaNis = [...(r._sourceIds || [])].reduce(
         (sum, sourceId) => sum + (mediaExpenseBySourceId[sourceId] || 0),
         0,
       );
+      const channelMediaNis =
+        groupMode === 'channel'
+          ? [...(r._channelIds || [])].reduce(
+              (sum, channelId) => sum + (mediaExpenseByChannelId[channelId] || 0),
+              0,
+            )
+          : 0;
       const stage91 = r.stage91 ?? 0;
       const leadsExclStage91 = Math.max(0, r.leads - stage91);
       const {
@@ -2926,10 +3240,11 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       return {
         ...rest,
         provider,
-        mediaNis,
+        mediaNis: sourceMediaNis + channelMediaNis,
         managementNis: 0,
         leadsExclStage91,
         _firmIds: r._firmIds,
+        _channelIds: r._channelIds,
       };
     });
   }, [
@@ -2944,6 +3259,8 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
     sourceIdToFirmName,
     sourceIdToFirmIds,
     mediaExpenseBySourceId,
+    mediaExpenseByChannelId,
+    managementExpenseByFirmId,
     allSources,
     isExternalVariant,
     lockedSourceIdSet,
@@ -2962,7 +3279,9 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
       return a.key.localeCompare(b.key);
     });
     // Firm management cost once per provider — show on the topmost visible row for that firm.
+    // Channel-booked media (Finance) is assigned the same way when grouping by source.
     const firmAssigned = new Set<string>();
+    const channelAssigned = new Set<string>();
     return rows.map((r) => {
       let managementNis = 0;
       for (const firmId of r._firmIds || []) {
@@ -2970,10 +3289,18 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
         firmAssigned.add(firmId);
         managementNis += managementExpenseByFirmId[firmId] || 0;
       }
-      const { _firmIds: _omitFirms, ...rest } = r;
-      return { ...rest, managementNis };
+      let mediaNis = r.mediaNis;
+      if (groupMode !== 'channel') {
+        for (const channelId of r._channelIds || []) {
+          if (channelAssigned.has(channelId)) continue;
+          channelAssigned.add(channelId);
+          mediaNis += mediaExpenseByChannelId[channelId] || 0;
+        }
+      }
+      const { _firmIds: _omitFirms, _channelIds: _omitChannels, ...rest } = r;
+      return { ...rest, mediaNis, managementNis };
     });
-  }, [aggregates, macroSort, managementExpenseByFirmId]);
+  }, [aggregates, macroSort, managementExpenseByFirmId, mediaExpenseByChannelId, groupMode]);
 
   const toggleMacroSort = useCallback((key: MacroSortKey) => {
     setMacroSort((prev) =>
@@ -3440,9 +3767,11 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
               <p>{MARKETING_REPORT_INTRO}</p>
               <p>{MARKETING_REPORT_INTRO_DETAILS}</p>
               <p className="text-base-content/60">
-                Media and management costs use Admin marketing expenses and firm management costs for calendar
-                months overlapping your date range. Management cost is counted once per provider (shown on the
-                topmost table row for that firm after sorting), so multi-source firms are not multiplied in Total.
+                Media and management costs use Finance marketing expenses (media on a source or a channel,
+                including recurring series) and firm management costs for calendar months overlapping your date
+                range. Recurring “first only” series still count every month in the range, not just the first
+                saved month. Management cost is counted once per provider (shown on the topmost table row for
+                that firm after sorting), so multi-source firms are not multiplied in Total.
                 Large cohorts may stop at 30,000 leads—narrow dates or filters if you see a truncation warning.
               </p>
             </div>

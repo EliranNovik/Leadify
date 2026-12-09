@@ -40,6 +40,7 @@ const { startPaymentPlanInvoiceAutomationScheduler } = require('./src/services/p
 const { startNineHourAutoClockOutScheduler } = require('./src/services/nineHourAutoClockOutScheduler');
 const { startHandlerNewCasesDigestScheduler } = require('./src/services/handlerNewCasesDigestScheduler');
 const { startFbLeadsImportScheduler } = require('./src/services/fbLeadsImportScheduler');
+const { startWhatsAppDeliveryHealthScheduler } = require('./src/services/whatsappDeliveryHealthScheduler');
 const handlerNewCasesDigestRoutes = require('./src/routes/handlerNewCasesDigestRoutes');
 const aiTranscribeRoutes = require('./src/routes/aiTranscribeRoutes');
 const accessLogger = require('./src/middleware/accessLogger');
@@ -535,6 +536,7 @@ server.listen(PORT, () => {
   startNineHourAutoClockOutScheduler();
   startHandlerNewCasesDigestScheduler();
   startFbLeadsImportScheduler();
+  startWhatsAppDeliveryHealthScheduler();
   startOvertimeApprovalReplyReconciler();
 });
 

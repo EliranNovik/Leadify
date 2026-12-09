@@ -80,6 +80,7 @@ import {
   whatsAppSendBlockedByWindow,
   whatsAppSendResultToast,
   whatsAppDispatchSucceeded,
+  readWhatsAppSendJson,
   PEX_TEMPLATES_UNAVAILABLE,
   resolveWhatsAppOutgoingSenderUi,
 } from '../lib/pexWhatsAppChat';
@@ -163,7 +164,6 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
   // Employee state for avatars
   const [allEmployees, setAllEmployees] = useState<any[]>([]);
-  const fixedMessageIdsRef = useRef<Set<number>>(new Set());
 
   // Template state
   const [showTemplateSelector, setShowTemplateSelector] = useState(false);
@@ -865,82 +865,16 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
     return DocumentTextIcon;
   };
 
-  // Automatically fix message status when whatsapp_message_id exists but status is "failed"
-  // This means the message was sent successfully but DB status update failed
-  const autoFixMessageStatus = React.useCallback(async (messagesToFix: WhatsAppMessage[]) => {
-    const messagesNeedingFix = messagesToFix.filter(
-      msg =>
-        msg.whatsapp_status === 'failed' &&
-        msg.whatsapp_message_id &&
-        msg.id &&
-        !fixedMessageIdsRef.current.has(msg.id) // Don't re-fix messages we've already fixed
-    );
-
-    if (messagesNeedingFix.length === 0) return;
-
-    // Mark these messages as being fixed to prevent duplicate fixes
-    messagesNeedingFix.forEach(msg => {
-      if (msg.id) fixedMessageIdsRef.current.add(msg.id);
-    });
-
-    // Update all messages in batch
-    const updatePromises = messagesNeedingFix.map(async (message) => {
-      try {
-        const { error } = await supabase
-          .from('whatsapp_messages')
-          .update({
-            whatsapp_status: 'delivered', // Update to delivered since message was accepted by WhatsApp
-            error_message: null // Clear error message since it was a DB update failure, not a send failure
-          })
-          .eq('id', message.id);
-
-        if (error) {
-          console.error(`Error auto-fixing message status for message ${message.id}:`, error);
-          // Remove from fixed set if update failed so we can retry
-          if (message.id) fixedMessageIdsRef.current.delete(message.id);
-          return null;
-        }
-
-        return message.id;
-      } catch (error) {
-        console.error(`Error auto-fixing message status for message ${message.id}:`, error);
-        // Remove from fixed set if update failed so we can retry
-        if (message.id) fixedMessageIdsRef.current.delete(message.id);
-        return null;
-      }
-    });
-
-    const fixedIds = (await Promise.all(updatePromises)).filter(Boolean);
-
-    if (fixedIds.length > 0) {
-      console.log(`✅ Auto-fixed ${fixedIds.length} message status(es) from "failed" to "delivered"`);
-
-      // Update local state to reflect the fix
-      setMessages(prevMessages =>
-        prevMessages.map(msg =>
-          fixedIds.includes(msg.id)
-            ? { ...msg, whatsapp_status: 'delivered' as const, error_message: undefined }
-            : msg
-        )
-      );
-    }
-  }, []);
-
   const renderMessageStatus = (message?: WhatsAppMessage | { whatsapp_status?: string; whatsapp_message_id?: string; error_message?: string }) => {
     if (!message) return null;
 
     const whatsappMessageId = typeof message === 'object' ? message.whatsapp_message_id : undefined;
     const errorMessage = typeof message === 'object' ? message.error_message : undefined;
-    const status = (typeof message === 'string' ? message : message.whatsapp_status) || (whatsappMessageId ? 'delivered' : 'sent');
-
-    // Special case: If status is "failed" but whatsapp_message_id exists,
-    // but DB status update failed. Show as "delivered" (will be auto-fixed in background).
-    // Don't show "failed" in UI if message was actually sent.
-    const effectiveStatus = (status === 'failed' && whatsappMessageId) ? 'delivered' : status;
+    const status = (typeof message === 'string' ? message : message.whatsapp_status) || (whatsappMessageId ? 'sent' : 'pending');
 
     const baseClasses = "w-3.5 h-3.5";
 
-    switch (effectiveStatus) {
+    switch (status) {
       case 'sent':
       case 'pending':
         return (
@@ -962,9 +896,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
           </svg>
         );
       case 'failed':
-        // Only show "failed" if message was NOT actually sent (no whatsapp_message_id)
-        // If whatsapp_message_id exists, it means message was sent, so we show "delivered" above
-        let errorExplanation = 'Message failed to send.';
+        let errorExplanation = 'WhatsApp did not deliver this message.';
         if (errorMessage) {
           errorExplanation = `Failed: ${errorMessage}`;
         } else {
@@ -1410,13 +1342,6 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
     }
   }, [isOpen, client?.id, currentUser, shouldAutoScroll, isFirstLoad, templates, selectedContactId, propSelectedContact, hideContactSelector, activeContactOverride, waRealtimeNonce]);
 
-  // Auto-fix message statuses when messages are loaded (if status is "failed" but whatsapp_message_id exists)
-  useEffect(() => {
-    if (messages.length > 0) {
-      autoFixMessageStatus(messages);
-    }
-  }, [messages, autoFixMessageStatus]);
-
   // Refetch messages when propSelectedContact changes (especially when it goes from null to a value)
   useEffect(() => {
     if (isOpen && propSelectedContact && client?.id) {
@@ -1606,6 +1531,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
     }
 
     const senderName = currentUser.full_name || currentUser.email;
+    let optimisticId: number | null = null;
 
     try {
       const messagePayload: any = {
@@ -1694,7 +1620,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         ? resolveOutgoingTemplateDisplayMessage(templateSnapshot, messagePayload.message, newMessage)
         : (messagePayload.message || newMessage.trim());
 
-      const optimisticId = -Date.now();
+      optimisticId = -Date.now();
       const optimisticMsg = createOptimisticOutgoingWhatsAppMessage({
         lead_id: client.id,
         sender_id: currentUser.id,
@@ -1732,7 +1658,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         body: JSON.stringify(messagePayload),
       });
 
-      const result = await response.json();
+      const result = await readWhatsAppSendJson(response);
 
       if (!whatsAppDispatchSucceeded(response.ok, result)) {
         setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
@@ -1766,6 +1692,9 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
       toast.success(whatsAppSendResultToast(result));
     } catch (error) {
       console.error('Error sending message:', error);
+      if (optimisticId != null) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      }
       toast.error('Failed to send message: ' + (error as Error).message);
     } finally {
       setSending(false);

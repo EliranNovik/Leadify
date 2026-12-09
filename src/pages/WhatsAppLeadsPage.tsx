@@ -69,6 +69,7 @@ import {
   whatsAppSendBlockedByWindow,
   whatsAppSendResultToast,
   whatsAppDispatchSucceeded,
+  readWhatsAppSendJson,
   PEX_TEMPLATES_UNAVAILABLE,
   PEX_TEMPLATES_UNAVAILABLE_SHORT,
   resolveWhatsAppOutgoingSenderUi,
@@ -1243,6 +1244,7 @@ const WhatsAppLeadsPage: React.FC = () => {
     if ((!newMessage.trim() && !selectedTemplate) || !selectedLead || !currentUser) return;
 
     setSending(true);
+    let optimisticId: number | null = null;
     try {
       console.log('🚀 Sending reply message:', {
         message: newMessage.trim(),
@@ -1357,7 +1359,7 @@ const WhatsAppLeadsPage: React.FC = () => {
           )
         : newMessage.trim();
 
-      const optimisticId = -Date.now();
+      optimisticId = -Date.now();
       const optimisticMsg = createOptimisticOutgoingWhatsAppMessage({
         phone_number: selectedLead.phone_number,
         sender_name: currentUser.full_name || currentUser.email,
@@ -1383,7 +1385,7 @@ const WhatsAppLeadsPage: React.FC = () => {
         body: JSON.stringify(messagePayload),
       });
 
-      const result = await response.json();
+      const result = await readWhatsAppSendJson(response);
 
       if (!whatsAppDispatchSucceeded(response.ok, result)) {
         setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
@@ -1493,6 +1495,9 @@ const WhatsAppLeadsPage: React.FC = () => {
       toast.success(whatsAppSendResultToast(result));
     } catch (error) {
       console.error('Error sending message:', error);
+      if (optimisticId != null) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      }
       toast.error('Failed to send message: ' + (error as Error).message);
     } finally {
       setSending(false);
@@ -2795,12 +2800,8 @@ const WhatsAppLeadsPage: React.FC = () => {
     if (!message) return null;
 
     const whatsappMessageId = message.whatsapp_message_id;
-    const status = message.whatsapp_status || (whatsappMessageId ? 'delivered' : 'sent');
-
-    // Special case: If status is "failed" but whatsapp_message_id exists,
-    // but DB status update failed. Show as "delivered" (will be auto-fixed in background).
-    // Don't show "failed" in UI if message was actually sent.
-    const effectiveStatus = (status === 'failed' && whatsappMessageId) ? 'delivered' : status;
+    const status = message.whatsapp_status || (whatsappMessageId ? 'sent' : 'pending');
+    const effectiveStatus = status;
 
     const baseClasses = "w-3.5 h-3.5";
 
@@ -2826,9 +2827,8 @@ const WhatsAppLeadsPage: React.FC = () => {
           </svg>
         );
       case 'failed':
-        // Only show "failed" if message was NOT actually sent (no whatsapp_message_id)
         const errorMessage = message.error_message;
-        let errorExplanation = 'Message failed to send.';
+        let errorExplanation = 'WhatsApp did not deliver this message.';
         if (errorMessage) {
           errorExplanation = `Failed: ${errorMessage}`;
         } else {

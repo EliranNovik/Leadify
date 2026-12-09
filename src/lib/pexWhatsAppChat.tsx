@@ -123,6 +123,27 @@ export function whatsAppDispatchSucceeded(
   return responseOk || whatsAppSendSaveTimedOut(result);
 }
 
+/** Vite proxy HTML/empty bodies must not throw and leave an optimistic "sent" bubble. */
+export async function readWhatsAppSendJson(response: Response): Promise<WhatsAppSendApiResult> {
+  const text = await response.text();
+  if (!text) {
+    return {
+      error: response.ok
+        ? 'Empty response from WhatsApp server'
+        : 'Could not reach the WhatsApp server. Make sure the backend is running.',
+    };
+  }
+  try {
+    return JSON.parse(text) as WhatsAppSendApiResult;
+  } catch {
+    return {
+      error: response.ok
+        ? 'Unexpected response from WhatsApp server'
+        : 'Could not reach the WhatsApp server. Make sure the backend is running.',
+    };
+  }
+}
+
 export function whatsAppSendResultToast(result?: WhatsAppSendApiResult | null): string {
   return whatsAppSendSuccessToast(result?.via);
 }

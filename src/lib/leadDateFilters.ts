@@ -67,6 +67,15 @@ export function timestampInCalendarRange(
 
 export type SourceRowLike = { id: string | number; name: string };
 
+/**
+ * Quote a string for PostgREST `.or()` so names with spaces (e.g. "FB Ardan") stay one value.
+ * `encodeURIComponent` is wrong here — PostgREST would look for the literal `FB%20Ardan`.
+ */
+export function quotePostgrestOrValue(value: string): string {
+  const s = String(value ?? '');
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
 export function resolveSourceFilterNames(
   selectedSourceIds: string[],
   allSources: SourceRowLike[],
@@ -129,7 +138,7 @@ export function buildLeadSourceOrFilterClauseFromNames(
     orParts.push(`source_id.in.(${sourceIds.join(',')})`);
   }
   for (const name of names) {
-    orParts.push(`source.eq.${encodeURIComponent(name)}`);
+    orParts.push(`source.eq.${quotePostgrestOrValue(name)}`);
   }
   return orParts.length > 0 ? orParts.join(',') : null;
 }
@@ -172,7 +181,7 @@ export function buildLeadSourceOrFilterClause(
     orParts.push(`source_id.in.(${ids.join(',')})`);
   }
   for (const name of names) {
-    orParts.push(`source.eq.${encodeURIComponent(name)}`);
+    orParts.push(`source.eq.${quotePostgrestOrValue(name)}`);
   }
   return orParts.length > 0 ? orParts.join(',') : null;
 }

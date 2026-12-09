@@ -1,6 +1,7 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const supabase = require('../config/supabase');
+const { shouldSkipMetaWhatsAppSend } = require('../lib/pexWhatsAppSendPolicy');
 
 const DEFAULT_WEBHOOK_URL = 'https://pexagent-production.up.railway.app/webhooks/crm-chat';
 const PEX_WHATSAPP_MESSAGE_ID_RE = /^(partner_|pex_|pexagent_)/i;
@@ -123,7 +124,8 @@ async function isPexWhatsAppConversation({ leadId, legacyId, phoneNumber } = {})
   const signals = await fetchMessageSignals({
     leadId: finalLeadId,
     legacyId: finalLegacyId,
-    phoneNumber,
+    // Overtime / no-lead sends must not inherit PEX from a shared phone number.
+    phoneNumber: finalLeadId || finalLegacyId ? phoneNumber : null,
   });
   return messagesLookLikePex(signals);
 }
@@ -190,6 +192,7 @@ module.exports = {
   webhookUrl,
   isPexWhatsAppConversation,
   isPexWhatsAppMessageId,
+  shouldSkipMetaWhatsAppSend,
   buildPexCrmMessageId,
   notifyPexCrmChat,
   notifyWhatsAppRow,

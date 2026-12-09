@@ -32,11 +32,11 @@ export function buildLeadSourcesOrFilter(sourceIds: Array<string | number>, sour
 
     const cleanedNames = sourceNames.map((s) => String(s ?? '').trim()).filter((s) => s !== '');
     if (cleanedNames.length === 1) {
-        // Plain `eq` is fine for a single value; supabase-js will URL-encode.
-        orParts.push(`source.eq.${cleanedNames[0]}`);
+        // `.or()` is comma-separated — names with spaces (e.g. FB Ardan) must be quoted.
+        orParts.push(
+            `source.eq."${cleanedNames[0].replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`,
+        );
     } else if (cleanedNames.length > 1) {
-        // IMPORTANT: `.or()` uses a comma-separated grammar, so values containing spaces/commas
-        // must be quoted. PostgREST supports `in.("a","b")`.
         const quoted = cleanedNames
             .map((s) => `"${s.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`)
             .join(',');

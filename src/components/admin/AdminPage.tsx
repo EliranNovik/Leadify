@@ -77,6 +77,7 @@ import { useAdminRole } from '../../hooks/useAdminRole';
 import { useNavigate } from 'react-router-dom';
 import { supabase, isExpectedNoSessionError } from '../../lib/supabase';
 import { consumeAdminPendingNav } from '../../lib/adminPendingNav';
+import AdminSystemNotesPanel from './AdminSystemNotesPanel';
 
 interface AdminTab {
   label: string;
@@ -1405,6 +1406,7 @@ const AdminPage: React.FC<AdminPageProps> = ({
             )}
           </div>
         </div>
+        <AdminSystemNotesPanel />
         {/* Welcome Section */}
         <div className={`mb-12 transition-all duration-500 ease-in-out overflow-hidden ${isTopSectionCollapsed ? 'max-h-0 mb-0' : 'max-h-screen'
           }`}>
