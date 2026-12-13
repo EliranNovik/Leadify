@@ -977,6 +977,8 @@ interface ClientHeaderProps {
     stageNumeric?: number;
     /** When true, hides Timeline and History buttons (e.g. external user modal) */
     hideHistoryAndTimeline?: boolean;
+    /** When true, hides the saved-interactions bookmark (e.g. external user lead page) */
+    hidePinnedInteractions?: boolean;
     /** When true, hides the Actions dropdown (cog icon) (e.g. external user modal) */
     hideActionsDropdown?: boolean;
     /** When true, hides the Total Value badge (e.g. external user modal) */
@@ -1065,6 +1067,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     isStageNumeric,
     stageNumeric,
     hideHistoryAndTimeline = false,
+    hidePinnedInteractions = false,
     hideActionsDropdown = false,
     hideTotalValueBadge = false,
     hasPaymentPlan = null,
@@ -1633,6 +1636,10 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     }, [selectedClient?.id, selectedClient?.lead_type]);
 
     const refreshPinnedInteractions = useCallback(async () => {
+        if (hidePinnedInteractions) {
+            setPinnedInteractions([]);
+            return;
+        }
         const identity = resolveLeadPinnedIdentity(selectedClient || {});
         if (!identity) {
             setPinnedInteractions([]);
@@ -1645,7 +1652,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         } finally {
             setPinnedInteractionsLoading(false);
         }
-    }, [selectedClient?.id, selectedClient?.lead_type]);
+    }, [hidePinnedInteractions, selectedClient?.id, selectedClient?.lead_type]);
 
     useEffect(() => {
         void refreshPinnedInteractions();
@@ -4536,7 +4543,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                                         );
     };
 
-    const renderPinnedInteractionsButton = () => (
+    const renderPinnedInteractionsButton = () => hidePinnedInteractions ? null : (
         <button
             type="button"
             className={HEADER_PINNED_BTN_CLASS}
@@ -7333,6 +7340,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                     />
                 </>
             )}
+            {hidePinnedInteractions ? null : (
             <PinnedInteractionsModal
                 open={pinnedInteractionsModalOpen}
                 onClose={() => setPinnedInteractionsModalOpen(false)}
@@ -7341,6 +7349,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                 onView={handleViewPinnedInteraction}
                 onUnpin={handleUnpinPinnedInteraction}
             />
+            )}
         </div>
     );
 };

@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { supabase, isExpectedNoSessionError, type Lead } from '../lib/supabase';
 import { MagnifyingGlassIcon } from '@heroicons/react/24/outline';
 import { getStageName, getStageColour, fetchStageNames } from '../lib/stageUtils';
-import ExternalUserLeadDetailsModal from '../components/ExternalUserLeadDetailsModal';
+import { externalLeadPath } from '../lib/externalLeadPath';
 import { buildLeadSourcesOrFilter, parseExternSourceIds } from '../components/ExternalUserLeadsGraph';
 import { usePersistedState, usePersistedFilters } from '../hooks/usePersistedState';
 
@@ -862,56 +862,22 @@ const ExternalUserLeadSearchPage: React.FC = () => {
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
   const [selectedColumns] = useState<string[]>(['name', 'lead_number', 'email', 'phone', 'stage', 'source', 'created_at']);
   const navigate = useNavigate();
-  const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
-  const [isModalOpen, setIsModalOpen] = useState(false);
 
-  // Handle lead click - open modal instead of navigating (for external users)
   const handleLeadClick = (lead: Lead | string, event?: React.MouseEvent) => {
-    // Handle both string (legacy) and Lead object (new)
-    let leadObj: Lead;
-    
-    if (typeof lead === 'string') {
-      // Legacy: create a minimal lead object from string
-      leadObj = {
-        id: lead,
-        lead_number: lead,
-        name: '',
-        created_at: new Date().toISOString(),
-      } as Lead;
-    } else {
-      // New: use the full lead object
-      leadObj = lead;
-    }
-    
-    // If Cmd/Ctrl is pressed, open in new tab (original behavior)
-    if (event && (event.metaKey || event.ctrlKey)) {
-      const anyLead = leadObj as any;
-      const leadNumber = anyLead.display_lead_number || anyLead.lead_number || leadObj.id?.toString() || '';
-      const manualId = anyLead.manual_id || null;
-      const leadType = anyLead.lead_type;
-      
-      if (!leadNumber) return;
-      
-      const isSubLead = leadNumber.includes('/');
-      let path = '';
-      
-      if (isSubLead && manualId) {
-        path = `/clients/${encodeURIComponent(manualId)}?lead=${encodeURIComponent(leadNumber)}`;
-      } else if (isSubLead && !manualId && leadType === 'new') {
-        const baseNumber = leadNumber.split('/')[0];
-        path = `/clients/${encodeURIComponent(baseNumber)}?lead=${encodeURIComponent(leadNumber)}`;
-      } else {
-        const identifier = manualId || leadNumber;
-        path = `/clients/${encodeURIComponent(identifier)}`;
-      }
-      
+    const leadObj = typeof lead === 'string'
+      ? ({ id: lead, lead_type: 'legacy' } as Lead)
+      : lead;
+    const anyLead = leadObj as Lead & { lead_type?: string };
+    const path = externalLeadPath({
+      id: anyLead.id,
+      lead_type: anyLead.lead_type || (typeof lead === 'string' ? 'legacy' : undefined),
+    });
+    if (!anyLead.id) return;
+    if (event?.metaKey || event?.ctrlKey) {
       window.open(path, '_blank');
       return;
     }
-    
-    // Otherwise, open modal
-    setSelectedLead(leadObj);
-    setIsModalOpen(true);
+    navigate(path);
   };
 
 
@@ -3362,7 +3328,8 @@ const ExternalUserLeadSearchPage: React.FC = () => {
   };
 
   return (
-    <div className="p-6 md:p-10">
+    <>
+    <div className="rounded-2xl bg-white p-5 shadow-sm md:p-6 dark:bg-base-100">
       <h1 className="text-3xl font-bold mb-6">Leads Search</h1>
 
       {/* Search Form */}
@@ -3534,10 +3501,11 @@ const ExternalUserLeadSearchPage: React.FC = () => {
           </div>
         </div>
       </div>
+    </div>
 
       {/* Results */}
       {searchPerformed && results.length > 0 && (
-        <div ref={resultsRef} className="scroll-mt-24">
+        <div ref={resultsRef} className="mt-6 scroll-mt-24">
           <h2 className="text-2xl font-bold mb-4">
             Found {results.length} lead{results.length !== 1 && 's'}
           </h2>
@@ -3547,7 +3515,9 @@ const ExternalUserLeadSearchPage: React.FC = () => {
             </div>
           ) : results.length > 0 ? (
             viewMode === 'table' ? (
-              <TableView leads={results} selectedColumns={selectedColumns} onLeadClick={handleLeadClick} />
+              <div className="overflow-hidden rounded-2xl bg-white shadow-sm dark:bg-base-100">
+                <TableView leads={results} selectedColumns={selectedColumns} onLeadClick={handleLeadClick} />
+              </div>
             ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {results.map(renderResultCard)}
@@ -3560,18 +3530,7 @@ const ExternalUserLeadSearchPage: React.FC = () => {
           )}
         </div>
       )}
-
-      {/* Lead Details Modal: ClientHeader + InfoTab only (for external users) */}
-      <ExternalUserLeadDetailsModal
-        leadId={selectedLead?.id ?? ''}
-        leadName={selectedLead?.name}
-        isOpen={isModalOpen}
-        onClose={() => {
-          setIsModalOpen(false);
-          setSelectedLead(null);
-        }}
-      />
-    </div>
+  </>
   );
 };
 

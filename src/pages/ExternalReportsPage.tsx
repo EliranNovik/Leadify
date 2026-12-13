@@ -35,7 +35,7 @@ export default function ExternalReportsPage() {
 
   if (isLoading || (isExternalUser && lockedSourceIds === null && !sourcesError)) {
     return (
-      <div className="flex min-h-[calc(100dvh-3.5rem)] w-full items-center justify-center bg-base-100">
+      <div className="flex min-h-[calc(100dvh-3.5rem)] w-full items-center justify-center bg-gray-100 dark:bg-base-300">
         <span className="loading loading-spinner loading-md text-primary" />
       </div>
     );
@@ -46,7 +46,7 @@ export default function ExternalReportsPage() {
   }
 
   return (
-    <div className={`min-h-[calc(100dvh-3.5rem)] w-full bg-white ${EXTERNAL_USER_PAGE_INNER} py-8 md:py-10`}>
+    <div className={`min-h-[calc(100dvh-3.5rem)] w-full bg-transparent ${EXTERNAL_USER_PAGE_INNER} py-8 md:py-10`}>
       <div className="w-full space-y-8 pb-12">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">

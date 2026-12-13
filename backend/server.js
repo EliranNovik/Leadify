@@ -418,6 +418,7 @@ app.use('/api', userRoutes);
 app.use('/api/teams', teamsCallingRoutes);
 app.use('/api/teams/bot', teamsBotRoutes);
 app.use('/api', webhookRoutes);
+app.use('/api', require('./src/routes/linkPreviewRoutes'));
 app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/onecom', onecomRoutes);
 app.use('/api', authRoutes);

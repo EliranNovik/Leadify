@@ -622,7 +622,7 @@ const ExternalUserLeadsGraph: React.FC = () => {
     return (
         <div className="space-y-10">
             {/* First Graph - Last 30 Days (no card container) */}
-            <section className="px-1">
+            <section className="rounded-2xl bg-white p-5 shadow-sm md:p-6 dark:bg-base-100">
                 <div className="mb-4">
                     <h3 className="text-xl font-bold text-gray-900 mb-1">Leads by Source (Last 30 Days)</h3>
                     <p className="text-sm text-gray-500">Distribution of leads across your assigned sources</p>
@@ -631,7 +631,7 @@ const ExternalUserLeadsGraph: React.FC = () => {
             </section>
 
             {/* Second Graph - Successful Leads (no card container) */}
-            <section className="px-1">
+            <section className="rounded-2xl bg-white p-5 shadow-sm md:p-6 dark:bg-base-100">
                 <div className="mb-4">
                     <h3 className="text-xl font-bold text-gray-900 mb-1">Successful Leads Past Meeting Scheduled Stage (Last 30 Days)</h3>
                     <p className="text-sm text-gray-500">Leads in advanced stages by source</p>

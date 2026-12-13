@@ -72,6 +72,7 @@ import {
   recordEmployeeLeadView,
 } from '../lib/employeeLeadReporting';
 import { EXTERNAL_USER_HEADER_PADDING } from '../lib/externalUserLayout';
+import ExternalUserHeaderSearch from './external/ExternalUserHeaderSearch';
 import { useExternalUser, shouldDeferInternalChrome } from '../hooks/useExternalUser';
 import { useSignOutWithClockOut } from '../hooks/useSignOutWithClockOut';
 import { useAuthContext } from '../contexts/AuthContext';
@@ -4201,10 +4202,11 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
       <>
         <div
           data-mobile-header={isMobile ? 'floating' : undefined}
-          className={`navbar navbar-safe-x relative h-11 md:h-12 fixed top-0 left-0 right-0 z-50 w-full max-w-[100vw] bg-white dark:bg-base-100 md:bg-base-100 border-b-0 shadow-none md:border-b-0 md:border-transparent pt-safe pb-1.5 md:pb-0 md:pt-0 ${EXTERNAL_USER_HEADER_PADDING}`}
+          className={`navbar-safe-x fixed top-0 left-0 right-0 z-50 flex w-full max-w-[100vw] flex-col border-b border-gray-100 bg-white pt-safe shadow-sm dark:border-base-300 dark:bg-base-100 ${EXTERNAL_USER_HEADER_PADDING}`}
         >
+          <div className="relative z-20 flex h-12 items-center">
           {/* Left: Logo */}
-          <div className="flex-1 justify-start flex items-center">
+          <div className="flex items-center">
             <div className="flex h-11 md:h-12 items-center gap-2 md:gap-3 px-1">
               <Link to="/external-home" className="flex items-center gap-2">
                 <span
@@ -4217,39 +4219,14 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
             </div>
           </div>
 
-          {/* Desktop: inline nav */}
-          <div className="absolute left-1/2 z-10 hidden max-w-[min(94vw,36rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-1 gap-y-1 md:flex md:max-w-none md:flex-nowrap md:gap-2">
-            <Link to="/external-home" className={extNavClass('/external-home')}>
-              Dashboard
-            </Link>
-            <Link to="/external-reports" className={extNavClass('/external-reports')}>
-              Report
-            </Link>
-            <Link to="/access-logs" className={extNavClass('/access-logs')}>
-              Access logs
-            </Link>
-            <Link to="/external-settings" className={extNavClass('/external-settings')}>
-              Settings
-            </Link>
-            <button
-              type="button"
-              onClick={() => {
-                if (onOpenMessaging) onOpenMessaging();
-              }}
-              className={`${extHeaderNavItemClass} gap-1.5 group`}
-              title="RMQ Messages"
-            >
-              RMQ Messages
-              {rmqUnreadCount > 0 && (
-                <span className="bg-red-500 text-white text-xs font-bold rounded-full min-w-[20px] h-5 px-1.5 inline-flex items-center justify-center shadow-sm ring-1 ring-white/25 transition-transform duration-200 group-hover:scale-[1.04]">
-                  {rmqUnreadCount > 9 ? '9+' : rmqUnreadCount}
-                </span>
-              )}
-            </button>
+          <div className="pointer-events-none absolute left-1/2 top-1/2 hidden w-[min(36rem,calc(100%-22rem))] -translate-x-1/2 -translate-y-1/2 md:block">
+            <div className="pointer-events-auto">
+              <ExternalUserHeaderSearch />
+            </div>
           </div>
 
           {/* Right: mobile hamburger + desktop sign out */}
-          <div className="flex-1 justify-end flex items-center pr-1 md:pr-0">
+          <div className="ml-auto flex items-center pr-1 md:pr-0">
             {/* Mobile hamburger */}
             <div className="dropdown dropdown-end md:hidden">
               <div
@@ -4326,7 +4303,41 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
               </button>
             )}
           </div>
+          </div>
 
+          <div className="relative z-20 pb-2 md:hidden">
+            <ExternalUserHeaderSearch />
+          </div>
+
+          <div className="relative z-0 hidden h-10 items-center justify-center gap-1 border-t border-gray-100 md:flex dark:border-base-300">
+            <Link to="/external-home" className={extNavClass('/external-home')}>
+              Dashboard
+            </Link>
+            <Link to="/external-reports" className={extNavClass('/external-reports')}>
+              Report
+            </Link>
+            <Link to="/access-logs" className={extNavClass('/access-logs')}>
+              Access logs
+            </Link>
+            <Link to="/external-settings" className={extNavClass('/external-settings')}>
+              Settings
+            </Link>
+            <button
+              type="button"
+              onClick={() => {
+                if (onOpenMessaging) onOpenMessaging();
+              }}
+              className={`${extHeaderNavItemClass} gap-1.5 group`}
+              title="RMQ Messages"
+            >
+              RMQ Messages
+              {rmqUnreadCount > 0 && (
+                <span className="bg-red-500 text-white text-xs font-bold rounded-full min-w-[20px] h-5 px-1.5 inline-flex items-center justify-center shadow-sm ring-1 ring-white/25 transition-transform duration-200 group-hover:scale-[1.04]">
+                  {rmqUnreadCount > 9 ? '9+' : rmqUnreadCount}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
       </>
     );

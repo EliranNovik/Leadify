@@ -19,7 +19,7 @@ const ExternalUserAccessLogsPage = () => {
   }, []);
 
   return (
-    <div className="min-h-screen bg-white pt-16">
+    <div className="min-h-full bg-transparent">
       <div className={EXTERNAL_USER_PAGE_INNER}>
         <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <h1 className="text-3xl font-bold text-gray-900">Access Logs</h1>

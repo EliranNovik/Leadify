@@ -4432,8 +4432,8 @@ const Dashboard: React.FC = () => {
        * subcontractor fee all come from the shared module, so these scoreboards and the contribution
        * report's "Total income" stay on one implementation.
        *
-       * `excludeExpenseRows` below is the one deliberate difference between them: the report counts
-       * everything billed, these columns count fee only.
+       * Expense lines and subcontractor fees stay out of every payment scoreboard, tax receipts
+       * included: expenses rebill a cost, and the fee is money that does not stay with the firm.
        *
        * The two event measures pick their own rows and hand over the day each belongs to, because
        * neither question can be asked of `due_date`.
@@ -4455,9 +4455,8 @@ const Dashboard: React.FC = () => {
         includeContactNames: true,
         eventScope,
         // Expense lines rebill a cost to the client and are not revenue, so they do not belong in a
-        // department's billing figure. Tax receipts still include them: a receipt records money
-        // actually coming in, expenses included.
-        excludeExpenseRows: measure === 'invoiced' || measure === 'sent-to-finance',
+        // department's billing figure — including tax receipts.
+        excludeExpenseRows: true,
       });
 
       // --- Scoreboard + deals (amounts net of proportional subcontractor fee) ---
@@ -4548,8 +4547,7 @@ const Dashboard: React.FC = () => {
        * The expense rows `excludeExpenseRows` took out, tallied into the same cells so each figure
        * can say how much was removed from it.
        *
-       * Deliberately not added to `count` or `amount` — this only feeds the tooltip. Empty for
-       * tax receipts, which exclude nothing.
+       * Deliberately not added to `count` or `amount` — this only feeds the tooltip.
        */
       for (const row of excludedExpenses) {
         const { eventDate } = row;

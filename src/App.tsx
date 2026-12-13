@@ -97,6 +97,7 @@ import {
   LazyExternalFirmsReportPage,
   LazyExternalUserAccessLogsPage,
   LazyExternalUserHomePage,
+  LazyExternalUserLeadPage,
   LazyExternalUserSettingsPage,
   LazyExternalReportsPage,
   LazyHandlerManagementPage,
@@ -233,13 +234,14 @@ const AppContentInner: React.FC = () => {
     () => location.pathname === '/lead-time-report' || location.pathname.startsWith('/lead-time-report/'),
     [location.pathname],
   );
-  // Pages that should use a grey app background (incl. behind the sidebar) instead of white
-  const useGreyAppBackground = isDashboardPage || isClientsPage || isDrivePage;
   const userName = accounts.length > 0 ? accounts[0].name : undefined;
 
   // Get auth state from context
   const { user, userFullName, userInitials, isLoading, isInitialized } = useAuthContext();
   const { isExternalUser, isLoading: isLoadingExternal } = useExternalUser();
+  // Pages that should use a grey app background (incl. behind the sidebar) instead of white
+  const useGreyAppBackground =
+    isDashboardPage || isClientsPage || isDrivePage || (isExternalUser && !isLoadingExternal);
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [clientsAppNavOpen, setClientsAppNavOpen] = useState(false);
@@ -1192,7 +1194,7 @@ const AppContentInner: React.FC = () => {
                           // `.app-main-scroll` sets a header-sized padding a utility cannot undo.
                           'scrollbar-hide drive-scroll'
                         : isExternalUser && !isLoadingExternal
-                          ? // External header is h-11 / md:h-12 — snug content under it (see .external-user-scroll).
+                          ? // External header is search + nav (see .external-user-scroll).
                             'scrollbar-hide external-user-scroll'
                         : `pt-[calc(env(safe-area-inset-top,0px)+var(--rmq-urlbar-h,0px)+3.5rem)] md:pt-[calc(3.5rem+var(--rmq-urlbar-h,0px))] ${isClientsPage || isDashboardPage ? 'scrollbar-hide' : ''}`
                   } ${useGreyAppBackground ? 'bg-gray-100 dark:bg-base-300' : ''}`}
@@ -1217,6 +1219,7 @@ const AppContentInner: React.FC = () => {
                   <Routes>
                     <Route path="/" element={<HomeEntryPage />} />
                     <Route path="/external-home" element={<RouteSuspense><LazyExternalUserHomePage /></RouteSuspense>} />
+                    <Route path="/external-leads/:leadId" element={<RouteSuspense><LazyExternalUserLeadPage /></RouteSuspense>} />
                     <Route path="/contacts/:contactId" element={<RouteSuspense><LazyContactBridgePage /></RouteSuspense>} />
                     <Route path="/clients" element={<RouteSuspense><LazyClients selectedClient={selectedClient} setSelectedClient={setSelectedClient} refreshClientData={refreshClientData} onOpenWhatsAppForContact={handleOpenWhatsAppForContact} clientsAppNavOpen={clientsAppNavOpen} onToggleClientsAppNav={handleToggleClientsAppNav} /></RouteSuspense>} />
                     <Route path="/clients/:lead_number/contract" element={<RouteSuspense><LazyContractPage key="contract-lead" /></RouteSuspense>} />

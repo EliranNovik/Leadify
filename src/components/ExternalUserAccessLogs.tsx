@@ -427,7 +427,7 @@ const ExternalUserAccessLogs: React.FC<ExternalUserAccessLogsProps> = ({ storage
         return (
             <div className="w-full">
                 {/* Date Filters */}
-                <div className="bg-white p-4 rounded-lg shadow-sm mb-6">
+                <div className="mb-6 rounded-2xl bg-white p-4 shadow-sm dark:bg-base-100">
                     <h3 className="text-lg font-semibold mb-4">Filters</h3>
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div>
@@ -461,7 +461,7 @@ const ExternalUserAccessLogs: React.FC<ExternalUserAccessLogsProps> = ({ storage
 
                 {/* Day Navigation */}
                 {availableDays.length > 0 && (
-                    <div className="bg-white p-4 rounded-lg shadow-sm mb-6">
+                    <div className="mb-6 rounded-2xl bg-white p-4 shadow-sm dark:bg-base-100">
                         <div className="flex items-center justify-between gap-4">
                             <div className="flex items-center gap-2">
                                 <button
@@ -490,7 +490,7 @@ const ExternalUserAccessLogs: React.FC<ExternalUserAccessLogsProps> = ({ storage
                 )}
 
                 {/* Logs Table */}
-                <div className="bg-white rounded-lg shadow-sm overflow-hidden">
+                <div className="overflow-hidden rounded-2xl bg-white shadow-sm dark:bg-base-100">
                     {loadingLogs ? (
                         <div className="p-8 text-center">
                             <div className="loading loading-spinner loading-lg text-primary"></div>

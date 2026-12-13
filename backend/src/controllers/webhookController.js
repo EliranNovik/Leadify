@@ -232,6 +232,33 @@ function buildUtmParams(data) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+const INBOUND_REQUEST_BODY_MAX_CHARS = 80000;
+
+function snapshotInboundRequest(req, extra = {}) {
+  const query = req?.query && typeof req.query === 'object' ? { ...req.query } : {};
+  const body = req?.body && typeof req.body === 'object' && !Array.isArray(req.body)
+    ? { ...req.body }
+    : { value: req?.body ?? null };
+  const snapshot = {
+    received_at: new Date().toISOString(),
+    method: req?.method || 'POST',
+    path: req?.originalUrl || req?.path || '/hook/catch',
+    query,
+    body,
+    ...extra,
+  };
+  try {
+    const json = JSON.stringify(snapshot);
+    if (json.length <= INBOUND_REQUEST_BODY_MAX_CHARS) return snapshot;
+    return {
+      ...snapshot,
+      body: { _truncated: true, preview: json.slice(0, INBOUND_REQUEST_BODY_MAX_CHARS) },
+    };
+  } catch {
+    return { received_at: new Date().toISOString(), note: 'unserializable inbound request' };
+  }
+}
+
 /**
  * Look up language_id from misc_language table
  * Handles full text (e.g., "Hebrew", "English"), ISO codes (e.g., "HE", "EN"), and Hebrew text (e.g., "עברית")
@@ -991,27 +1018,28 @@ const webhookController = {
       const createdLead = newLead[0];
       console.log('✅ Lead created successfully:', createdLead);
 
-      // Post-insert updates: facts and/or utm_params (single UPDATE to avoid extra trigger fires).
+      // Post-insert updates: facts, utm_params, and the raw inbound request.
       // RPC create_lead_with_source_validation does not set these; trg_auto_create_main_contact runs only on INSERT, so contact is already created.
-      const postInsertUpdates = {};
+      const postInsertUpdates = {
+        inbound_request_body: snapshotInboundRequest(req),
+      };
       if (formData.facts) postInsertUpdates.facts = formData.facts;
       if (utmParams) postInsertUpdates.utm_params = utmParams; // requires sql/add_utm_params_to_leads.sql migration
-      if (Object.keys(postInsertUpdates).length > 0) {
-        try {
-          const { error: updateError } = await supabase
-            .from('leads')
-            .update(postInsertUpdates)
-            .eq('id', createdLead.id);
+      try {
+        const { error: updateError } = await supabase
+          .from('leads')
+          .update(postInsertUpdates)
+          .eq('id', createdLead.id);
 
-          if (updateError) {
-            console.error('Error updating lead (facts/utm_params):', updateError);
-          } else {
-            if (formData.facts) console.log('✅ Facts updated successfully');
-            if (utmParams) console.log('✅ utm_params saved:', Object.keys(utmParams));
-          }
-        } catch (updateErr) {
-          console.error('Error updating lead (facts/utm_params):', updateErr);
+        if (updateError) {
+          console.error('Error updating lead (facts/utm_params/inbound_request_body):', updateError);
+        } else {
+          if (formData.facts) console.log('✅ Facts updated successfully');
+          if (utmParams) console.log('✅ utm_params saved:', Object.keys(utmParams));
+          console.log('✅ inbound_request_body saved');
         }
+      } catch (updateErr) {
+        console.error('Error updating lead (facts/utm_params/inbound_request_body):', updateErr);
       }
 
       res.status(201).json({ 

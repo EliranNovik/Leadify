@@ -376,6 +376,11 @@ async function importLead(
         facebook_created_at: mapped.createdAt,
         arrived_via: 'facebook_lead_export',
       },
+      inbound_request_body: {
+        received_at: new Date().toISOString(),
+        source: 'facebook_lead_export',
+        body: rawLead,
+      },
     })
     .eq('id', leadId);
   if (metaError) logError('Lead created but facebook meta was not saved', mapped.leadgenId, metaError.message);

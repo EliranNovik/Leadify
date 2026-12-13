@@ -222,14 +222,14 @@ export default function ExternalUserSettingsPage() {
   };
 
   return (
-    <div className="min-h-[calc(100vh-3rem)] bg-base-100">
+    <div className="min-h-[calc(100vh-3rem)] bg-transparent">
       <div className={EXTERNAL_USER_PAGE_INNER}>
         <div className="mb-6">
           <h1 className="text-3xl font-bold tracking-tight">External settings</h1>
           <p className="mt-1 text-sm text-base-content/60">Update your profile and contact details.</p>
         </div>
 
-        <div className="space-y-8">
+        <div className="space-y-8 rounded-2xl bg-white p-5 shadow-sm md:p-6 dark:bg-base-100">
           <div className="flex items-start gap-5">
             <div className="shrink-0">
               <div className="relative h-24 w-24 md:h-28 md:w-28">

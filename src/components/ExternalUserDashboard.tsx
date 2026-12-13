@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { supabase, isExpectedNoSessionError } from '../lib/supabase';
 import { EXTERNAL_USER_PAGE_INNER } from '../lib/externalUserLayout';
 import ExternalUserLeadSearch from './ExternalUserLeadSearch';
@@ -14,6 +14,7 @@ interface ExternalUserDashboardProps {
 }
 
 const ExternalUserDashboard: React.FC<ExternalUserDashboardProps> = ({ userName, userImage }) => {
+    const location = useLocation();
     const [newLeadsCount, setNewLeadsCount] = usePersistedState('externalUserDashboard_newLeadsCount', 0, {
         storage: 'sessionStorage',
     });
@@ -324,8 +325,16 @@ const ExternalUserDashboard: React.FC<ExternalUserDashboardProps> = ({ userName,
         }
     }, []);
 
+    useEffect(() => {
+        if (location.hash !== '#external-lead-search') return;
+        const timer = window.setTimeout(() => {
+            document.getElementById('external-lead-search')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+        return () => window.clearTimeout(timer);
+    }, [location.hash]);
+
     return (
-        <div className="min-h-[calc(100dvh-3.5rem)] w-full bg-white">
+        <div className="min-h-[calc(100dvh-3.5rem)] w-full bg-transparent">
             <div className={`${EXTERNAL_USER_PAGE_INNER} !pt-0 md:!pt-1`}>
                 {/* Welcome Message */}
                 <div className="mb-3">
@@ -408,8 +417,7 @@ const ExternalUserDashboard: React.FC<ExternalUserDashboardProps> = ({ userName,
                     <ExternalUserLeadsGraph />
                 </div>
 
-                {/* Lead Search Component */}
-                <div className="mt-6">
+                <div id="external-lead-search" className="mt-6 scroll-mt-28">
                     <ExternalUserLeadSearch />
                 </div>
             </div>

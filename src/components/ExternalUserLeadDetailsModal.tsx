@@ -5,7 +5,12 @@ import { getStageName, getStageColour } from '../lib/stageUtils';
 import { isInHighlights } from '../lib/highlightsUtils';
 import ClientHeader from './ClientHeader';
 import InfoTab from './client-tabs/InfoTab';
-import { XMarkIcon } from '@heroicons/react/24/outline';
+import ExternalUserMarketingTab from './external/ExternalUserMarketingTab';
+import {
+  InformationCircleIcon,
+  MegaphoneIcon,
+  XMarkIcon,
+} from '@heroicons/react/24/outline';
 import type { Client } from '../types/client';
 
 interface ExternalUserLeadDetailsModalProps {
@@ -13,6 +18,8 @@ interface ExternalUserLeadDetailsModalProps {
   onClose: () => void;
   leadId: string | number;
   leadName?: string;
+  /** Full page under the external header. Search results open this instead of the overlay. */
+  variant?: 'modal' | 'page';
 }
 
 interface FetchedLead {
@@ -38,6 +45,7 @@ const ExternalUserLeadDetailsModal: React.FC<ExternalUserLeadDetailsModalProps> 
   onClose,
   leadId,
   leadName,
+  variant = 'modal',
 }) => {
   const [selectedClient, setSelectedClient] = useState<FetchedLead | null>(null);
   const [loading, setLoading] = useState(true);
@@ -49,6 +57,7 @@ const ExternalUserLeadDetailsModal: React.FC<ExternalUserLeadDetailsModalProps> 
   const [isMasterLead, setIsMasterLead] = useState(false);
   const [masterLeadNumber, setMasterLeadNumber] = useState<string | null>(null);
   const [subLeadsCount, setSubLeadsCount] = useState(0);
+  const [detailTab, setDetailTab] = useState<'info' | 'marketing'>('info');
 
   const fetchReferenceData = async () => {
     try {
@@ -148,14 +157,17 @@ const ExternalUserLeadDetailsModal: React.FC<ExternalUserLeadDetailsModalProps> 
     }
   };
 
+  const active = variant === 'page' || isOpen;
+
   useEffect(() => {
-    if (isOpen && leadId) {
+    if (active && leadId) {
+      setDetailTab('info');
       fetchReferenceData();
       fetchLead();
-    } else if (isOpen && !leadId) {
+    } else if (active && !leadId) {
       setLoading(false);
     }
-  }, [isOpen, leadId]);
+  }, [active, leadId]);
 
   const getEmployeeDisplayName = (id: string | number | null | undefined): string => {
     if (!id) return '---';
@@ -192,7 +204,7 @@ const ExternalUserLeadDetailsModal: React.FC<ExternalUserLeadDetailsModalProps> 
   const handleStartCase = () => {};
   const handleActivation = async () => {};
 
-  if (!isOpen) return null;
+  if (!active) return null;
 
   const normalizedLead = selectedClient
     ? { ...selectedClient, id: String(selectedClient.id || '') }
@@ -200,25 +212,36 @@ const ExternalUserLeadDetailsModal: React.FC<ExternalUserLeadDetailsModalProps> 
 
   const clientForInfoTab: Client | null = normalizedLead ? (normalizedLead as Client) : null;
 
+  const shellClass =
+    variant === 'page'
+      ? 'min-h-full bg-gray-100 px-4 py-5 dark:bg-base-300 md:px-8 md:py-6'
+      : 'fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black bg-opacity-50';
+  const panelClass =
+    variant === 'page'
+      ? 'mx-auto flex w-full max-w-6xl flex-col gap-4'
+      : 'my-4 flex max-h-[95vh] w-full max-w-[95vw] flex-col rounded-lg bg-white shadow-xl';
+
   return (
     <div
-      className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 overflow-y-auto"
-      onClick={onClose}
+      className={shellClass}
+      onClick={variant === 'page' ? undefined : onClose}
     >
       <div
-        className="bg-white rounded-lg shadow-xl w-full max-w-[95vw] max-h-[95vh] my-4 flex flex-col"
+        className={panelClass}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between p-4 border-b border-gray-200 flex-shrink-0">
-          <h2 className="text-xl font-bold text-gray-900">
-            {leadName || selectedClient?.name || 'Lead Details'}
-          </h2>
-          <button onClick={onClose} className="btn btn-sm btn-circle btn-ghost" type="button">
-            <XMarkIcon className="w-5 h-5" />
-          </button>
-        </div>
+        {variant === 'modal' ? (
+          <div className="flex items-center justify-between p-4 border-b border-gray-200 flex-shrink-0">
+            <h2 className="text-xl font-bold text-gray-900">
+              {leadName || selectedClient?.name || 'Lead Details'}
+            </h2>
+            <button onClick={onClose} className="btn btn-sm btn-circle btn-ghost" type="button">
+              <XMarkIcon className="w-5 h-5" />
+            </button>
+          </div>
+        ) : null}
 
-        <div className="flex-1 overflow-y-auto p-6 min-h-0">
+        <div className={variant === 'page' ? 'flex flex-col gap-4' : 'flex-1 overflow-y-auto p-6 min-h-0'}>
           {loading ? (
             <div className="flex items-center justify-center h-64">
               <div className="text-center">
@@ -227,8 +250,8 @@ const ExternalUserLeadDetailsModal: React.FC<ExternalUserLeadDetailsModalProps> 
               </div>
             </div>
           ) : normalizedLead && clientForInfoTab ? (
-            <div className="space-y-8">
-              <div className="border-b border-gray-200 pb-8">
+            <div className={variant === 'page' ? 'space-y-4' : 'space-y-8'}>
+              <div className={variant === 'page' ? 'rounded-2xl bg-white p-4 shadow-sm dark:bg-base-100 md:p-6' : 'border-b border-gray-200 pb-8'}>
                 <ClientHeader
                   selectedClient={normalizedLead}
                   refreshClientData={refreshClientData}
@@ -254,17 +277,58 @@ const ExternalUserLeadDetailsModal: React.FC<ExternalUserLeadDetailsModalProps> 
                   getEmployeeDisplayName={getEmployeeDisplayName}
                   allEmployees={allEmployees}
                   hideHistoryAndTimeline
+                  hidePinnedInteractions
                   hideActionsDropdown
                   hideTotalValueBadge
                   disableCategoryModal
                 />
               </div>
-              <div className="pt-4">
-                <InfoTab
-                  client={clientForInfoTab}
-                  allEmployees={allEmployees}
-                  readOnly
-                />
+              <div className={variant === 'page' ? 'rounded-2xl bg-white p-4 shadow-sm dark:bg-base-100 md:p-6' : 'pt-4'}>
+                <div
+                  role="tablist"
+                  aria-label="Lead details"
+                  className="mb-5 inline-flex w-full max-w-md rounded-full bg-gray-100 p-1 sm:w-auto"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === 'info'}
+                    onClick={() => setDetailTab('info')}
+                    className={`flex flex-1 items-center justify-center gap-2 rounded-full px-4 py-2 text-sm font-semibold transition sm:flex-none ${
+                      detailTab === 'info'
+                        ? 'bg-white text-gray-900 shadow-sm'
+                        : 'text-gray-500 hover:text-gray-800'
+                    }`}
+                  >
+                    <InformationCircleIcon className="h-4 w-4" />
+                    Client Information
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === 'marketing'}
+                    onClick={() => setDetailTab('marketing')}
+                    className={`flex flex-1 items-center justify-center gap-2 rounded-full px-4 py-2 text-sm font-semibold transition sm:flex-none ${
+                      detailTab === 'marketing'
+                        ? 'bg-white text-gray-900 shadow-sm'
+                        : 'text-gray-500 hover:text-gray-800'
+                    }`}
+                  >
+                    <MegaphoneIcon className="h-4 w-4" />
+                    Marketing
+                  </button>
+                </div>
+                {detailTab === 'info' ? (
+                  <div className="[&_[data-client-tab-title]]:hidden">
+                    <InfoTab
+                      client={clientForInfoTab}
+                      allEmployees={allEmployees}
+                      readOnly
+                    />
+                  </div>
+                ) : (
+                  <ExternalUserMarketingTab lead={normalizedLead} />
+                )}
               </div>
             </div>
           ) : (

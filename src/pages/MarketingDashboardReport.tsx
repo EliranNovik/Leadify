@@ -3737,7 +3737,7 @@ const MarketingDashboardReport: React.FC<MarketingDashboardReportProps> = ({
   const panelClass = isExternalVariant ? '' : REPORT_WHITE_PANEL;
 
   return (
-    <div className={`${isExternalVariant ? 'space-y-8' : 'space-y-5'} pb-12 relative w-full min-w-0 max-w-full ${isExternalVariant ? 'bg-white' : ''}`}>
+    <div className={`${isExternalVariant ? 'space-y-8 overflow-hidden rounded-2xl bg-white p-4 shadow-sm md:p-6 dark:bg-base-100' : 'space-y-5'} pb-12 relative w-full min-w-0 max-w-full`}>
       {docsOpen && !isExternalVariant && (
         <div
           className="modal modal-open z-50"
