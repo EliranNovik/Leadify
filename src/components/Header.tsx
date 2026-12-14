@@ -937,19 +937,20 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
       });
     }
 
-    if (typeof onOpenEmailThread === 'function') {
-      items.push({
-        id: 'email_thread',
-        label: 'Email Thread',
-        description: 'Open email conversations',
-        keywords: ['email', 'mail', 'thread', 'inbox'],
-        icon: EnvelopeIcon,
-        onSelect: () => {
-          setShowQuickActionsDropdown(false);
-          onOpenEmailThread();
-        },
-      });
-    }
+    // Email thread is hidden for now.
+    // if (typeof onOpenEmailThread === 'function') {
+    //   items.push({
+    //     id: 'email_thread',
+    //     label: 'Email Thread',
+    //     description: 'Open email conversations',
+    //     keywords: ['email', 'mail', 'thread', 'inbox'],
+    //     icon: EnvelopeIcon,
+    //     onSelect: () => {
+    //       setShowQuickActionsDropdown(false);
+    //       onOpenEmailThread();
+    //     },
+    //   });
+    // }
 
     const reportSearchItems = [
       { label: 'External firms', category: 'Marketing', route: '/reports/external-firms', superuserOnly: true },
@@ -2698,7 +2699,8 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
     if (isSuperUser) {
       fetchWhatsappLeadsMessages();
       fetchEmailLeadMessages();
-      fetchEmailUnreadCount();
+      // Email thread is hidden — skip the header badge query.
+      // fetchEmailUnreadCount();
     }
     fetchWhatsappClientsUnreadCount();
 
@@ -2707,7 +2709,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
       if (isSuperUser) {
         fetchWhatsappLeadsMessages();
         fetchEmailLeadMessages();
-        fetchEmailUnreadCount();
+        // fetchEmailUnreadCount();
       }
       fetchWhatsappClientsUnreadCount();
     }, 60000);
@@ -2716,13 +2718,12 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.id, isSuperUser]);
 
-  // Re-filter email unread badge once employee identity is known (single extra call, not on every profile object change)
-  const emailBadgeIdentityKey = `${currentUserEmployee?.id || currentUser?.employee_id || ''}|${(userFullName || '').trim().toLowerCase()}`;
-  useEffect(() => {
-    if (!currentUser || !emailBadgeIdentityKey || emailBadgeIdentityKey === '|') return;
-    fetchEmailUnreadCount();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser?.id, emailBadgeIdentityKey]);
+  // Email thread badge is hidden, so this identity refetch stays off.
+  // const emailBadgeIdentityKey = `${currentUserEmployee?.id || currentUser?.employee_id || ''}|${(userFullName || '').trim().toLowerCase()}`;
+  // useEffect(() => {
+  //   if (!currentUser || !emailBadgeIdentityKey || emailBadgeIdentityKey === '|') return;
+  //   fetchEmailUnreadCount();
+  // }, [currentUser?.id, emailBadgeIdentityKey]);
 
   // Send push notifications when new messages arrive
   // Only trigger on count changes, not on message array reference changes
@@ -3021,7 +3022,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
       if (isSuperUser) {
         fetchWhatsappLeadsMessages();
         fetchEmailLeadMessages();
-        fetchEmailUnreadCount();
+        // fetchEmailUnreadCount();
       }
       fetchWhatsappClientsUnreadCount();
     }
@@ -3156,7 +3157,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
         }
         setEmailLeadMessages([]);
         setEmailLeadUnreadCount(0);
-        fetchEmailUnreadCount();
+        // fetchEmailUnreadCount();
       }
       if (assignmentNotifications.length > 0) {
         rememberAssignments(assignmentNotifications.map(notification => notification.key));
@@ -4002,7 +4003,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
 
       setEmailLeadMessages(prev => prev.filter(m => m.id !== message.id));
       setEmailLeadUnreadCount(prev => Math.max(0, prev - 1));
-      fetchEmailUnreadCount();
+      // fetchEmailUnreadCount();
     } catch (error) {
       console.error('Error marking email leads as read:', error);
     }
@@ -5853,7 +5854,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
             )}
           </div>
 
-          {/* Email Thread Button */}
+          {/* Email Thread Button — hidden for now
           <div className="relative hidden md:block">
             <button
               type="button"
@@ -5869,6 +5870,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
               </span>
             )}
           </div>
+          */}
 
           {/* Mobile: search opens from icon only (sits next to bell); desktop search stays in center */}
           <button
@@ -6678,7 +6680,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                 )}
                 {isSuperUser ? <option value="messaging">RMQ Messages</option> : null}
                 <option value="whatsapp">WhatsApp</option>
-                <option value="email">Email Thread</option>
+                {/* <option value="email">Email Thread</option> */}
                 <option value="/handler-management">Handler Management</option>
               </select>
             </label>

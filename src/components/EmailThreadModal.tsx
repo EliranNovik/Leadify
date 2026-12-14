@@ -71,6 +71,7 @@ import {
 } from '../lib/interactions/emailSidepanelCache';
 import {
   buildComposeDraft,
+  graphMessageIdFromComposeSource,
   resolveEmailDeleteFilter,
   type EmailComposeMode,
 } from '../lib/interactions/emailComposeActions';
@@ -529,6 +530,10 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
   const [subject, setSubject] = useState('');
   const [attachments, setAttachments] = useState<File[]>([]);
   const [showCompose, setShowCompose] = useState(false);
+  const [composeReplyTarget, setComposeReplyTarget] = useState<{
+    messageId: string;
+    mode: 'reply' | 'replyAll';
+  } | null>(null);
   const [composeSideFilter, setComposeSideFilter] = useState<'all' | 'incoming' | 'outgoing'>('all');
 
   useEffect(() => {
@@ -3489,6 +3494,7 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
     setSubject(`${contact.lead_number} - ${contact.name} - ${category}`);
 
     // Clear compose form
+    setComposeReplyTarget(null);
     setNewMessage('');
     setNewMessageIsRTL(false);
     setAiDraftActive(false);
@@ -3898,6 +3904,15 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
         fallbackTo: selectedContact.email,
       });
 
+      if (mode === 'reply' || mode === 'reply_all') {
+        const graphId = graphMessageIdFromComposeSource(active);
+        setComposeReplyTarget(
+          graphId ? { messageId: graphId, mode: mode === 'reply_all' ? 'replyAll' : 'reply' } : null,
+        );
+      } else {
+        setComposeReplyTarget(null);
+      }
+
       setToRecipients(draft.to);
       setCcRecipients(draft.cc);
       setToInput('');
@@ -4121,6 +4136,8 @@ const EmailThreadModal: React.FC<EmailThreadModalProps> = ({ isOpen, onClose, se
           to: finalToSnapshot,
           cc: finalCcSnapshot,
           attachments: backendAttachments.length > 0 ? backendAttachments : undefined,
+          replyToMessageId: composeReplyTarget?.messageId || null,
+          replyMode: composeReplyTarget?.mode || null,
           context: {
             clientId: !isLegacyLead ? clientUuidForSend : null,
             legacyLeadId: isLegacyLead ? legacyId : null,

@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { XMarkIcon, PaperAirplaneIcon, FaceSmileIcon, PaperClipIcon, ClockIcon, LockClosedIcon, LockOpenIcon, DocumentTextIcon, DocumentIcon, PhotoIcon, FilmIcon, MusicalNoteIcon, MicrophoneIcon, Squares2X2Icon } from '@heroicons/react/24/outline';
+import { XMarkIcon, PaperAirplaneIcon, FaceSmileIcon, PaperClipIcon, ClockIcon, LockClosedIcon, LockOpenIcon, DocumentTextIcon, DocumentIcon, PhotoIcon, FilmIcon, MusicalNoteIcon, MicrophoneIcon, PlusIcon } from '@heroicons/react/24/outline';
 import { FaWhatsapp } from 'react-icons/fa';
 import EmojiPicker from 'emoji-picker-react';
 import { toast } from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import { fetchAiMessageSuggestion } from '../lib/aiMessageSuggestion';
+import WhatsAppAiAssistant, { WhatsAppAiOpenButton } from './whatsapp/WhatsAppAiAssistant';
 import { buildApiUrl } from '../lib/api';
 import { useAdminRole } from '../hooks/useAdminRole';
 import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLinkify';
@@ -36,6 +37,7 @@ import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 import { useNavigate } from 'react-router-dom';
 import {
   WHATSAPP_OUTGOING_BUBBLE_CLASS,
+  whatsAppBubbleShapeClass,
   WHATSAPP_INCOMING_BUBBLE_CLASS,
   WHATSAPP_CONTACT_PANEL_WIDTH_CLASS,
   WHATSAPP_PANEL_EDGE_CLASS,
@@ -84,6 +86,7 @@ import {
   PEX_TEMPLATES_UNAVAILABLE,
   resolveWhatsAppOutgoingSenderUi,
 } from '../lib/pexWhatsAppChat';
+import { playWhatsAppMessageSentSound } from '../lib/whatsappSendSound';
 
 interface WhatsAppMessage {
   id: number;
@@ -152,6 +155,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
     }
   }, [isOpen, propSelectedContact, hideContactSelector]);
   const [newMessage, setNewMessage] = useState('');
+  const [waAiOpen, setWaAiOpen] = useState(false);
   const [messages, setMessages] = useState<WhatsAppMessage[]>([]);
   const [waRealtimeNonce, setWaRealtimeNonce] = useState(0);
   const [isEmojiPickerOpen, setIsEmojiPickerOpen] = useState(false);
@@ -205,6 +209,8 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
   // Mobile input focus state
   const [isInputFocused, setIsInputFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const [arrivingSend, setArrivingSend] = useState<{ id: number; waId?: string | null } | null>(null);
 
   // Tools dropdown state
   const [showDesktopTools, setShowDesktopTools] = useState(false);
@@ -224,11 +230,20 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
   }, []);
 
   useEffect(() => {
-    growWhatsAppComposerTextarea(textareaRef.current, {
-      minPx: 40,
+    const el = textareaRef.current;
+    const minPx = 40;
+    growWhatsAppComposerTextarea(el, {
+      minPx,
       maxPx: whatsAppComposerMaxHeightPx(selectedTemplate),
     });
+    setComposerExpanded(!!el && el.offsetHeight > minPx + 8);
   }, [newMessage, selectedTemplate, aiSuggestions, isMobile]);
+
+  useEffect(() => {
+    if (!arrivingSend) return;
+    const timer = window.setTimeout(() => setArrivingSend(null), 560);
+    return () => window.clearTimeout(timer);
+  }, [arrivingSend]);
 
   // Handle click outside to reset input focus on mobile and close dropdowns
   useEffect(() => {
@@ -488,18 +503,16 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         const { data: allMsgs } = await msgQuery.order('sent_at', { ascending: false }).limit(800);
         if (cancelled) return;
 
-        const normalizePhone = (phone: string) => (phone || '').replace(/\D/g, '');
         const previews: Record<number, { text: string; time: string }> = {};
         (allMsgs || []).forEach((msg: any) => {
           const matched = contacts.find((c) => {
-            if (msg.contact_id != null && c.id === msg.contact_id) return true;
-            const cPhone = normalizePhone(c.phone || c.mobile || '');
-            const mPhone = normalizePhone(msg.phone_number || '');
-            if (!cPhone || !mPhone) return false;
-            if (cPhone === mPhone) return true;
-            return cPhone.length >= 4 && mPhone.length >= 4 && cPhone.slice(-4) === mPhone.slice(-4);
+            if (msg.contact_id != null) return c.id === Number(msg.contact_id);
+            return (
+              whatsAppPhonesMatch(c.phone, msg.phone_number) ||
+              whatsAppPhonesMatch(c.mobile, msg.phone_number)
+            );
           });
-          if (!matched) return;
+          if (!matched || previews[matched.id]) return;
           const rawText =
             msg.message_type === 'image'
               ? (msg.caption || '📷 Photo')
@@ -1074,12 +1087,12 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
           }
 
           if (contactPhone) {
+            // Only this contact's numbers. The lead's own phone belongs to a different
+            // conversation when the contact was saved with another number.
             const phones = collectWhatsAppPhoneVariants([
               contactPhone,
               selectedContact.mobile,
               selectedContact.phone,
-              client?.phone,
-              client?.mobile,
             ]);
 
             let allMessages: any[] = [];
@@ -1091,7 +1104,11 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
             }
 
             const matchesThread = (msg: any) => {
-              if (contactId && Number(msg.contact_id) === Number(contactId)) return true;
+              const msgContactId = msg.contact_id != null ? Number(msg.contact_id) : null;
+              if (contactId && msgContactId != null && msgContactId !== Number(contactId)) {
+                return false;
+              }
+              if (contactId && msgContactId === Number(contactId)) return true;
               if (msg.phone_number && phones.some((p) => whatsAppPhonesMatch(msg.phone_number, p))) {
                 return true;
               }
@@ -1317,7 +1334,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         // Auto-scroll on first load
         if (!isPolling && isFirstLoad && shouldAutoScroll) {
           setTimeout(() => {
-            messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+            messagesEndRef.current.scrollIntoView({ behavior: 'auto', block: 'end', inline: 'nearest' });
             setShouldAutoScroll(false);
             setIsFirstLoad(false);
           }, 200);
@@ -1447,7 +1464,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
   useEffect(() => {
     if (shouldAutoScroll && messages.length > 0) {
       setTimeout(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+        messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end', inline: 'nearest' });
         setShouldAutoScroll(false);
       }, 100);
     }
@@ -1459,7 +1476,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
       // Use multiple timeouts to ensure the DOM is ready and messages are rendered
       const scrollToBottom = () => {
         if (messagesEndRef.current) {
-          messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+          messagesEndRef.current.scrollIntoView({ behavior: 'auto', block: 'end', inline: 'nearest' });
         }
       };
 
@@ -1631,6 +1648,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
       });
       optimisticMsg.id = optimisticId;
 
+      setArrivingSend({ id: optimisticMsg.id, waId: optimisticMsg.whatsapp_message_id });
       setMessages((prev) => sortWhatsAppMessagesBySentAt([...prev, optimisticMsg as WhatsAppMessage]));
       setShouldAutoScroll(true);
       setNewMessage('');
@@ -1668,13 +1686,15 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         throw new Error(result.error || 'Failed to send message');
       }
 
+      const confirmedId = Date.now();
+      setArrivingSend({ id: confirmedId, waId: result.messageId });
       setMessages((prev) =>
         sortWhatsAppMessagesBySentAt(
           prev.map((m) =>
             m.id === optimisticId
               ? {
                   ...m,
-                  id: Date.now(),
+                  id: confirmedId,
                   whatsapp_message_id: result.messageId,
                   whatsapp_status: 'sent' as const,
                   template_id: templateSnapshot?.id,
@@ -1689,6 +1709,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         await onClientUpdate();
       }
 
+      playWhatsAppMessageSentSound();
       toast.success(whatsAppSendResultToast(result));
     } catch (error) {
       console.error('Error sending message:', error);
@@ -1822,6 +1843,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         voice_note: isVoiceMessage
       };
 
+      setArrivingSend({ id: newMsg.id, waId: newMsg.whatsapp_message_id });
       setMessages(prev => [...prev, newMsg]);
       setShouldAutoScroll(true);
       setNewMessage('');
@@ -1834,6 +1856,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         await onClientUpdate();
       }
 
+      playWhatsAppMessageSentSound();
       toast.success(result.via === 'pex' ? 'Media saved — PEX will send it' : 'Media sent via WhatsApp!');
     } catch (error) {
       console.error('Error sending media:', error);
@@ -1928,10 +1951,26 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
       data-theme={whatsAppTheme.isDark ? 'dark' : 'light'}
     >
       <WhatsAppThemeStyles />
-      <div className="h-full flex">
+      <style>{`
+        .wa-chat-sheet .wa-bubble-in { background-color: #f3f4f6; }
+        .wa-dark .wa-chat-sheet .wa-bubble-in { background-color: #202c33; color: #e9edef; }
+        @keyframes wa-send-arrive {
+          0% { opacity: 0; transform: translateY(36px) scale(0.86); }
+          62% { opacity: 1; transform: translateY(-6px) scale(1.03); }
+          100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        .wa-send-arrive {
+          animation: wa-send-arrive 480ms cubic-bezier(0.16, 1, 0.3, 1);
+          transform-origin: bottom right;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .wa-send-arrive { animation: none; }
+        }
+      `}</style>
+      <div className={`h-full flex ${waAiOpen ? 'md:pr-[28rem]' : ''}`}>
         {/* Left contacts sidebar (WhatsApp-page style) — lists all of the lead's contacts */}
         {showContactSidebar && !isMobile && (
-          <div className={`${WHATSAPP_CONTACT_PANEL_WIDTH_CLASS} flex-none border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} flex flex-col min-h-0 bg-white`}>
+          <div className={`${WHATSAPP_CONTACT_PANEL_WIDTH_CLASS} flex-none border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} flex flex-col min-h-0 bg-gray-100`}>
             <div className="flex-none px-4 pt-4 pb-3">
               <div className="flex items-center gap-3">
                 <FaWhatsapp className="w-7 h-7 text-green-600 flex-shrink-0" />
@@ -1996,9 +2035,10 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
             </div>
           </div>
         )}
-      <div className={`h-full flex-1 min-w-0 flex flex-col relative ${WHATSAPP_CHAT_THREAD_BG_CLASS}`}>
+      <div className={`h-full flex-1 min-w-0 flex flex-col relative ${WHATSAPP_CHAT_THREAD_BG_CLASS} ${!isMobile ? 'p-3 xl:p-4' : ''}`}>
+        <div className={`flex min-h-0 min-w-0 flex-1 flex-col relative ${!isMobile ? 'wa-chat-sheet overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm' : ''}`}>
         {/* Header */}
-        <div className={`absolute top-0 inset-x-0 z-40 flex items-center justify-between px-3 py-1.5 ${WHATSAPP_CHAT_HEADER_GLASS_CLASS}`}>
+        <div className={`absolute top-0 inset-x-0 z-40 flex items-center justify-between px-3 py-1.5 ${isMobile ? WHATSAPP_CHAT_HEADER_GLASS_CLASS : 'bg-white/70 backdrop-blur-xl supports-[backdrop-filter]:bg-white/55'}`}>
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <FaWhatsapp className="w-5 h-5 text-green-600 flex-shrink-0" />
             {client && (
@@ -2008,12 +2048,12 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                     <LockClosedIcon className="w-2 h-2 text-white" />
                   </div>
                 )}
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="text-sm font-semibold text-gray-900 truncate">
+                <div className="flex min-w-0 flex-col leading-tight">
+                  <span className="truncate text-sm font-semibold text-gray-900">
                     {displayName}
                   </span>
-                  <span className="text-xs text-gray-500 font-mono flex-shrink-0">
-                    ({client.lead_number})
+                  <span className="font-mono text-xs text-gray-500">
+                    #{client.lead_number}
                   </span>
                 </div>
                 {timeLeft && (
@@ -2057,10 +2097,10 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
         {/* Messages - Scrollable */}
         <div
-          className="flex-1 overflow-y-auto px-4 pb-4 space-y-6 min-h-0 overscroll-contain"
+          className="scrollbar-hide flex-1 overflow-y-auto px-4 pb-4 space-y-6 min-h-0 overscroll-contain"
           style={{
             paddingTop: 52,
-            paddingBottom: inputLocked ? '200px' : '120px',
+            paddingBottom: 16,
             WebkitOverflowScrolling: 'touch',
             overflowX: 'hidden',
             maxWidth: '100%',
@@ -2109,19 +2149,14 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                     </div>
                   )}
 
-                  <div data-whatsapp-id={message.id} className={`flex flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`} style={{ maxWidth: '100%', minWidth: 0 }}>
-                    {message.direction === 'out' && (
-                      <div className="flex items-center gap-2 mb-1 mr-2">
-                        <span className="text-sm text-gray-600 font-medium">
-                          {outgoingSenderLabel}
-                        </span>
-                        <EmployeeAvatar
-                          employeeId={outgoingEmployeeId}
-                          size="md"
-                        />
-                      </div>
-                    )}
-
+                  <div data-whatsapp-id={message.id} className={`flex w-full min-w-0 ${message.direction === 'out' ? 'items-end justify-end gap-4' : 'flex-col items-start'}${
+                    arrivingSend &&
+                    (message.id === arrivingSend.id ||
+                      (arrivingSend.waId && message.whatsapp_message_id === arrivingSend.waId))
+                      ? ' wa-send-arrive'
+                      : ''
+                  }`}>
+                    <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'w-full items-start'}`}>
                     {/* Image or Emoji-only messages - render outside bubble */}
                     {(message.message_type === 'image' || (message.message_type === 'text' && isEmojiOnly(message.message))) ? (
                       <div className={`flex flex-col ${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(message.direction)}`}>
@@ -2182,7 +2217,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                       </div>
                     ) : (
                       <div
-                        className={`group ${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(message.direction)} rounded-2xl px-3 py-2 shadow-sm ${message.direction === 'out'
+                        className={`group ${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(message.direction)} ${whatsAppBubbleShapeClass(message.direction)} ${message.direction === 'out'
                           ? WHATSAPP_OUTGOING_BUBBLE_CLASS
                           : WHATSAPP_INCOMING_BUBBLE_CLASS
                           }`}
@@ -2320,6 +2355,18 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                         />
                       </div>
                     )}
+                    </div>
+                    {message.direction === 'out' && (
+                      <div className="flex shrink-0 flex-col items-center gap-1">
+                        <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
+                          {outgoingSenderLabel}
+                        </span>
+                        <EmployeeAvatar
+                          employeeId={outgoingEmployeeId}
+                          size="sm"
+                        />
+                      </div>
+                    )}
                   </div>
                 </React.Fragment>
               );
@@ -2328,8 +2375,8 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
           <div ref={messagesEndRef} />
         </div>
 
-        {/* Input Area */}
-        <div className={`absolute ${isMobile ? 'bottom-2' : 'bottom-0'} left-0 right-0 ${isMobile ? 'px-4 pb-2' : 'p-4'} z-30 pointer-events-none`}>
+        {/* Input Area — sits under the thread so a new bubble lands above the field */}
+        <div className="relative z-20 shrink-0 bg-white px-4 pb-4 pt-2">
           {/* AI Suggestions Dropdown - Above everything */}
           {showAISuggestions && (
             <div className="mb-2 pointer-events-auto">
@@ -2405,9 +2452,9 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
 
           {/* Input Field and Buttons */}
-          <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} relative pointer-events-auto`}>
+          <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} relative pointer-events-auto ${composerExpanded ? '!rounded-xl' : ''}`}>
             {/* Consolidated Tools Button */}
-            <div className="relative self-end" ref={desktopToolsRef}>
+            <div className="relative flex items-center gap-1 self-end" ref={desktopToolsRef}>
               <button
                 onClick={(e) => {
                   e.preventDefault();
@@ -2419,8 +2466,9 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                 className={`${WHATSAPP_COMPOSER_TOOLS_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
                 title="Message tools"
               >
-                <Squares2X2Icon className="w-5 h-5" />
+                <PlusIcon className="w-6 h-6" strokeWidth={2} />
               </button>
+              <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
 
               {/* Tools Dropdown Menu */}
               {showDesktopTools && (
@@ -2577,6 +2625,8 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                 backgroundColor: 'transparent',
                 maxHeight: `${whatsAppComposerMaxHeightPx(selectedTemplate)}px`,
                 minHeight: '40px',
+                overflow: 'hidden',
+                scrollbarWidth: 'none',
               }}
             />
 
@@ -2609,8 +2659,24 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
             </button>
           </div>
         </div>
+        </div>
       </div>
       </div>
+      <WhatsAppAiAssistant
+        isOpen={waAiOpen}
+        onClose={() => setWaAiOpen(false)}
+        draft={newMessage}
+        onDraftChange={(text) => {
+          setSelectedTemplate(null);
+          setNewMessage(text);
+        }}
+        windowClosed={inputLocked}
+        clientName={displayName}
+        leadNumber={client?.lead_number}
+        leadId={client ? String(client.id).replace(/^legacy_/i, '') : null}
+        isLegacy={client?.lead_type === 'legacy' || String(client?.id || '').startsWith('legacy_')}
+        messages={messages}
+      />
     </div>,
     document.body
   );

@@ -20,7 +20,7 @@ export type WordDocumentAiInput = {
   /** Rules / Behaviour / Service + preferences + firm lessons + past chats from RMQ AI. */
   rmqAiContext?: string | null;
   leadId?: string | null;
-  purpose?: 'document' | 'email_followup' | 'meeting_brief';
+  purpose?: 'document' | 'email_followup' | 'meeting_brief' | 'whatsapp';
 };
 
 function toWordDocumentAiBody(input: WordDocumentAiInput): Record<string, unknown> {

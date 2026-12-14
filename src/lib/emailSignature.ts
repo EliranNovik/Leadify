@@ -125,7 +125,7 @@ export async function inlineSignatureImagesForSend(html: string): Promise<{
     let contentId = cidBySrc.get(absolute);
     if (!contentId) {
       try {
-        const response = await fetch(absolute);
+        const response = await fetch(absolute, { signal: AbortSignal.timeout(8000) });
         if (!response.ok) continue;
         const blob = await response.blob();
         const contentBytes = await blobToBase64(blob);

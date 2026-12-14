@@ -66,6 +66,71 @@ export function createOptimisticOutgoingWhatsAppMessage(
   };
 }
 
+const NEAR_DUPLICATE_MS = 15_000;
+
+type DedupeableWhatsAppMessage = {
+  id?: number;
+  sent_at: string;
+  whatsapp_message_id?: string | null;
+  direction?: string;
+  message?: string;
+  message_type?: string;
+  media_id?: string | null;
+};
+
+function nearDuplicateSignature(msg: DedupeableWhatsAppMessage): string | null {
+  const text = (msg.message || '').replace(/\s+/g, ' ').trim();
+  const media = (msg.media_id || '').trim();
+  if (!text && !media) return null;
+  return `${msg.direction || ''}|${msg.message_type || ''}|${text}|${media}`;
+}
+
+function isNearDuplicateMessage(kept: DedupeableWhatsAppMessage, msg: DedupeableWhatsAppMessage): boolean {
+  const left = nearDuplicateSignature(kept);
+  const right = nearDuplicateSignature(msg);
+  if (!left || left !== right) return false;
+  const delta = Math.abs(new Date(kept.sent_at).getTime() - new Date(msg.sent_at).getTime());
+  return Number.isFinite(delta) && delta <= NEAR_DUPLICATE_MS;
+}
+
+function keepWhatsAppMessage<T extends DedupeableWhatsAppMessage>(
+  kept: T[],
+  msg: T,
+  waIds: Set<string>,
+  ids: Set<number>,
+): boolean {
+  if (msg.whatsapp_message_id && waIds.has(msg.whatsapp_message_id)) return false;
+  if (typeof msg.id === 'number' && ids.has(msg.id)) return false;
+  if (kept.some((existing) => isNearDuplicateMessage(existing, msg))) return false;
+  if (msg.whatsapp_message_id) waIds.add(msg.whatsapp_message_id);
+  if (typeof msg.id === 'number') ids.add(msg.id);
+  kept.push(msg);
+  return true;
+}
+
+/** Append fetched rows without repeating a message already shown in the thread. */
+export function appendWhatsAppMessagesDeduped<T extends DedupeableWhatsAppMessage>(
+  previous: T[],
+  incoming: T[],
+): T[] {
+  const kept: T[] = [];
+  const waIds = new Set<string>();
+  const ids = new Set<number>();
+  let dropped = false;
+  let added = 0;
+
+  for (const msg of previous) {
+    if (!keepWhatsAppMessage(kept, msg, waIds, ids)) dropped = true;
+  }
+  for (const msg of incoming) {
+    if (keepWhatsAppMessage(kept, msg, waIds, ids)) added += 1;
+    else dropped = true;
+  }
+
+  if (!dropped && added === 0) return previous;
+  return sortWhatsAppMessagesBySentAt(kept);
+}
+
 export function sortWhatsAppMessagesBySentAt<T extends { sent_at: string }>(messages: T[]): T[] {
   return [...messages].sort(
     (a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime(),

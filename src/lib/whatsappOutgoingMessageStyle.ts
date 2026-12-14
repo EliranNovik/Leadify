@@ -97,6 +97,18 @@ export function whatsAppChatBubbleAlignClass(direction: 'in' | 'out'): string {
   return direction === 'out' ? 'self-end ml-auto' : 'self-start';
 }
 
+/**
+ * Soft squircle with one tighter corner toward the speaker.
+ * Outgoing pulls in the bottom-right (beside the sender photo); incoming pulls in the bottom-left.
+ */
+export function whatsAppBubbleShapeClass(direction: 'in' | 'out'): string {
+  const shell =
+    'rounded-[1.35rem] px-3.5 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.05)]';
+  return direction === 'out'
+    ? `${shell} rounded-br-[0.45rem]`
+    : `${shell} rounded-bl-[0.45rem]`;
+}
+
 /** Time + ticks — always physical bottom-right, even when the message is RTL. */
 export const WHATSAPP_CHAT_BUBBLE_META_CLASS =
   'wa-timestamp mt-1 ml-auto flex items-center justify-end gap-1 text-[12px] leading-none whitespace-nowrap opacity-70 shrink-0 [direction:ltr]';
@@ -122,10 +134,10 @@ export const WHATSAPP_MESSAGE_BOLD_FONT_WEIGHT = 600;
 
 /** Composer: tools + textarea + send sit inside one input field. */
 export const WHATSAPP_COMPOSER_FIELD_CLASS =
-  'wa-chrome-edge flex items-end w-full min-w-0 rounded-2xl border border-white/40 bg-white/90 shadow-[0_2px_8px_rgba(0,0,0,0.08)] backdrop-blur-md px-1 py-1 gap-1';
+  'wa-composer-field flex items-end w-full min-w-0 rounded-full border border-gray-200/80 bg-gray-100 px-1.5 py-1 gap-1';
 
 export const WHATSAPP_COMPOSER_TEXTAREA_CLASS =
-  'textarea flex-1 min-w-0 resize-none overflow-hidden border-0 bg-transparent shadow-none focus:outline-none focus:border-0 focus:shadow-none px-1 py-2 min-h-0 h-auto leading-normal text-start [unicode-bidi:plaintext]';
+  'textarea scrollbar-hide flex-1 min-w-0 resize-none overflow-hidden border-0 bg-transparent shadow-none focus:outline-none focus:border-0 focus:shadow-none px-1 py-2 min-h-0 h-auto leading-normal text-start [unicode-bidi:plaintext]';
 
 export const WHATSAPP_COMPOSER_MIN_HEIGHT_PX = 40;
 export const WHATSAPP_COMPOSER_MAX_HEIGHT_PX = 280;
@@ -161,7 +173,7 @@ export function growWhatsAppComposerTextarea(
 }
 
 export const WHATSAPP_COMPOSER_TOOLS_BTN_CLASS =
-  'btn btn-circle border border-gray-200 bg-white text-gray-700 hover:bg-white hover:border-gray-300 shadow-sm flex-shrink-0 disabled:opacity-50';
+  'inline-flex h-10 w-10 min-h-10 min-w-10 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 text-gray-700 shadow-none hover:bg-black/5 disabled:opacity-50';
 
 export const WHATSAPP_COMPOSER_SEND_BTN_CLASS =
   'btn btn-circle text-white shadow-md hover:shadow-lg transition-shadow disabled:opacity-50 flex-shrink-0';

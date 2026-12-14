@@ -2,6 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallba
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { fetchAiMessageSuggestion } from '../lib/aiMessageSuggestion';
+import WhatsAppAiAssistant, { WhatsAppAiOpenButton, whatsAppPageAiLead } from '../components/whatsapp/WhatsAppAiAssistant';
 import { toast } from 'react-hot-toast';
 import { usePersistedState } from '../hooks/usePersistedState';
 import { buildApiUrl } from '../lib/api';
@@ -49,6 +50,7 @@ import {
   fetchWhatsAppThreadNewerThan,
   fetchWhatsAppThreadPage,
 } from '../lib/whatsappChatMessages';
+import { appendWhatsAppMessagesDeduped } from '../lib/whatsappOptimisticMessage';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 import { whatsAppPhoneMatchesSearch } from '../lib/whatsappPhone';
 import { useWhatsAppTheme } from '../lib/whatsappTheme';
@@ -56,6 +58,7 @@ import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
 import WhatsAppThemeToggle from '../components/WhatsAppThemeToggle';
 import {
   WHATSAPP_OUTGOING_BUBBLE_CLASS,
+  whatsAppBubbleShapeClass,
   WHATSAPP_INCOMING_BUBBLE_CLASS,
   WHATSAPP_CONTACT_PANEL_WIDTH_CLASS,
   WHATSAPP_PANEL_EDGE_CLASS,
@@ -112,7 +115,7 @@ import {
   TrashIcon,
   EllipsisVerticalIcon,
   CheckIcon,
-  Squares2X2Icon,
+  PlusIcon,
   Cog6ToothIcon,
   ShareIcon,
   ChatBubbleLeftRightIcon,
@@ -143,6 +146,7 @@ import {
   PEX_TEMPLATES_UNAVAILABLE,
   resolveWhatsAppOutgoingSenderUi,
 } from '../lib/pexWhatsAppChat';
+import { playWhatsAppMessageSentSound } from '../lib/whatsappSendSound';
 
 const DEBUG_WA = String(import.meta.env.VITE_DEBUG_WHATSAPP || '').toLowerCase() === 'true';
 const logWa = (...args: unknown[]) => {
@@ -352,6 +356,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     storage: 'sessionStorage',
   });
   const [newMessage, setNewMessage] = useState('');
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const [arrivingSend, setArrivingSend] = useState<{ id: number; waId?: string | null } | null>(null);
+  const [waAiOpen, setWaAiOpen] = useState(false);
 
   useEffect(() => {
     const applyDraft = () => {
@@ -2498,7 +2505,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           bumpConversationIndex();
         }
 
-        setAllMessages((prev) => (prev.length ? [...prev, ...newMessages] : prev));
+        setAllMessages((prev) => (prev.length ? appendWhatsAppMessagesDeduped(prev, newMessages) : prev));
 
         const currentList = showMyContactsOnly ? myContactsClients : allContactsClients;
         const knownContacts = new Set(
@@ -2678,13 +2685,25 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           });
 
           if (clientNewMessages.length > 0) {
+            const currentThread = showMyContactsOnly ? myContactsMessages : allContactsMessages;
+            const knownWaIds = new Set(
+              currentThread.map((m) => m.whatsapp_message_id).filter((id): id is string => Boolean(id)),
+            );
+            const knownIds = new Set(currentThread.map((m) => m.id));
+            const incomingNew = clientNewMessages.filter(
+              (msg) =>
+                msg.direction === 'in' &&
+                !(msg.whatsapp_message_id && knownWaIds.has(msg.whatsapp_message_id)) &&
+                !knownIds.has(msg.id),
+            );
             if (showMyContactsOnly) {
-              setMyContactsMessages(prev => [...prev, ...clientNewMessages]);
+              setMyContactsMessages((prev) => appendWhatsAppMessagesDeduped(prev, clientNewMessages));
             } else {
-              setAllContactsMessages(prev => [...prev, ...clientNewMessages]);
+              setAllContactsMessages((prev) => appendWhatsAppMessagesDeduped(prev, clientNewMessages));
             }
-            // Show notification for new messages
-            toast.success(`${clientNewMessages.length} new message${clientNewMessages.length > 1 ? 's' : ''} received`);
+            if (incomingNew.length > 0) {
+              toast.success(`${incomingNew.length} new message${incomingNew.length > 1 ? 's' : ''} received`);
+            }
           }
         }
 
@@ -2696,6 +2715,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   }, [
     allMessages,
     showMyContactsOnly,
+    myContactsMessages,
+    allContactsMessages,
     myContactsSelectedClient,
     allContactsSelectedClient,
     myContactsClients,
@@ -3046,7 +3067,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
             if (options?.appendOlder) {
               setMessages((prev) => [...sortedProcessedMessages, ...prev]);
             } else {
-              setMessages(sortedProcessedMessages);
+              setMessages(appendWhatsAppMessagesDeduped(sortedProcessedMessages, []));
               pendingInstantScrollRef.current = true;
               setShouldAutoScroll(true);
               setIsFirstLoad(true);
@@ -3090,11 +3111,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
             });
             if (newerRows.length > 0) {
               const processedNew = newerRows.map((msg: any) => processTemplateMessage(msg));
-              setMessages((prev) =>
-                [...prev, ...processedNew].sort(
-                  (a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime(),
-                ),
-              );
+              setMessages((prev) => appendWhatsAppMessagesDeduped(prev, processedNew));
             }
           }
           return;
@@ -3176,7 +3193,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           if (options?.appendOlder) {
             setMessages((prev) => [...sortedMessages, ...prev]);
           } else {
-            setMessages(sortedMessages);
+            setMessages(appendWhatsAppMessagesDeduped(sortedMessages, []));
             pendingInstantScrollRef.current = true;
             setShouldAutoScroll(true);
             setIsFirstLoad(true);
@@ -3201,7 +3218,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 return newMsg;
               });
               // Sort by sent_at in ascending order (oldest first, newest last)
-              return merged.sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime());
+              return appendWhatsAppMessagesDeduped(
+                merged.sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime()),
+                [],
+              );
             }
 
             // Deep comparison only if lengths match
@@ -3224,10 +3244,13 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 return newMsg;
               });
               // Sort by sent_at in ascending order (oldest first, newest last)
-              return merged.sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime());
+              return appendWhatsAppMessagesDeduped(
+                merged.sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime()),
+                [],
+              );
             }
 
-            return prevMessages;
+            return appendWhatsAppMessagesDeduped(prevMessages, []);
           });
         }
 
@@ -3816,10 +3839,23 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   }, [messages, loadingMessages, shouldAutoScroll, scrollChatToBottom]);
 
   useEffect(() => {
-    growWhatsAppComposerTextarea(textareaRef.current, {
-      minPx: isMobile ? 48 : 40,
+    if (!arrivingSend) return;
+    const timer = window.setTimeout(() => setArrivingSend(null), 560);
+    return () => window.clearTimeout(timer);
+  }, [arrivingSend]);
+
+  useEffect(() => {
+    setMessages((prev) => appendWhatsAppMessagesDeduped(prev, []));
+  }, [messages, setMessages]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    const minPx = isMobile ? 48 : 40;
+    growWhatsAppComposerTextarea(el, {
+      minPx,
       maxPx: whatsAppComposerMaxHeightPx(selectedTemplate),
     });
+    setComposerExpanded(!!el && el.offsetHeight > minPx + 8);
   }, [newMessage, selectedTemplate, aiSuggestions, isMobile]);
 
   // Handle click outside to close emoji picker, dropdowns, and reset input focus
@@ -4456,11 +4492,13 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       });
 
       // Add message to the end and ensure messages are sorted by sent_at
+      setArrivingSend({ id: newMsg.id, waId: newMsg.whatsapp_message_id });
       setMessages(prev => {
         const updated = [...prev, newMsg];
         // Sort by sent_at in ascending order (oldest first, newest last)
         return updated.sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime());
       });
+      pendingInstantScrollRef.current = true;
       setShouldAutoScroll(true); // Trigger auto-scroll when new message is sent
       setNewMessage('');
       setSelectedTemplate(null); // Clear template selection after sending
@@ -4481,6 +4519,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       }
       // Stage evaluation is handled automatically by database triggers
 
+      playWhatsAppMessageSentSound();
       toast.success(whatsAppSendResultToast(result));
     } catch (error) {
       console.error('Error sending message:', error);
@@ -4530,11 +4569,13 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 };
 
                 // Add message to the end and ensure messages are sorted by sent_at
+                setArrivingSend({ id: newMsg.id, waId: newMsg.whatsapp_message_id });
                 setMessages(prev => {
                   const updated = [...prev, newMsg];
                   // Sort by sent_at in ascending order (oldest first, newest last)
                   return updated.sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime());
                 });
+                pendingInstantScrollRef.current = true;
                 setShouldAutoScroll(true);
                 setNewMessage('');
                 setSelectedTemplate(null); // Clear template selection
@@ -4548,6 +4589,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                   }, 0);
                 }
 
+                playWhatsAppMessageSentSound();
                 toast.success('Message sent as regular text (template failed)');
                 return;
               } else {
@@ -5459,17 +5501,20 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
       console.log('📤 Adding message to local state:', newMsg);
       // Add message to the end and ensure messages are sorted by sent_at
+      setArrivingSend({ id: newMsg.id, waId: newMsg.whatsapp_message_id });
       setMessages(prev => {
         const updated = [...prev, newMsg];
         // Sort by sent_at in ascending order (oldest first, newest last)
         return updated.sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime());
       });
+      pendingInstantScrollRef.current = true;
       setShouldAutoScroll(true); // Trigger auto-scroll when media message is sent
       setNewMessage('');
       if (!fileOverride) {
         setSelectedFile(null);
       }
       setShowVoiceRecorder(false); // Close voice recorder if it was open
+      playWhatsAppMessageSentSound();
       toast.success(result.via === 'pex' ? 'Media saved — PEX will send it' : 'Media sent via WhatsApp!');
     } catch (error) {
       console.error('Error sending media:', error);
@@ -5564,20 +5609,20 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     const isRtl = !!client.name?.match(/[\u0590-\u05FF]/);
     return (
       <div
-        className={`min-w-0 flex-shrink ${stacked ? 'flex flex-col gap-0 leading-tight' : 'flex items-center gap-2'} ${size === 'sm' ? 'max-w-[55vw]' : 'max-w-md'}`}
+        className={`min-w-0 flex-shrink flex flex-col gap-0 leading-tight ${size === 'sm' ? 'max-w-[55vw]' : 'max-w-md'}`}
         dir={isRtl ? 'rtl' : 'ltr'}
       >
-        <span
-          className={`font-semibold text-gray-900 truncate ${stacked ? 'w-full max-w-full' : ''} ${size === 'sm' ? 'text-sm' : 'text-lg'}`}
-        >
-          {client.name}
-        </span>
-        <span
-          className={`text-gray-500 font-mono ${stacked ? 'text-xs mt-0.5' : `flex-shrink-0 ${size === 'sm' ? 'text-xs' : 'text-sm'}`}`}
-        >
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className={`min-w-0 truncate font-semibold text-gray-900 ${size === 'sm' ? 'text-sm' : 'text-lg'}`}
+          >
+            {client.name}
+          </span>
+          {showStageBadge && renderLeadStageBadge(client.stage)}
+        </div>
+        <span className={`font-mono text-gray-500 ${stacked || size === 'sm' ? 'text-xs' : 'text-sm'}`}>
           #{client.lead_number}
         </span>
-        {showStageBadge && renderLeadStageBadge(client.stage)}
       </div>
     );
   };
@@ -5770,7 +5815,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         placeholder="Search conversations..."
         value={searchTerm}
         onChange={(e) => setSearchTerm(e.target.value)}
-        className="w-full pl-10 pr-4 py-2.5 bg-gray-100 border-0 rounded-full outline-none ring-0 focus:outline-none focus:ring-0 focus:border-0 placeholder:text-gray-500"
+        className="w-full pl-10 pr-4 py-2.5 bg-gray-100 border border-transparent rounded-full outline-none ring-0 focus:outline-none focus:ring-0 focus:border-gray-300 placeholder:text-gray-500"
       />
     </div>
   );
@@ -5791,6 +5836,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     return hoursPassed > 24;
   };
 
+  const waAiLead = whatsAppPageAiLead(selectedClient);
+
   return (
     <div
       className={`fixed inset-0 bg-gray-100 z-[9999] ${whatsAppTheme.rootClass}`}
@@ -5799,11 +5846,27 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       style={{ overflow: 'visible' }}
     >
       <WhatsAppThemeStyles />
-      <div className="h-full flex flex-col" style={{ height: '100vh', maxHeight: '100vh', overflow: 'visible' }}>
+      <style>{`
+        .wa-chat-sheet .wa-bubble-in { background-color: #f3f4f6; }
+        .wa-dark .wa-chat-sheet .wa-bubble-in { background-color: #202c33; color: #e9edef; }
+        @keyframes wa-send-arrive {
+          0% { opacity: 0; transform: translateY(36px) scale(0.86); }
+          62% { opacity: 1; transform: translateY(-6px) scale(1.03); }
+          100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        .wa-send-arrive {
+          animation: wa-send-arrive 480ms cubic-bezier(0.16, 1, 0.3, 1);
+          transform-origin: bottom right;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .wa-send-arrive { animation: none; }
+        }
+      `}</style>
+      <div className={`h-full flex flex-col ${waAiOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: '100vh', maxHeight: '100vh', overflow: 'visible' }}>
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {/* Desktop: grey icon rail (All / My / New message + Settings) */}
           {!isMobile && (
-            <div className={`flex-shrink-0 w-[4.5rem] bg-gray-50 border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} flex flex-col items-center min-h-0`}>
+            <div className={`flex-shrink-0 w-[4.5rem] bg-gray-100 border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} flex flex-col items-center min-h-0`}>
               <div className="flex flex-col items-center gap-4 pt-4 px-1 w-full">
                 {(isSuperuser === true || isCollection === true) && (
                   <>
@@ -5922,7 +5985,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           )}
 
           {/* Left Panel - Client List */}
-          <div className={`${isMobile ? 'w-full' : WHATSAPP_CONTACT_PANEL_WIDTH_CLASS} border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} flex flex-col min-h-0 bg-white ${isMobile && showChat ? 'hidden' : ''}`}>
+          <div className={`${isMobile ? `w-full border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} bg-white` : `${WHATSAPP_CONTACT_PANEL_WIDTH_CLASS} my-3 ml-3 xl:my-4 xl:ml-4 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm`} flex flex-col min-h-0 flex-shrink-0 ${isMobile && showChat ? 'hidden' : ''}`}>
             {!isMobile && (
               <div className="flex-shrink-0 px-4 pt-4 pb-1 bg-white">
                 <div className="flex items-center gap-3">
@@ -5958,7 +6021,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                     }
                   }
                 }}
-                className="flex-1 overflow-y-auto min-h-0"
+                className="scrollbar-hide flex min-h-0 flex-1 flex-col overflow-y-auto"
                 style={
                   isMobile
                     ? {
@@ -6049,12 +6112,13 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             console.log(`👤 Selecting WhatsApp client: ${client.name} (ID: ${client.id})`);
                             void openClientConversation(client);
                           }}
-                          className={`pl-3 pr-3 pt-3.5 pb-0 md:pl-4 md:pr-4 md:pt-4 cursor-pointer hover:bg-gray-50 transition-colors ${isSelected ? 'bg-green-50 border-l-4 border-l-green-500' : ''
-                            }`}
+                          className={`cursor-pointer px-3 transition-colors hover:bg-gray-50 ${
+                            isSelected ? 'bg-green-50' : ''
+                          }`}
                         >
                           <div className="flex items-start gap-3 md:gap-3">
                             {/* Avatar — divider does not run under this column */}
-                            <div className="flex-shrink-0 relative pt-0.5">
+                            <div className="flex-shrink-0 relative py-3">
                               <div className={isMobile ? 'w-14 h-14' : 'w-12 h-12'}>
                                 <WhatsAppAvatar
                                   name={client.name}
@@ -6073,7 +6137,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             </div>
 
                             {/* Client Info — separator only to the right of the avatar */}
-                            <div className="flex-1 min-w-0 border-b border-gray-100 pb-3.5 md:pb-4">
+                            <div className="min-w-0 flex-1 border-b border-gray-200 py-3">
                               <div className="flex items-center justify-between">
                                 <div className="flex items-center gap-2 min-w-0 flex-1">
                                   <h3
@@ -6184,7 +6248,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                       onClick={() => setIsNewMessageModalOpen(true)}
                       title="New message"
                       aria-label="New message"
-                      className="btn btn-circle w-11 h-11 min-h-11 min-w-11 border-none shadow-sm hover:shadow-md transition-all flex-shrink-0 bg-white/75 text-gray-900 hover:bg-white/90"
+                      className="btn btn-circle w-11 h-11 min-h-11 min-w-11 border-none shadow-sm hover:shadow-md transition-all flex-shrink-0 bg-green-500 text-white hover:bg-green-600"
                     >
                       <svg
                         className="w-5 h-5"
@@ -6202,20 +6266,20 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           </div>
 
           {/* Right Panel - Chat */}
-          <div className={`${isMobile ? 'w-full' : 'flex-1'} flex flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} min-h-0 relative ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: '100vh', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, zIndex: 40 } : { overflow: 'hidden' }}>
+          <div className={`${isMobile ? 'w-full' : 'flex-1 p-3 xl:p-4'} flex flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} min-h-0 relative ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: '100vh', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, zIndex: 40 } : { overflow: 'hidden' }}>
             {selectedClient ? (
               <div
                 className={`flex flex-1 min-h-0 min-w-0 w-full ${
                   showClientInfoPanel && !isMobile ? 'overflow-visible' : ''
                 }`}
               >
-                <div className="flex flex-col flex-1 min-h-0 min-w-0 relative">
+                <div className={`flex flex-col flex-1 min-h-0 min-w-0 relative ${!isMobile ? 'wa-chat-sheet overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm' : ''}`}>
               <>
                 {/* Desktop chat header: lead data + identity (WhatsApp Web layout) */}
                 {!isMobile && (
                   <div
                     ref={chatHeaderRef}
-                    className={`absolute top-0 inset-x-0 z-40 flex flex-col overflow-visible ${WHATSAPP_CHAT_HEADER_GLASS_CLASS}`}
+                    className="absolute top-0 inset-x-0 z-40 flex flex-col overflow-visible bg-white/70 backdrop-blur-xl supports-[backdrop-filter]:bg-white/55"
                   >
                     <div className="flex items-center justify-between gap-2 px-3 py-1.5 min-w-0">
                       <div className="flex items-center min-w-0 flex-1 overflow-visible">
@@ -6390,7 +6454,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 <div
                   ref={chatMessagesRef}
                   onScroll={handleChatMessagesScroll}
-                  className="flex-1 overflow-y-auto px-4 pb-4 space-y-4 min-h-0 overscroll-contain relative"
+                  className="scrollbar-hide flex-1 overflow-y-auto px-4 pb-4 space-y-4 min-h-0 overscroll-contain relative"
                   style={isMobile
                     ? {
                         flex: '1 1 auto',
@@ -6402,7 +6466,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                       }
                     : {
                         paddingTop: chatHeaderHeight + 16,
-                        paddingBottom: inputLocked ? '200px' : '120px',
+                        paddingBottom: 28,
                         overflowX: 'hidden',
                         maxWidth: '100%',
                       }}
@@ -6468,21 +6532,17 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           )}
 
                           <div
-                            className={`flex w-full gap-2 ${message.direction === 'out' ? 'flex-row-reverse' : 'flex-row'}`}
-                            style={{ maxWidth: '100%', minWidth: 0 }}
+                            className={`flex w-full min-w-0 ${
+                              message.direction === 'out' ? 'items-end justify-end gap-4' : 'flex-row'
+                            }${
+                              arrivingSend &&
+                              (message.id === arrivingSend.id ||
+                                (arrivingSend.waId && message.whatsapp_message_id === arrivingSend.waId))
+                                ? ' wa-send-arrive'
+                                : ''
+                            }`}
                           >
-                            <div className={`flex flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'} flex-1`} style={{ maxWidth: '100%', minWidth: 0 }}>
-                              {message.direction === 'out' && (
-                                <div className="flex items-center gap-2 mb-1 mr-2">
-                                  <span className="text-sm text-gray-600 font-medium">
-                                    {outgoingSenderLabel}
-                                  </span>
-                                  <EmployeeAvatar
-                                    employeeId={outgoingEmployeeId}
-                                    size="md"
-                                  />
-                                </div>
-                              )}
+                            <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'flex-1 items-start'}`}>
 
                               {/* Image or Emoji-only messages - render outside bubble */}
                               {(message.message_type === 'image' || (message.message_type === 'text' && isEmojiOnly(message.message))) ? (
@@ -6559,7 +6619,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                 </div>
                               ) : (
                                 <div
-                                  className={`group ${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(message.direction)} rounded-2xl px-3 py-2 shadow-sm relative ${message.direction === 'out'
+                                  className={`group ${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(message.direction)} ${whatsAppBubbleShapeClass(message.direction)} relative ${message.direction === 'out'
                                     ? WHATSAPP_OUTGOING_BUBBLE_CLASS
                                     : WHATSAPP_INCOMING_BUBBLE_CLASS
                                     }`}
@@ -6920,6 +6980,17 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                 </div>
                               )}
                             </div>
+                            {message.direction === 'out' && (
+                              <div className="flex shrink-0 flex-col items-center gap-1">
+                                <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
+                                  {outgoingSenderLabel}
+                                </span>
+                                <EmployeeAvatar
+                                  employeeId={outgoingEmployeeId}
+                                  size="sm"
+                                />
+                              </div>
+                            )}
                           </div>
                         </React.Fragment>
                       );
@@ -6932,7 +7003,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
                 {/* Message Input - Desktop Only */}
                 {!isMobile && (
-                  <div className={`absolute ${isMobile ? 'bottom-2' : 'bottom-0'} left-0 right-0 ${isMobile ? 'px-4 pb-2' : 'p-4'} z-[100] pointer-events-none`} style={{ overflow: 'visible' }}>
+                  <div className="relative z-20 shrink-0 bg-white px-4 pb-4 pt-2" style={{ overflow: 'visible' }}>
                     {isPexChat && (
                       <div className="mb-2 pointer-events-auto">
                         <WhatsAppPexComposerHint />
@@ -6968,9 +7039,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           />
                         </div>
                       ) : (
-                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} flex-1`} style={{ overflow: 'visible' }}>
+                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} flex-1 ${composerExpanded ? '!rounded-xl' : ''}`} style={{ overflow: 'visible' }}>
                       {/* Consolidated Tools Button */}
-                      <div className="relative self-end" ref={desktopToolsRef} style={{ overflow: 'visible' }}>
+                      <div className="relative flex items-center gap-1 self-end" ref={desktopToolsRef} style={{ overflow: 'visible' }}>
                         <button
                           type="button"
                           onClick={() => {
@@ -6981,8 +7052,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           className={`${WHATSAPP_COMPOSER_TOOLS_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
                           title="Message tools"
                         >
-                          <Squares2X2Icon className="w-5 h-5" />
+                          <PlusIcon className="w-6 h-6" strokeWidth={2} />
                         </button>
+                        <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
 
                         {/* Tools Dropdown Menu */}
                         {showDesktopTools && (
@@ -7139,6 +7211,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           maxHeight: `${whatsAppComposerMaxHeightPx(selectedTemplate)}px`,
                           cursor: selectedTemplate ? 'not-allowed' : 'text',
                           minHeight: isMobile ? '48px' : '40px',
+                          overflow: 'hidden',
+                          scrollbarWidth: 'none',
                         }}
                       />
 
@@ -7292,8 +7366,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           onCancel={() => setShowVoiceRecorder(false)}
                         />
                       ) : (
-                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} items-center`}>
-                        <div className="relative" ref={mobileToolsRef} style={{ overflow: 'visible' }}>
+                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} ${composerExpanded ? '!rounded-xl' : ''}`}>
+                        <div className="relative flex items-center gap-1" ref={mobileToolsRef} style={{ overflow: 'visible' }}>
                           <button
                             type="button"
                             onClick={() => {
@@ -7303,8 +7377,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             className={`${WHATSAPP_COMPOSER_TOOLS_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
                             title="Message tools"
                           >
-                            <Squares2X2Icon className="w-5 h-5" />
+                            <PlusIcon className="w-6 h-6" strokeWidth={2} />
                           </button>
+                          <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
                           {showMobileDropdown && (
                             <div className="absolute left-0 z-[9999] bg-white border border-gray-200 rounded-xl shadow-xl w-64 divide-y divide-gray-100 pointer-events-auto" style={{ top: 'auto', bottom: 'calc(100% + 8px)' }}>
                               <WhatsAppTemplateMenuItem
@@ -7445,6 +7520,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             maxHeight: `${whatsAppComposerMaxHeightPx(selectedTemplate)}px`,
                             cursor: selectedTemplate ? 'not-allowed' : 'text',
                             minHeight: isMobile ? '40px' : '36px',
+                            overflow: 'hidden',
+                            scrollbarWidth: 'none',
                           }}
                         />
 
@@ -7512,9 +7589,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 )}
               </div>
             ) : (
-              <>
+              <div className={`flex min-h-0 flex-1 flex-col ${!isMobile ? 'overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm' : ''}`}>
                 {!isMobile && (
-                  <div className="flex-none flex items-center justify-end px-4 py-3 bg-white">
+                  <div className="flex-none flex items-center justify-end border-b border-gray-200 px-4 py-3 bg-white">
                     <button
                       type="button"
                       onClick={() => (onClose ? onClose() : window.history.back())}
@@ -7532,7 +7609,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                     <p className="text-sm">Select a client to start chatting</p>
                   </div>
                 </div>
-              </>
+              </div>
             )}
           </div>
         </div>
@@ -7825,6 +7902,21 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           </div>
         </div>
       )}
+      <WhatsAppAiAssistant
+        isOpen={waAiOpen}
+        onClose={() => setWaAiOpen(false)}
+        draft={newMessage}
+        onDraftChange={(text) => {
+          setSelectedTemplate(null);
+          setNewMessage(text);
+        }}
+        windowClosed={inputLocked}
+        clientName={waAiLead.name}
+        leadNumber={waAiLead.leadNumber}
+        leadId={waAiLead.leadId}
+        isLegacy={waAiLead.isLegacy}
+        messages={messages}
+      />
     </div>
   );
 };

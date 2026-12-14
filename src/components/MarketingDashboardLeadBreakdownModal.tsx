@@ -37,6 +37,9 @@ const MarketingDashboardLeadBreakdownModal: React.FC<MarketingDashboardLeadBreak
 
   const clientPath = (leadNumber: string) => `/clients/${encodeURIComponent(leadNumber)}`;
 
+  const formatDay = (isoDate: string | null) =>
+    isoDate ? new Date(`${isoDate}T12:00:00`).toLocaleDateString('en-GB') : '—';
+
   const openLead = (row: MarketingLeadBreakdownRow, e: React.MouseEvent) => {
     const path = clientPath(row.leadNumber);
     if (e.ctrlKey || e.metaKey) {
@@ -49,7 +52,7 @@ const MarketingDashboardLeadBreakdownModal: React.FC<MarketingDashboardLeadBreak
 
   return (
     <dialog open className="modal modal-open z-[10050]">
-      <div className="modal-box w-[min(92vw,48rem)] max-w-none max-h-[88vh] flex flex-col p-0">
+      <div className="modal-box w-[min(92vw,56rem)] max-w-none max-h-[88vh] flex flex-col p-0">
         <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-base-300 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <UserGroupIcon className="w-7 h-7 text-primary shrink-0" />
@@ -79,6 +82,7 @@ const MarketingDashboardLeadBreakdownModal: React.FC<MarketingDashboardLeadBreak
                   <th className="whitespace-nowrap">Lead number</th>
                   <th>Client name</th>
                   <th>Category</th>
+                  <th className="whitespace-nowrap">Date created</th>
                   <th className="whitespace-nowrap">Date signed</th>
                   <th className="text-right whitespace-nowrap">Total value</th>
                 </tr>
@@ -107,11 +111,8 @@ const MarketingDashboardLeadBreakdownModal: React.FC<MarketingDashboardLeadBreak
                     <td className="max-w-[20rem]" title={row.category}>
                       {row.category}
                     </td>
-                    <td className="whitespace-nowrap tabular-nums">
-                      {row.dateSigned
-                        ? new Date(`${row.dateSigned}T12:00:00`).toLocaleDateString('en-GB')
-                        : '—'}
-                    </td>
+                    <td className="whitespace-nowrap tabular-nums">{formatDay(row.dateCreated)}</td>
+                    <td className="whitespace-nowrap tabular-nums">{formatDay(row.dateSigned)}</td>
                     <td className="text-right font-medium whitespace-nowrap tabular-nums">
                       {row.totalValueNis > 0 ? formatMoney(row.totalValueNis) : '—'}
                     </td>
@@ -120,7 +121,7 @@ const MarketingDashboardLeadBreakdownModal: React.FC<MarketingDashboardLeadBreak
               </tbody>
               <tfoot className="[&_td]:font-semibold">
                 <tr>
-                  <td colSpan={4} className="text-right">
+                  <td colSpan={5} className="text-right">
                     Total
                   </td>
                   <td className="text-right tabular-nums">{formatMoney(totalValue)}</td>

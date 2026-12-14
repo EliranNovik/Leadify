@@ -3194,6 +3194,101 @@ class GraphMailboxSyncService {
     if (error) throw new Error(error.message || 'Failed to update tracking state');
   }
 
+  async findMailboxMessageByConversation(accessToken, mailboxAddress, conversationId) {
+    const safe = String(conversationId || '').replace(/'/g, "''");
+    if (!safe) return null;
+    const filter = encodeURIComponent(`conversationId eq '${safe}'`);
+    const url = `${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}/messages?$filter=${filter}&$top=1&$select=id`;
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!response.ok) return null;
+    const json = await response.json();
+    return json?.value?.[0]?.id || null;
+  }
+
+  /**
+   * createReply / createReplyAll keeps In-Reply-To, References, and conversationId.
+   * A brand-new message with the same subject is a separate email for the recipient.
+   */
+  async createThreadedReplyDraft({
+    accessToken,
+    mailboxAddress,
+    replyToMessageId,
+    replyMode,
+    message,
+  }) {
+    const action = replyMode === 'replyAll' ? 'createReplyAll' : 'createReply';
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    };
+    const mailbox = encodeURIComponent(mailboxAddress);
+
+    const createOn = (graphMessageId) =>
+      fetch(
+        `${GRAPH_BASE_URL}/users/${mailbox}/messages/${encodeURIComponent(graphMessageId)}/${action}`,
+        { method: 'POST', headers, body: '{}' },
+      );
+
+    let createResponse = await createOn(replyToMessageId);
+    if (!createResponse.ok && (createResponse.status === 404 || createResponse.status === 400)) {
+      const errorText = await createResponse.clone().text();
+      let resolvedId = null;
+      try {
+        const header = await this.getEmailById(null, replyToMessageId);
+        const conversationId = header?.thread_id ? String(header.thread_id) : '';
+        if (conversationId) {
+          resolvedId = await this.findMailboxMessageByConversation(
+            accessToken,
+            mailboxAddress,
+            conversationId,
+          );
+        }
+      } catch (lookupError) {
+        console.warn('⚠️  Reply thread lookup failed:', lookupError.message || lookupError);
+      }
+      if (!resolvedId) {
+        throw new Error(
+          `This email is not in your mailbox, so the reply cannot stay on the same thread. ${errorText}`.trim(),
+        );
+      }
+      createResponse = await createOn(resolvedId);
+    }
+
+    if (!createResponse.ok) {
+      const errorText = await createResponse.text();
+      throw new Error(`Failed to reply on the same thread: ${errorText}`);
+    }
+
+    const draft = await createResponse.json();
+    if (!draft?.id) {
+      throw new Error('Microsoft Graph did not return a reply draft');
+    }
+
+    const patchBody = {
+      body: message.body,
+      toRecipients: message.toRecipients,
+      ccRecipients: message.ccRecipients || [],
+    };
+    if (message.subject && /^re\s*:/i.test(String(message.subject))) {
+      patchBody.subject = message.subject;
+    }
+    if (message.bccRecipients?.length) patchBody.bccRecipients = message.bccRecipients;
+    if (message.attachments?.length) patchBody.attachments = message.attachments;
+
+    const patchResponse = await fetch(
+      `${GRAPH_BASE_URL}/users/${mailbox}/messages/${encodeURIComponent(draft.id)}`,
+      { method: 'PATCH', headers, body: JSON.stringify(patchBody) },
+    );
+    if (!patchResponse.ok) {
+      const errorText = await patchResponse.text();
+      throw new Error(`Failed to update reply draft: ${errorText}`);
+    }
+    const patched = await patchResponse.json();
+    return patched?.id ? patched : draft;
+  }
+
   async sendEmail(userId, payload = {}) {
     if (!userId) {
       throw new Error('userId is required to send email');
@@ -3260,28 +3355,44 @@ class GraphMailboxSyncService {
       throw new Error('Mailbox address is missing for this user');
     }
 
-    const createDraftResponse = await fetch(`${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}/messages`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(message),
-    });
+    const replyToMessageId =
+      typeof payload.replyToMessageId === 'string' ? payload.replyToMessageId.trim() : '';
+    const replyMode = payload.replyMode === 'replyAll' ? 'replyAll' : payload.replyMode === 'reply' ? 'reply' : null;
 
-    if (!createDraftResponse.ok) {
-      const errorText = await createDraftResponse.text();
-      throw new Error(`Failed to create draft message: ${errorText}`);
+    let draft;
+    if (replyMode && replyToMessageId) {
+      console.log(`↩️  ${replyMode} on thread ${replyToMessageId.slice(0, 24)}...`);
+      draft = await this.createThreadedReplyDraft({
+        accessToken,
+        mailboxAddress,
+        replyToMessageId,
+        replyMode,
+        message,
+      });
+    } else {
+      const createDraftResponse = await fetch(`${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(message),
+      });
+
+      if (!createDraftResponse.ok) {
+        const errorText = await createDraftResponse.text();
+        throw new Error(`Failed to create draft message: ${errorText}`);
+      }
+
+      draft = await createDraftResponse.json();
     }
-
-    const draft = await createDraftResponse.json();
     const messageId = draft?.id;
     if (!messageId) {
       throw new Error('Microsoft Graph did not return a message ID for the draft');
     }
 
     const sendResponse = await fetch(
-      `${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}/messages/${messageId}/send`,
+      `${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}/messages/${encodeURIComponent(messageId)}/send`,
       {
         method: 'POST',
         headers: {
@@ -3310,11 +3421,9 @@ class GraphMailboxSyncService {
       result: sendResult,
     };
 
-    try {
-      await this.recordOutgoingEmail(recordArgs);
-    } catch (error) {
-      console.error('⚠️  Unable to record outgoing email:', error.message || error);
-    }
+    // Outlook has already accepted the message. Save the CRM row after the response
+    // so the compose spinner is not waiting on lead-address matching.
+    void this.recordOutgoingEmail(recordArgs);
 
     return sendResult;
   }

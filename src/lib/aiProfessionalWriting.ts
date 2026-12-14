@@ -83,3 +83,34 @@ export const EMAIL_AI_QUICK_ACTIONS: EmailAiQuickAction[] = [
       'IMPORTANT: This is a chat-only question. Do not draft, rewrite, or change the email. Ignore any instruction to write an email. Summarize this lead from the CRM case file: who they are, what they want, stage, last meeting and communication, contract/POA/invoice status, and the next step. Write a detailed professional summary in the chat.',
   },
 ];
+
+export const WHATSAPP_AI_QUICK_ACTIONS: Array<{ id: string; label: string; hint: string; prompt: string }> = [
+  {
+    id: 'reply',
+    label: 'Write a reply',
+    hint: 'Draft a reply in the message box',
+    prompt:
+      'Write a short WhatsApp reply to the latest client message, using the case file and the recent chat. Plain text only. No subject line and no email signature.',
+  },
+  {
+    id: 'follow_up',
+    label: 'Create follow up',
+    hint: 'Draft a follow-up in the message box',
+    prompt:
+      'Write a short WhatsApp follow-up for this client from the case file and recent chat. Plain text only. No subject line and no email signature.',
+  },
+  {
+    id: 'meeting_summary',
+    label: 'Create meeting summary',
+    hint: 'Put the meeting recap in the message box',
+    prompt:
+      'Write a short WhatsApp message that summarizes the latest meeting from the case file: what was discussed and the next step. Plain text only. No subject line and no email signature. Do not invent facts.',
+  },
+  {
+    id: 'summarize_lead',
+    label: 'Summarize lead',
+    hint: 'Case overview in the chat',
+    prompt:
+      'IMPORTANT: This is a chat-only question. Do not draft or rewrite a WhatsApp message. Summarize this lead from the CRM case file: who they are, what they want, stage, last meeting and communication, contract/POA/invoice status, and the next step.',
+  },
+];

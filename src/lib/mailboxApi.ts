@@ -124,6 +124,10 @@ export interface BackendSendEmailPayload {
   cc?: string[];
   bcc?: string[];
   replyTo?: string[];
+  /** Graph message id of the email being replied to. Keeps the reply on that conversation. */
+  replyToMessageId?: string | null;
+  /** `reply` = Reply, `replyAll` = Reply all. Omitted for a new message or forward. */
+  replyMode?: 'reply' | 'replyAll' | null;
   attachments?: BackendAttachmentPayload[];
   importance?: 'low' | 'normal' | 'high';
   context?: {

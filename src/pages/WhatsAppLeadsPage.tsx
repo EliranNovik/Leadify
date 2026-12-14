@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { fetchAiMessageSuggestion } from '../lib/aiMessageSuggestion';
+import WhatsAppAiAssistant, { WhatsAppAiOpenButton } from '../components/whatsapp/WhatsAppAiAssistant';
 import { toast } from 'react-hot-toast';
 import { usePersistedState } from '../hooks/usePersistedState';
 import { useAdminRole } from '../hooks/useAdminRole';
@@ -27,6 +28,7 @@ import {
 } from '../lib/whatsappLeadsArchive';
 import {
   WHATSAPP_OUTGOING_BUBBLE_CLASS,
+  whatsAppBubbleShapeClass,
   WHATSAPP_INCOMING_BUBBLE_CLASS,
   WHATSAPP_CONTACT_PANEL_WIDTH_CLASS,
   WHATSAPP_PANEL_EDGE_CLASS,
@@ -74,6 +76,7 @@ import {
   PEX_TEMPLATES_UNAVAILABLE_SHORT,
   resolveWhatsAppOutgoingSenderUi,
 } from '../lib/pexWhatsAppChat';
+import { playWhatsAppMessageSentSound } from '../lib/whatsappSendSound';
 import { collectWhatsAppPhoneVariants, canonicalWhatsAppPhone, whatsAppPhonesMatch } from '../lib/whatsappPhone';
 import { useWhatsAppTheme } from '../lib/whatsappTheme';
 import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
@@ -111,7 +114,7 @@ import {
   UserGroupIcon,
   LinkIcon,
   MicrophoneIcon,
-  Squares2X2Icon,
+  PlusIcon,
   Cog6ToothIcon,
   EnvelopeIcon,
   InboxIcon,
@@ -294,6 +297,7 @@ const WhatsAppLeadsPage: React.FC = () => {
   const [isSwitchingChat, setIsSwitchingChat] = useState(false);
   const [messages, setMessages] = useState<any[]>([]);
   const [newMessage, setNewMessage] = useState('');
+  const [waAiOpen, setWaAiOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [showVoiceRecorder, setShowVoiceRecorder] = useState(false);
@@ -1492,6 +1496,7 @@ const WhatsAppLeadsPage: React.FC = () => {
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
       }, 100);
 
+      playWhatsAppMessageSentSound();
       toast.success(whatsAppSendResultToast(result));
     } catch (error) {
       console.error('Error sending message:', error);
@@ -1646,6 +1651,7 @@ const WhatsAppLeadsPage: React.FC = () => {
         setSelectedFile(null);
       }
       setShowVoiceRecorder(false); // Close voice recorder if it was open
+      playWhatsAppMessageSentSound();
       toast.success(result.via === 'pex' ? 'Media saved — PEX will send it' : 'Media sent via WhatsApp!');
     } catch (error) {
       console.error('Error sending media:', error);
@@ -3267,7 +3273,7 @@ const WhatsAppLeadsPage: React.FC = () => {
       data-theme={whatsAppTheme.isDark ? 'dark' : 'light'}
     >
       <WhatsAppThemeStyles />
-      <div className="h-full flex flex-col overflow-hidden" style={{ height: '100vh', maxHeight: '100vh' }}>
+      <div className={`h-full flex flex-col overflow-hidden ${waAiOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: '100vh', maxHeight: '100vh' }}>
         {/* Page header — on desktop, active chat contact + actions live here (not in chat panel) */}
         <div className={`relative z-30 flex items-center gap-3 md:gap-4 p-4 md:px-6 md:py-3 min-h-0 ${WHATSAPP_CHAT_HEADER_GLASS_CLASS}`}>
           <div className={`flex items-center gap-2 md:gap-3 min-w-0 flex-shrink-0 ${!isMobile && selectedLead ? 'md:border-r md:border-gray-200 md:pr-4' : ''}`}>
@@ -3463,6 +3469,9 @@ const WhatsAppLeadsPage: React.FC = () => {
             </>
           )}
 
+          {!isMobile && selectedLead && (
+            <WhatsAppAiOpenButton onClick={() => setWaAiOpen(true)} />
+          )}
           <button
             type="button"
             onClick={() => window.history.back()}
@@ -3756,6 +3765,7 @@ const WhatsAppLeadsPage: React.FC = () => {
                         </p>
                       </div>
                     </div>
+                    <WhatsAppAiOpenButton onClick={() => setWaAiOpen(true)} />
                     {/* Actions dropdown (same as desktop - Convert to Lead, Create Sublead, Add as Contact) */}
                     <div className="relative flex-shrink-0">
                       <button
@@ -3854,20 +3864,8 @@ const WhatsAppLeadsPage: React.FC = () => {
                           )}
 
                           <div
-                            className={`flex flex-col mb-3 w-full ${message.direction === 'out' ? 'items-end' : 'items-start'}`}
+                            className={`mb-3 flex w-full min-w-0 ${message.direction === 'out' ? 'items-end justify-end gap-4' : 'flex-col items-start'}`}
                           >
-                            {message.direction === 'out' && (
-                              <div className="flex items-center gap-2 mb-1 mr-2">
-                                <span className="text-sm text-gray-600 font-medium">
-                                  {outgoingSenderLabel}
-                                </span>
-                                <EmployeeAvatar
-                                  employeeId={outgoingEmployeeId}
-                                  size="md"
-                                />
-                              </div>
-                            )}
-
                             {/* Image or Emoji-only messages - render outside bubble */}
                             {(message.message_type === 'image' || (message.message_type === 'text' && message.message && (() => {
                               const cleanText = message.message.trim();
@@ -3963,7 +3961,7 @@ const WhatsAppLeadsPage: React.FC = () => {
                               </div>
                             ) : (
                               <div
-                                className={`group ${getMessageBubbleWidthClass(message.direction)} rounded-2xl px-4 py-2.5 shadow-sm relative ${message.direction === 'out'
+                                className={`group ${getMessageBubbleWidthClass(message.direction)} ${whatsAppBubbleShapeClass(message.direction)} relative ${message.direction === 'out'
                                   ? WHATSAPP_OUTGOING_BUBBLE_CLASS
                                   : WHATSAPP_INCOMING_BUBBLE_CLASS
                                   }`}
@@ -4209,6 +4207,17 @@ const WhatsAppLeadsPage: React.FC = () => {
                                 </div>
                               </div>
                             )}
+                            {message.direction === 'out' && (
+                              <div className="flex shrink-0 flex-col items-center gap-1">
+                                <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
+                                  {outgoingSenderLabel}
+                                </span>
+                                <EmployeeAvatar
+                                  employeeId={outgoingEmployeeId}
+                                  size="sm"
+                                />
+                              </div>
+                            )}
                           </div>
                         </React.Fragment>
                       );
@@ -4240,7 +4249,7 @@ const WhatsAppLeadsPage: React.FC = () => {
                             className={`${WHATSAPP_COMPOSER_TOOLS_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
                             title={inputLocked ? (isPexChat ? PEX_TEMPLATES_UNAVAILABLE_SHORT : 'Messaging window expired — use templates') : 'Message tools'}
                           >
-                            <Squares2X2Icon className="w-5 h-5" />
+                            <PlusIcon className="w-6 h-6" strokeWidth={2} />
                           </button>
                           {inputLocked && (
                             <div
@@ -4734,6 +4743,27 @@ const WhatsAppLeadsPage: React.FC = () => {
           </div>
         </div>
       )}
+      <WhatsAppAiAssistant
+        isOpen={waAiOpen}
+        onClose={() => setWaAiOpen(false)}
+        draft={newMessage}
+        onDraftChange={(text) => {
+          setSelectedTemplate(null);
+          setNewMessage(text);
+        }}
+        windowClosed={inputLocked}
+        clientName={selectedLead?.sender_name}
+        leadNumber={connectedLeads[0]?.lead_number || null}
+        leadId={
+          selectedLead?.lead_id
+            ? String(selectedLead.lead_id)
+            : selectedLead?.legacy_id != null
+              ? String(selectedLead.legacy_id)
+              : null
+        }
+        isLegacy={!selectedLead?.lead_id && selectedLead?.legacy_id != null}
+        messages={messages}
+      />
     </div>
   );
 };

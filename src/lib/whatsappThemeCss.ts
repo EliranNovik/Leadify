@@ -61,6 +61,7 @@ const WHATSAPP_THEME_CSS = `
 .wa-dark .bg-white { background-color: var(--wa-bg-raised); }
 .wa-dark .bg-gray-50 { background-color: var(--wa-bg-rail); }
 .wa-dark .bg-gray-100 { background-color: var(--wa-bg); }
+.wa-dark .wa-composer-field { background-color: var(--wa-bg-input); border-color: var(--wa-border-soft); }
 .wa-dark .bg-gray-200,
 .wa-dark .bg-gray-300 { background-color: var(--wa-bg-overlay); }
 .wa-dark .hover\\:bg-gray-50:hover,

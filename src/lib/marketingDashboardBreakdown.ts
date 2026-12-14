@@ -20,6 +20,8 @@ export type MarketingBreakdownLead = {
   currency_id?: number | null;
   source: string | null;
   source_id: string | null;
+  /** Lead created timestamp (new leads `created_at`, legacy `cdate`). */
+  created_at?: string | null;
   /** Stage-60 sign timestamp when known (deals signed-in-range cohort). */
   signed_at?: string | null;
   misc_leadsource?: {
@@ -35,6 +37,8 @@ export type MarketingLeadBreakdownRow = {
   clientName: string;
   /** Main category · subcategory (from misc_category + misc_maincategory). */
   category: string;
+  /** YYYY-MM-DD (Asia/Jerusalem) when the lead was created. */
+  dateCreated: string | null;
   /** YYYY-MM-DD (Asia/Jerusalem) when stage-60 sign date is known. */
   dateSigned: string | null;
   totalValueNis: number;
@@ -306,6 +310,7 @@ export function leadToBreakdownRow(lead: MarketingBreakdownLead): MarketingLeadB
     leadNumber: lead.lead_number?.trim() || lead.id,
     clientName: lead.name?.trim() || '—',
     category: lead.category?.trim() || '—',
+    dateCreated: toSignCalendarDateKey(lead.created_at) || null,
     dateSigned: toSignCalendarDateKey(lead.signed_at) || null,
     totalValueNis: leadRevenueNis(lead),
   };

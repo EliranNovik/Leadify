@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChevronRightIcon } from '@heroicons/react/24/outline';
+import { ArrowDownTrayIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
+import * as XLSX from 'xlsx';
 import { supabase } from '../../lib/supabase';
 import { leadSourceIdToString } from '../../lib/leadSourceId';
 
@@ -18,6 +19,8 @@ export type GoogleSheetConversionExportRow = {
   spreadsheet_id: string | null;
   created_at: string;
   source: string | null;
+  phone: string | null;
+  email: string | null;
   utmParams: Record<string, string> | null;
 };
 
@@ -276,15 +279,24 @@ export async function loadGoogleSheetConversionExports(
   const { data, error } = await query;
   if (error) throw error;
 
-  const rows = (data || []) as Omit<GoogleSheetConversionExportRow, 'source' | 'utmParams'>[];
+  const rows = (data || []) as Omit<
+    GoogleSheetConversionExportRow,
+    'source' | 'phone' | 'email' | 'utmParams'
+  >[];
   const leadIds = [...new Set(rows.map((row) => row.lead_id).filter(Boolean))];
   if (!leadIds.length) {
-    return rows.map((row) => ({ ...row, source: null, utmParams: null }));
+    return rows.map((row) => ({
+      ...row,
+      source: null,
+      phone: null,
+      email: null,
+      utmParams: null,
+    }));
   }
 
   const { data: leads, error: leadsError } = await supabase
     .from('leads')
-    .select('id, source, source_id, utm_params')
+    .select('id, source, source_id, utm_params, phone, email')
     .in('id', leadIds);
   if (leadsError) throw leadsError;
 
@@ -310,20 +322,29 @@ export async function loadGoogleSheetConversionExports(
 
   const sourceByLeadId = new Map<string, string | null>();
   const utmByLeadId = new Map<string, Record<string, string> | null>();
+  const contactByLeadId = new Map<string, { phone: string | null; email: string | null }>();
   for (const lead of leads || []) {
     const fromCatalog = nameBySourceId.get(leadSourceIdToString(lead.source_id) || '') || null;
     const fromLead = String(lead.source || '').trim() || null;
-    sourceByLeadId.set(String(lead.id), fromCatalog || fromLead);
-    utmByLeadId.set(String(lead.id), normalizeUtmParams(lead.utm_params));
+    const leadId = String(lead.id);
+    sourceByLeadId.set(leadId, fromCatalog || fromLead);
+    utmByLeadId.set(leadId, normalizeUtmParams(lead.utm_params));
+    contactByLeadId.set(leadId, {
+      phone: String(lead.phone || '').trim() || null,
+      email: String(lead.email || '').trim() || null,
+    });
   }
 
   return rows.map((row) => {
     const utmParams = utmByLeadId.get(row.lead_id) || null;
+    const contact = contactByLeadId.get(row.lead_id);
     const gclid = String(row.gclid || '').trim() || utmParams?.gclid || '';
     return {
       ...row,
       gclid,
       source: sourceByLeadId.get(row.lead_id) || null,
+      phone: contact?.phone || null,
+      email: contact?.email || null,
       utmParams,
     };
   });
@@ -334,13 +355,52 @@ type GoogleSheetConversionExportTableProps = {
   loading: boolean;
   quickFilter?: ConversionExportQuickFilter | null;
   sourceFilter?: string;
+  exportName?: string;
 };
+
+const TABLE_COLUMN_COUNT = 9;
+
+function exportRowsToExcel(rows: GoogleSheetConversionExportRow[], exportName: string) {
+  const sheetRows = rows.map((row) => ({
+    'Sent at': formatDt(row.created_at),
+    'Lead number': row.lead_number || '',
+    'Lead name': row.lead_name || '',
+    Phone: row.phone || '',
+    Email: row.email || '',
+    Source: sourceLabel(row.source) === '—' ? '' : sourceLabel(row.source),
+    GCLID: row.gclid || '',
+    'Campaign ID': campaignIdFromUtm(row.utmParams) || '',
+    Conversion: Number(row.conversion_value) || 0,
+    Currency: row.conversion_currency || '',
+    'Lead time (UTC)': formatDt(row.conversion_time),
+  }));
+  const sheet = XLSX.utils.json_to_sheet(sheetRows);
+  sheet['!cols'] = [
+    { wch: 18 },
+    { wch: 14 },
+    { wch: 24 },
+    { wch: 16 },
+    { wch: 28 },
+    { wch: 22 },
+    { wch: 36 },
+    { wch: 16 },
+    { wch: 14 },
+    { wch: 10 },
+    { wch: 18 },
+  ];
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, sheet, 'Leads');
+  const stamp = new Date().toISOString().slice(0, 10);
+  const safeName = exportName.replace(/[^\w.-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'leads';
+  XLSX.writeFile(book, `${safeName}-${stamp}.xlsx`);
+}
 
 const GoogleSheetConversionExportTable: React.FC<GoogleSheetConversionExportTableProps> = ({
   rows,
   loading,
   quickFilter = null,
   sourceFilter = '',
+  exportName = 'google-sheet-leads',
 }) => {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
 
@@ -372,12 +432,25 @@ const GoogleSheetConversionExportTable: React.FC<GoogleSheetConversionExportTabl
 
   return (
     <div className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-gray-100">
+      <div className="flex items-center justify-end border-b border-gray-100 px-4 py-2">
+        <button
+          type="button"
+          className="btn btn-sm h-9 min-h-9 gap-1.5 border-gray-200 bg-white font-semibold text-gray-700"
+          disabled={loading || filteredRows.length === 0}
+          onClick={() => exportRowsToExcel(filteredRows, exportName)}
+        >
+          <ArrowDownTrayIcon className="h-4 w-4" />
+          Export Excel
+        </button>
+      </div>
       <div className="overflow-x-auto">
         <table className="table w-full border-0 text-base [&_td]:border-0 [&_th]:border-0">
           <thead>
             <tr className="border-b border-gray-100 text-xs uppercase tracking-wider text-gray-500">
               <th>Sent at</th>
               <th>Lead</th>
+              <th>Phone</th>
+              <th>Email</th>
               <th>Source</th>
               <th>GCLID</th>
               <th>Campaign ID</th>
@@ -388,13 +461,13 @@ const GoogleSheetConversionExportTable: React.FC<GoogleSheetConversionExportTabl
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={7} className="py-16 text-center">
+                <td colSpan={TABLE_COLUMN_COUNT} className="py-16 text-center">
                   <span className="loading loading-spinner loading-md text-primary" />
                 </td>
               </tr>
             ) : filteredRows.length === 0 ? (
               <tr>
-                <td colSpan={7} className="py-16 text-center text-sm text-gray-500">
+                <td colSpan={TABLE_COLUMN_COUNT} className="py-16 text-center text-sm text-gray-500">
                   No exported rows match these filters.
                 </td>
               </tr>
@@ -433,6 +506,10 @@ const GoogleSheetConversionExportTable: React.FC<GoogleSheetConversionExportTabl
                       <div className="text-sm text-gray-500">{r.lead_name}</div>
                     ) : null}
                   </td>
+                  <td className="whitespace-nowrap">{r.phone || '—'}</td>
+                  <td className="max-w-[16rem] truncate" title={r.email || undefined}>
+                    {r.email || '—'}
+                  </td>
                   <td className="whitespace-nowrap">{sourceLabel(r.source)}</td>
                   <td className="max-w-[14rem] truncate" title={r.gclid}>
                     {r.gclid || '—'}
@@ -454,7 +531,7 @@ const GoogleSheetConversionExportTable: React.FC<GoogleSheetConversionExportTabl
                 </tr>
                 {expanded && canExpand ? (
                   <tr className="bg-gray-50">
-                    <td colSpan={7} className="py-3">
+                    <td colSpan={TABLE_COLUMN_COUNT} className="py-3">
                       <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                         {extraParams.map((entry) => (
                           <div key={`${r.id}-${entry.key}`} className="leading-snug">

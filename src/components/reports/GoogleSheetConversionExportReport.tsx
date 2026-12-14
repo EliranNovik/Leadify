@@ -495,6 +495,7 @@ const GoogleSheetConversionExportReport: React.FC<GoogleSheetConversionExportRep
         loading={loading}
         quickFilter={quickFilter}
         sourceFilter={sourceFilter}
+        exportName={destination}
       />
     </div>
   );

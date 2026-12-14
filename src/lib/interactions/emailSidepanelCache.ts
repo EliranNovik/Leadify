@@ -70,6 +70,8 @@ export function subscribeEmailSidepanel(
   options: {
     channelName: string;
     filter?: string;
+    /** Client-side check. Server-side `filter` is unreliable for these tables. */
+    match?: (payload: { new?: Record<string, unknown> | null; old?: Record<string, unknown> | null }) => boolean;
     onChange: () => void;
   },
 ): () => void {
@@ -83,7 +85,10 @@ export function subscribeEmailSidepanel(
         table: 'emails',
         ...(options.filter ? { filter: options.filter } : {}),
       },
-      () => {
+      (payload) => {
+        if (options.match && !options.match(payload as { new?: Record<string, unknown> | null; old?: Record<string, unknown> | null })) {
+          return;
+        }
         options.onChange();
       },
     );

@@ -27,6 +27,56 @@ function formatChatHistory(history: ChatTurn[] | undefined): string {
     .join('\n\n');
 }
 
+function buildWhatsAppPrompt(
+  contextLines: string[],
+  caseContext: string,
+  currentDocumentText: string,
+  userMessage: string,
+  chatHistory: ChatTurn[] | undefined,
+): string {
+  return `The user is writing a WHATSAPP message in a citizenship/immigration CRM (not an email and not a Word document).
+
+A CRM CASE FILE is available as background. Use those facts. The staff member does not need to ask you to use it.
+
+THIS TURN'S ONLY TASK is the latest staff request below.
+
+First decide the intent:
+- "question" — asking about the case, the chat, or for advice WITHOUT asking you to write a WhatsApp message now. Also use "question" when the staff request says the 24-hour window is CLOSED or says this is chat-only.
+- "action" — write, rewrite, or edit the WhatsApp message. Only when the window is OPEN and they asked for a message.
+
+Rules:
+- WhatsApp messages are short and conversational: usually 1–4 short paragraphs. No subject line. No "Subject:". No email signature, firm block, phone, or "Best regards,".
+- Plain text only. No HTML, no markdown, no **bold**, no [[B]] markers.
+- Preserve the client's language when known (Hebrew stays Hebrew, English stays English).
+- Ground the message in THIS client's case file and the recent WhatsApp transcript. Do not invent facts, dates, amounts, or URLs.
+- If they ask to send a contract, POA, invoice, or portal link and the case file has that exact https URL, put that URL alone on its own line. Never invent a link.
+- You never send the WhatsApp message. You only draft text for the staff to review. Do not say you sent it.
+- If the request says the 24-hour window is CLOSED, do not write a sendable message. Answer as intent "question" and say the window is closed so a free-text WhatsApp message cannot be sent, and that they should use an approved template or wait for the client to reply.
+- When the current draft is not empty and they ask for a small change, edit that draft and keep the rest.
+
+Return JSON with exactly these keys (put "thinking" first):
+{
+  "thinking": "2-4 short plain lines on your plan",
+  "intent": "question" | "action",
+  "answer": "required when intent is question",
+  "improvedDocumentText": "required when intent is action — the WhatsApp message only, plain text, no subject",
+  "changeSummary": "required when intent is action — one short sentence for THIS request only"
+}
+
+When intent is "question", set improvedDocumentText and changeSummary to empty strings.
+When intent is "action", set answer to empty string.
+
+${contextLines.length ? `${contextLines.join('\n')}\n\n` : ''}${caseContext ? `CRM CASE FILE:\n${caseContext}\n\n` : ''}LATEST STAFF REQUEST:
+${userMessage.trim()}
+
+Current WhatsApp draft:
+${currentDocumentText.trim() || '(empty — draft one only if the window is open and they asked for a message)'}
+
+Recent chat (do not copy old summaries):
+${formatChatHistory(chatHistory)}
+`;
+}
+
 function buildEmailFollowupPrompt(
   contextLines: string[],
   caseContext: string,
@@ -324,35 +374,46 @@ serve(async (req) => {
     const sharedAdminContext =
       typeof rmqAiContext === 'string' ? rmqAiContext.trim().slice(0, 24000) : '';
     const isEmailFollowup = purpose === 'email_followup';
+    const isWhatsApp = purpose === 'whatsapp';
     const isMeetingBrief = purpose === 'meeting_brief';
     const isEmptyDraft = !currentText.trim();
 
-    const prompt = isMeetingBrief
-      ? buildMeetingBriefPrompt(
+    const prompt = isWhatsApp
+      ? buildWhatsAppPrompt(
           contextLines,
           caseText,
           currentText,
           remarks,
           Array.isArray(chatHistory) ? chatHistory : undefined,
         )
-      : isEmailFollowup
-        ? buildEmailFollowupPrompt(
+      : isMeetingBrief
+        ? buildMeetingBriefPrompt(
             contextLines,
             caseText,
             currentText,
             remarks,
             Array.isArray(chatHistory) ? chatHistory : undefined,
           )
-        : isEmptyDraft
-          ? buildCreatePrompt(contextLines, remarks)
-          : buildChatPrompt(
+        : isEmailFollowup
+          ? buildEmailFollowupPrompt(
               contextLines,
+              caseText,
               currentText,
               remarks,
               Array.isArray(chatHistory) ? chatHistory : undefined,
-            );
+            )
+          : isEmptyDraft
+            ? buildCreatePrompt(contextLines, remarks)
+            : buildChatPrompt(
+                contextLines,
+                currentText,
+                remarks,
+                Array.isArray(chatHistory) ? chatHistory : undefined,
+              );
 
-    const baseSystem = isMeetingBrief
+    const baseSystem = isWhatsApp
+      ? 'You help staff write short WhatsApp messages in a citizenship/immigration law CRM. You never send the message. Honor the LATEST staff request. Plain text only: no subject line, no email signature, no markdown. Never invent case facts. Put "thinking" first in JSON. If the 24-hour window is closed, answer only and say a free-text WhatsApp message cannot be sent. Respond with valid JSON only.'
+      : isMeetingBrief
       ? 'You help staff write meeting briefs in a citizenship/immigration law CRM. Honor the LATEST staff request. Write a detailed professional meeting summary (4–8 short paragraphs) from the case file and staff notes — not a 2-line recap. Use the requested Language only (Hebrew or English). No markdown, labels, URLs, or section headings in the brief body. Never invent case facts. changeSummary is one short sentence in that same language. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. Respond with valid JSON only.'
       : isEmailFollowup
         ? 'You help staff write emails in a citizenship/immigration law CRM. Honor the LATEST staff request; do not repeat a previous email or changeSummary. Analyze the CRM case file and write a detailed professional email with clean blank lines and short **bold section titles** when helpful — never a short check-in or a wall of text. Never invent case facts. Put "thinking" first in JSON. For questions, answer only — use short paragraphs and bold key terms with markdown **double asterisks**. For actions, return improvedDocumentText as Subject: ... then a blank line then the body ending at Best regards, — never include a signature. Use markdown **bold** for section titles only; no HTML or [[B]] markers. Respond with valid JSON only.'
@@ -371,7 +432,7 @@ serve(async (req) => {
         },
         { role: 'user', content: prompt },
       ],
-      maxTokens: isEmailFollowup || isMeetingBrief ? 3500 : 4500,
+      maxTokens: isEmailFollowup || isMeetingBrief || isWhatsApp ? 3500 : 4500,
       temperature: 0.35,
     });
 

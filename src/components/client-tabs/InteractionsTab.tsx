@@ -205,6 +205,7 @@ import {
 } from '../../lib/interactions/emailSidepanelCache';
 import {
   buildComposeDraft,
+  graphMessageIdFromComposeSource,
   resolveEmailDeleteFilter,
 } from '../../lib/interactions/emailComposeActions';
 import { INTERACTIONS_TIMELINE_INVALIDATE_EVENT } from '../../lib/interactionsTimelineInvalidation';
@@ -1164,6 +1165,41 @@ function timelineRowsToModalEmails(rows: Interaction[]): any[] {
     });
 }
 
+/** True when a realtime row belongs to the open lead (by id, or by a known email address). */
+function interactionPayloadMatchesLead(
+  payload: RealtimeChangePayload,
+  lead: { id: string; emails: Set<string> },
+  opts?: { leadsTable?: boolean },
+): boolean {
+  const row = (payload?.new ?? payload?.old) as Record<string, unknown> | null | undefined;
+  if (!row) return false;
+  const leadIdRaw = lead.id;
+  const leadIdStripped = leadIdRaw.replace(/^legacy_/, '').toLowerCase();
+  if (!leadIdStripped) return false;
+
+  if (opts?.leadsTable) {
+    const id = row.id != null ? String(row.id).toLowerCase() : '';
+    return id === leadIdStripped || id === leadIdRaw.toLowerCase();
+  }
+
+  const linked = [row.lead_id, row.legacy_id, row.client_id]
+    .filter((value) => value != null && String(value).trim() !== '')
+    .map((value) => String(value).toLowerCase());
+  if (linked.length > 0) {
+    return linked.some((value) => value === leadIdStripped || value === leadIdRaw.toLowerCase());
+  }
+
+  const blob = [row.sender_email, row.recipient_list, row.email, row.source, row.destination]
+    .filter((value) => value != null && String(value).trim() !== '')
+    .join(' ')
+    .toLowerCase();
+  if (!blob || lead.emails.size === 0) return false;
+  for (const email of lead.emails) {
+    if (email && blob.includes(email)) return true;
+  }
+  return false;
+}
+
 /** Survives Strict Mode remounts — prevents duplicate full timeline fetches per lead. */
 const interactionsFetchInFlight = new Map<string, Promise<void>>();
 
@@ -1562,38 +1598,41 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   // Holds the latest silent timeline reload so the realtime subscription can call it regardless of
   // where fetchInteractions is declared below.
   const fetchInteractionsRef = useRef<((opts?: { bypassCache?: boolean; quiet?: boolean }) => Promise<void> | void) | null>(null);
+  const fetchEmailsForModalRef = useRef<(() => Promise<void> | void) | null>(null);
+  /** Lead id + known addresses so realtime events can be matched without a server-side filter. */
+  const liveLeadMatchRef = useRef<{ id: string; emails: Set<string> }>({
+    id: String(client?.id ?? ''),
+    emails: new Set<string>(),
+  });
+  liveLeadMatchRef.current.id = String(client?.id ?? '');
+  const emailModalOpenLiveRef = useRef(false);
 
-  // Live updates: when a new email / WhatsApp message / manual or legacy interaction lands for this
-  // lead, silently re-merge the timeline in place (quiet = no spinner). Cached interactions keep
-  // showing; only the new items appear — the page is never fully refreshed.
+  const refreshInteractionsLive = () => {
+    void fetchInteractionsRef.current?.({ bypassCache: true, quiet: true });
+    if (emailModalOpenLiveRef.current) {
+      void fetchEmailsForModalRef.current?.();
+    }
+  };
+
+  // Live updates: new email, WhatsApp, call, or manual interaction for this lead is merged
+  // in place. No full-page spinner and no manual refresh.
   useRealtimeRefresh({
     channelName: `interactions-tab-${client?.id ?? 'none'}`,
     enabled: !!client?.id,
-    tables: (() => {
-      const leadIdRaw = String(client?.id ?? '');
-      const leadIdStripped = leadIdRaw.replace(/^legacy_/, '').toLowerCase();
-      const matchLead = (payload: RealtimeChangePayload) => {
-        const row = payload?.new ?? payload?.old;
-        if (!row) return true;
-        const r = row as Record<string, unknown>;
-        const candidates = [r.lead_id, r.legacy_id, r.client_id];
-        if (candidates.every((c) => c == null)) return true;
-        return candidates.some((c) => {
-          if (c == null) return false;
-          const s = String(c).toLowerCase();
-          return s === leadIdStripped || s === leadIdRaw.toLowerCase();
-        });
-      };
-      return [
-        { table: 'emails', event: '*' as const, match: matchLead },
-        { table: 'whatsapp_messages', event: '*' as const, match: matchLead },
-        { table: 'lead_manual_interactions', event: '*' as const, match: matchLead },
-        { table: 'leads_leadinteractions', event: '*' as const, match: matchLead },
-      ];
-    })(),
-    onChange: () => {
-      void fetchInteractionsRef.current?.({ bypassCache: true, quiet: true });
-    },
+    debounceMs: 500,
+    tables: [
+      { table: 'emails', event: '*', match: (payload) => interactionPayloadMatchesLead(payload, liveLeadMatchRef.current) },
+      { table: 'whatsapp_messages', event: '*', match: (payload) => interactionPayloadMatchesLead(payload, liveLeadMatchRef.current) },
+      { table: 'lead_manual_interactions', event: '*', match: (payload) => interactionPayloadMatchesLead(payload, liveLeadMatchRef.current) },
+      { table: 'leads_leadinteractions', event: '*', match: (payload) => interactionPayloadMatchesLead(payload, liveLeadMatchRef.current) },
+      { table: 'call_logs', event: '*', match: (payload) => interactionPayloadMatchesLead(payload, liveLeadMatchRef.current) },
+      {
+        table: 'leads',
+        event: 'UPDATE',
+        match: (payload) => interactionPayloadMatchesLead(payload, liveLeadMatchRef.current, { leadsTable: true }),
+      },
+    ],
+    onChange: refreshInteractionsLive,
   });
 
   // Reset hydration only when switching to a different lead (not on tab remount).
@@ -2007,6 +2046,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const [composeSideFilter, setComposeSideFilter] = useState<'all' | 'incoming' | 'outgoing'>('incoming');
   const [composeSideSearch, setComposeSideSearch] = useState('');
   const [composeSubject, setComposeSubject] = useState('');
+  /** When set, send uses Outlook createReply so the message stays on this conversation. */
+  const [composeReplyTarget, setComposeReplyTarget] = useState<{
+    messageId: string;
+    mode: 'reply' | 'replyAll';
+  } | null>(null);
   const [composeBody, setComposeBodyState] = useState('');
   const [composeBodyIsRTL, setComposeBodyIsRTL] = useState(false);
   const composeEditorRef = useRef<ReturnType<typeof useEditor>>(null);
@@ -2074,6 +2118,18 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   
   // State for lead contacts (all contacts associated with the client)
   const [leadContacts, setLeadContacts] = useState<ContactInfo[]>([]);
+
+  useEffect(() => {
+    const emails = new Set<string>();
+    const add = (value?: string | null) => {
+      const normalized = String(value || '').trim().toLowerCase();
+      if (normalized.includes('@')) emails.add(normalized);
+    };
+    add(client?.email);
+    add((client as { secondary_email?: string | null })?.secondary_email);
+    for (const contact of leadContacts) add(contact.email);
+    liveLeadMatchRef.current = { id: String(client?.id ?? ''), emails };
+  }, [client?.id, client?.email, leadContacts]);
   const leadContactsRef = useRef<ContactInfo[]>([]);
   useEffect(() => {
     leadContactsRef.current = leadContacts;
@@ -2271,6 +2327,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
   const isEmailModalOpenRef = useRef(false);
   isEmailModalOpenRef.current = isEmailModalOpen;
+  emailModalOpenLiveRef.current = isEmailModalOpen;
   const [composeAttachments, setComposeAttachments] = useState<{ name: string; contentType: string; contentBytes: string }[]>([]);
   const [downloadingAttachments, setDownloadingAttachments] = useState<Record<string, boolean>>({});
   const [activeEmailId, setActiveEmailId] = useState<string | null>(null);
@@ -6483,7 +6540,13 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     if (!messages || messages.length === 0) return;
 
     const requiresHydration = messages.filter((message) => {
-      if (message.id && message.id.startsWith('optimistic_')) {
+      if (
+        message.id &&
+        (message.id.startsWith('optimistic_') || message.id.startsWith('temp_'))
+      ) {
+        return false;
+      }
+      if (message.message_id && String(message.message_id).startsWith('temp_')) {
         return false;
       }
 
@@ -6524,6 +6587,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               (id, idx, arr): id is string => Boolean(id) && arr.indexOf(id) === idx,
             );
             for (const emailId of idsToTry) {
+              if (emailId.startsWith('temp_') || emailId.startsWith('optimistic_')) continue;
               try {
                 const { body: rawContent, attachments } = await fetchEmailBodyFromBackend(userId, emailId);
                 if (!rawContent || typeof rawContent !== 'string') continue;
@@ -6940,6 +7004,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       if (stillCurrent()) setEmailsLoading(false);
     }
   }, [hydrateEmailBodies, ensureAttachmentsIfNeeded]);
+  fetchEmailsForModalRef.current = fetchEmailsForModal;
 
   const runMailboxSync = useCallback(async () => {
     if (!userId) {
@@ -7350,161 +7415,195 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     }
 
     setComposeRecipientError(null);
-    setSending(true);
-    let optimisticId: string | null = null;
 
-    try {
-      const bodyHtml = convertBodyToHtml(composeBody, {
-        direction: composeBodyIsRTL ? 'rtl' : 'ltr',
-        markdownLinks: true,
-      });
-      const { html: emailContentWithSignature, inlineAttachments } =
-        await buildOutgoingHtmlWithSignature(bodyHtml);
-      const subject = composeSubject && composeSubject.trim()
-        ? composeSubject
-        : `[${client.lead_number}] - ${client.name}`;
-      const isLegacyLead = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
-      const legacyId = isLegacyLead
-        ? (() => {
-            const numeric = parseInt(String(client.id).replace('legacy_', ''), 10);
-            return Number.isNaN(numeric) ? null : numeric;
-          })()
-        : null;
-      const senderName = currentUserFullName || userEmail || 'Your Team';
-      let contactId: number | null = selectedContactId;
-      if (!contactId && finalToRecipients.length > 0) {
-        const contactByEmail = leadContacts.find(c => c.email === finalToRecipients[0]);
-        if (contactByEmail) {
-          contactId = contactByEmail.id;
+    const draftBody = composeBody;
+    const draftIsRTL = composeBodyIsRTL;
+    const draftAttachments = [...composeAttachments];
+    const replyTarget = composeReplyTarget;
+    const bodyHtml = convertBodyToHtml(draftBody, {
+      direction: draftIsRTL ? 'rtl' : 'ltr',
+      markdownLinks: true,
+    });
+    const subject = composeSubject && composeSubject.trim()
+      ? composeSubject
+      : `[${client.lead_number}] - ${client.name}`;
+    const isLegacyLead = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
+    const legacyId = isLegacyLead
+      ? (() => {
+          const numeric = parseInt(String(client.id).replace('legacy_', ''), 10);
+          return Number.isNaN(numeric) ? null : numeric;
+        })()
+      : null;
+    const senderName = currentUserFullName || userEmail || 'Your Team';
+    let contactId: number | null = selectedContactId;
+    if (!contactId && finalToRecipients.length > 0) {
+      const contactByEmail = leadContacts.find(c => c.email === finalToRecipients[0]);
+      if (contactByEmail) {
+        contactId = contactByEmail.id;
+      }
+    }
+    const optimisticIdValue = `temp_${Date.now()}`;
+    const optimisticSentAt = new Date().toISOString();
+    const formattedOptimisticHtml = formatEmailBodyForTimeline(bodyHtml);
+    const recipientList =
+      finalToRecipients.join(', ') +
+      (finalCcRecipients.length > 0 ? `, ${finalCcRecipients.join(', ')}` : '');
+    const optimisticDate = new Date(optimisticSentAt);
+
+    setInteractions((prev) => [
+      {
+        id: optimisticIdValue,
+        message_id: optimisticIdValue,
+        date: optimisticDate.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' }),
+        time: optimisticDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+        raw_date: optimisticSentAt,
+        employee: senderName,
+        direction: 'out',
+        kind: 'email',
+        length: '',
+        content: formattedOptimisticHtml,
+        subject,
+        observation: '',
+        editable: false,
+        body_html: formattedOptimisticHtml,
+        sender_email: userEmail || null,
+        recipient_list: recipientList,
+        contact_id: contactId || null,
+        attachments: draftAttachments,
+      },
+      ...prev,
+    ]);
+    setEmails((prev) => [
+      {
+        id: optimisticIdValue,
+        message_id: optimisticIdValue,
+        subject,
+        from: userEmail || '',
+        to: recipientList,
+        date: optimisticSentAt,
+        bodyPreview: formattedOptimisticHtml,
+        body_html: formattedOptimisticHtml,
+        body_preview: formattedOptimisticHtml,
+        direction: 'outgoing',
+        attachments: draftAttachments,
+        sender_name: senderName,
+        contact_id: contactId || null,
+      } as any,
+      ...prev,
+    ]);
+    setShowCompose(false);
+    setComposeBody('');
+    setAiDraftActive(false);
+    setComposeAttachments([]);
+    setShowComposeLinkForm(false);
+    setComposeLinkLabel('');
+    setComposeLinkUrl('');
+    setSending(false);
+    setShowEmailSentModal(true);
+
+    void (async () => {
+      try {
+        let htmlToSend = bodyHtml;
+        let inlineAttachments: { name: string; contentType: string; contentBytes: string; contentId?: string; isInline?: boolean }[] = [];
+        try {
+          const withSignature = await Promise.race([
+            buildOutgoingHtmlWithSignature(bodyHtml),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+          ]);
+          if (withSignature?.html) {
+            htmlToSend = withSignature.html;
+            inlineAttachments = withSignature.inlineAttachments || [];
+            const formatted = formatEmailBodyForTimeline(htmlToSend);
+            setInteractions((prev) =>
+              prev.map((row) =>
+                String(row.id) === optimisticIdValue
+                  ? { ...row, content: formatted, body_html: formatted }
+                  : row,
+              ),
+            );
+            setEmails((prev) =>
+              prev.map((email: any) =>
+                String(email.id) === optimisticIdValue
+                  ? { ...email, bodyPreview: formatted, body_html: formatted, body_preview: formatted }
+                  : email,
+              ),
+            );
+          }
+        } catch (signatureError) {
+          console.warn('Email signature skipped:', signatureError);
+        }
+
+        const sendResult = await sendEmailViaBackend({
+          userId,
+          subject,
+          bodyHtml: htmlToSend,
+          to: finalToRecipients,
+          cc: finalCcRecipients,
+          attachments: [...draftAttachments, ...inlineAttachments],
+          replyToMessageId: replyTarget?.messageId || null,
+          replyMode: replyTarget?.mode || null,
+          context: {
+            clientId: !isLegacyLead ? client.id : null,
+            legacyLeadId: isLegacyLead ? legacyId : null,
+            leadType: client.lead_type || (isLegacyLead ? 'legacy' : 'new'),
+            leadNumber: client.lead_number || null,
+            contactEmail: client.email || null,
+            contactName: client.name || null,
+            contactId: contactId || null,
+            senderName,
+            userInternalId: client.user_internal_id || undefined,
+          },
+        });
+
+        const realMessageId = sendResult?.id || sendResult?.messageId || optimisticIdValue;
+        if (realMessageId !== optimisticIdValue) {
+          setInteractions((prev) =>
+            prev.map((row) =>
+              String(row.id) === optimisticIdValue ? { ...row, message_id: realMessageId } : row,
+            ),
+          );
+          setEmails((prev) =>
+            prev.map((email: any) =>
+              String(email.id) === optimisticIdValue ? { ...email, message_id: realMessageId } : email,
+            ),
+          );
+        }
+
+        void fetchInteractions({ bypassCache: true });
+        void fetchEmailsForModal();
+        if (onClientUpdate) {
+          void onClientUpdate();
+        }
+      } catch (e) {
+        setInteractions((prev) => prev.filter((row) => String(row.id) !== optimisticIdValue));
+        setEmails((prev) => prev.filter((email: any) => String(email.id) !== optimisticIdValue));
+        setShowEmailSentModal(false);
+        setShowCompose(true);
+        setComposeBody(draftBody);
+        setComposeBodyIsRTL(draftIsRTL);
+        setComposeSubject(subject);
+        setComposeAttachments(draftAttachments);
+        setComposeToRecipients(finalToRecipients);
+        setComposeCcRecipients(finalCcRecipients);
+        setComposeReplyTarget(replyTarget);
+        console.error('Error in handleSendEmail:', e);
+        const error = e instanceof Error ? e : new Error('Failed to send email.');
+        const errorMessage = error.message;
+        const statusCode = (error as any).statusCode;
+
+        if (statusCode === 401 ||
+            errorMessage.toLowerCase().includes('expired') ||
+            errorMessage.toLowerCase().includes('reconnect') ||
+            errorMessage.toLowerCase().includes('disconnected') ||
+            errorMessage.toLowerCase().includes('not connected') ||
+            errorMessage.toLowerCase().includes('out of sync') ||
+            errorMessage.toLowerCase().includes('sync')) {
+          showReconnectModal(errorMessage || 'Your mailbox connection is not working. Please reconnect to send emails.');
+        } else {
+          toast.error(errorMessage);
         }
       }
-      const optimisticIdValue = `temp_${Date.now()}`;
-      optimisticId = optimisticIdValue;
-      const optimisticSentAt = new Date().toISOString();
-      const formattedOptimisticHtml = formatEmailBodyForTimeline(emailContentWithSignature);
-      const recipientList =
-        finalToRecipients.join(', ') +
-        (finalCcRecipients.length > 0 ? `, ${finalCcRecipients.join(', ')}` : '');
-      const optimisticDate = new Date(optimisticSentAt);
-
-      setInteractions((prev) => [
-        {
-          id: optimisticIdValue,
-          message_id: optimisticIdValue,
-          date: optimisticDate.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' }),
-          time: optimisticDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
-          raw_date: optimisticSentAt,
-          employee: senderName,
-          direction: 'out',
-          kind: 'email',
-          length: '',
-          content: formattedOptimisticHtml,
-          subject,
-          observation: '',
-          editable: false,
-          body_html: formattedOptimisticHtml,
-          sender_email: userEmail || null,
-          recipient_list: recipientList,
-          contact_id: contactId || null,
-          attachments: composeAttachments,
-        },
-        ...prev,
-      ]);
-      setEmails((prev) => [
-        {
-          id: optimisticIdValue,
-          message_id: optimisticIdValue,
-          subject,
-          from: userEmail || '',
-          to: recipientList,
-          date: optimisticSentAt,
-          bodyPreview: formattedOptimisticHtml,
-          body_html: formattedOptimisticHtml,
-          body_preview: formattedOptimisticHtml,
-          direction: 'outgoing',
-          attachments: composeAttachments,
-          sender_name: senderName,
-          contact_id: contactId || null,
-        } as any,
-        ...prev,
-      ]);
-      setShowCompose(false);
-      const attachmentsForSend = [...composeAttachments, ...inlineAttachments];
-      setComposeBody('');
-      setAiDraftActive(false);
-      setComposeAttachments([]);
-      setShowComposeLinkForm(false);
-      setComposeLinkLabel('');
-      setComposeLinkUrl('');
-
-      const sendResult = await sendEmailViaBackend({
-        userId,
-        subject,
-        bodyHtml: emailContentWithSignature,
-        to: finalToRecipients,
-        cc: finalCcRecipients,
-        attachments: attachmentsForSend,
-        context: {
-          clientId: !isLegacyLead ? client.id : null,
-          legacyLeadId: isLegacyLead ? legacyId : null,
-          leadType: client.lead_type || (isLegacyLead ? 'legacy' : 'new'),
-          leadNumber: client.lead_number || null,
-          contactEmail: client.email || null,
-          contactName: client.name || null,
-          contactId: contactId || null,
-          senderName,
-          userInternalId: client.user_internal_id || undefined,
-        },
-      });
-
-      setShowEmailSentModal(true);
-
-      const realMessageId = sendResult?.id || sendResult?.messageId || optimisticIdValue;
-      if (realMessageId !== optimisticIdValue) {
-        setInteractions((prev) =>
-          prev.map((row) =>
-            String(row.id) === optimisticIdValue ? { ...row, message_id: realMessageId } : row,
-          ),
-        );
-        setEmails((prev) =>
-          prev.map((email: any) =>
-            String(email.id) === optimisticIdValue ? { ...email, message_id: realMessageId } : email,
-          ),
-        );
-      }
-
-      void fetchInteractions({ bypassCache: true });
-      void fetchEmailsForModal();
-      if (onClientUpdate) {
-        void onClientUpdate();
-      }
-    } catch (e) {
-      if (optimisticId) {
-        const failedId = optimisticId;
-        setInteractions((prev) => prev.filter((row) => String(row.id) !== failedId));
-        setEmails((prev) => prev.filter((email: any) => String(email.id) !== failedId));
-      }
-      console.error('Error in handleSendEmail:', e);
-      const error = e instanceof Error ? e : new Error('Failed to send email.');
-      const errorMessage = error.message;
-      const statusCode = (error as any).statusCode;
-      
-      // Check if this is a mailbox connection/expired token error
-      // Show reconnect modal for: 401 status, expired tokens, reconnect messages, disconnected mailbox, or sync errors
-      if (statusCode === 401 || 
-          errorMessage.toLowerCase().includes('expired') || 
-          errorMessage.toLowerCase().includes('reconnect') ||
-          errorMessage.toLowerCase().includes('disconnected') ||
-          errorMessage.toLowerCase().includes('not connected') ||
-          errorMessage.toLowerCase().includes('out of sync') ||
-          errorMessage.toLowerCase().includes('sync')) {
-        showReconnectModal(errorMessage || 'Your mailbox connection is not working. Please reconnect to send emails.');
-      } else {
-        toast.error(errorMessage);
-      }
-    } finally {
-      setSending(false);
-    }
+    })();
   };
 
   const handleDownloadAttachment = async (messageId: string, attachment: Attachment) => {
@@ -7802,6 +7901,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         { userEmail, fallbackTo: emailToUse },
       );
       if (mode === 'reply') {
+        const graphId = graphMessageIdFromComposeSource({
+          id: message.id,
+          message_id: message.message_id || message.id,
+        });
+        setComposeReplyTarget(graphId ? { messageId: graphId, mode: 'reply' } : null);
         setComposeToRecipients(
           draft.to.length > 0 ? draft.to : normaliseAddressList(emailToUse),
         );
@@ -7813,6 +7917,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
             } - ${client.topic || ''}`,
         );
       } else {
+        setComposeReplyTarget(null);
         setComposeToRecipients([]);
         setComposeCcRecipients([]);
         setComposeSubject(draft.subject);
@@ -7844,6 +7949,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const openNewEmailCompose = useCallback(() => {
     const emailToUse = selectedContactForEmail?.contact.email || client.email;
     cancelComposeAiTypewrite();
+    setComposeReplyTarget(null);
     setComposeToRecipients(normaliseAddressList(emailToUse));
     setComposeCcRecipients([]);
     setComposeToInput('');
@@ -7895,6 +8001,15 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       'reply',
       { userEmail, fallbackTo: emailToUse },
     );
+    const graphId = graphMessageIdFromComposeSource(
+      selectedEmailForView
+        ? {
+            id: selectedEmailForView.id,
+            message_id: selectedEmailForView.message_id || selectedEmailForView.id,
+          }
+        : null,
+    );
+    setComposeReplyTarget(graphId ? { messageId: graphId, mode: 'reply' } : null);
     setComposeToRecipients(draft.to.length > 0 ? draft.to : normaliseAddressList(emailToUse));
     setComposeCcRecipients(draft.cc);
     setComposeToInput('');
@@ -7947,6 +8062,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       'reply_all',
       { userEmail, fallbackTo: emailToUse },
     );
+    const graphId = graphMessageIdFromComposeSource({
+      id: selectedEmailForView.id,
+      message_id: selectedEmailForView.message_id || selectedEmailForView.id,
+    });
+    setComposeReplyTarget(graphId ? { messageId: graphId, mode: 'replyAll' } : null);
     setComposeToRecipients(draft.to);
     setComposeCcRecipients(draft.cc);
     setComposeToInput('');
@@ -7978,6 +8098,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       'forward',
       { userEmail },
     );
+    setComposeReplyTarget(null);
     setComposeToRecipients([]);
     setComposeCcRecipients([]);
     setComposeToInput('');
@@ -8283,29 +8404,27 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     refreshMailboxStatus,
   ]);
 
-  // Live subscription while Interactions email modal is open
+  // Inbox and Sent stay live while the email modal is open. Match in the browser —
+  // a server-side client_id filter drops rows that are linked by address.
   useEffect(() => {
     if (!isEmailModalOpen || !client?.id) return;
-    const isLegacyLead = client.lead_type === 'legacy' || String(client.id).startsWith('legacy_');
-    const filter = isLegacyLead
-      ? undefined
-      : `client_id=eq.${client.id}`;
     let debounceTimer: number | null = null;
     const unsubscribe = subscribeEmailSidepanel(supabase, {
       channelName: `interactions-emails-${client.id}`,
-      filter,
+      match: (payload) => interactionPayloadMatchesLead(payload, liveLeadMatchRef.current),
       onChange: () => {
         if (debounceTimer) window.clearTimeout(debounceTimer);
         debounceTimer = window.setTimeout(() => {
-          void fetchEmailsForModal();
-        }, 800);
+          void fetchEmailsForModalRef.current?.();
+          void fetchInteractionsRef.current?.({ bypassCache: true, quiet: true });
+        }, 400);
       },
     });
     return () => {
       if (debounceTimer) window.clearTimeout(debounceTimer);
       unsubscribe();
     };
-  }, [isEmailModalOpen, client?.id, client?.lead_type, fetchEmailsForModal]);
+  }, [isEmailModalOpen, client?.id]);
 
   // Clear selected contact when email modal closes
   useEffect(() => {

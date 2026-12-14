@@ -45,6 +45,23 @@ export function withReSubject(subject: string | null | undefined): string {
   return /^re\s*:/i.test(raw) ? raw : `Re: ${raw}`;
 }
 
+/** Outlook Graph id for createReply. CRM uuids, numeric ids, and optimistic rows are not mailbox items. */
+export function graphMessageIdFromComposeSource(
+  message: ComposeSourceMessage | null | undefined,
+): string | null {
+  const candidates = [message?.message_id, message?.id];
+  for (const raw of candidates) {
+    const id = String(raw || '').trim();
+    if (!id) continue;
+    if (/^(temp_|optimistic_|local-|email_|meeting_|offer_)/i.test(id)) continue;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id)) continue;
+    if (/^\d+$/.test(id)) continue;
+    if (id.length < 20) continue;
+    return id;
+  }
+  return null;
+}
+
 export function withFwdSubject(subject: string | null | undefined): string {
   const raw = String(subject || '').trim() || '(no subject)';
   return /^(fwd|fw)\s*:/i.test(raw) ? raw : `Fwd: ${raw}`;
