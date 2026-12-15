@@ -109,6 +109,43 @@
         }
       })();
     </script>
+    <script>
+      /* Windows maximized Chrome reports 100vh as the screen, so the bottom bar sits under the taskbar. */
+      (function () {
+        function syncWindowsTaskbar() {
+          var root = document.documentElement;
+          var platform = navigator.userAgentData && navigator.userAgentData.platform;
+          var windows = platform === 'Windows' || /Windows/i.test(navigator.userAgent);
+          var desktop = window.matchMedia('(pointer: fine) and (min-width: 768px)').matches;
+          if (!windows || !desktop) {
+            root.style.setProperty('--win-taskbar', '0px');
+            root.classList.remove('win-taskbar-offset');
+            return;
+          }
+          var probe = document.createElement('div');
+          probe.style.cssText = 'position:fixed;top:0;left:0;height:100vh;width:0;visibility:hidden;pointer-events:none';
+          root.appendChild(probe);
+          var vh = probe.getBoundingClientRect().height;
+          probe.remove();
+          var fromVh = Math.round(vh - window.innerHeight);
+          var workBottom = (window.screen.availTop || 0) + window.screen.availHeight;
+          var pastScreen = Math.round((window.screenY || 0) + window.innerHeight - workBottom);
+          var windowBottom = (window.screenY || 0) + window.outerHeight;
+          var taskbar = Math.max(0, Math.round(window.screen.height - window.screen.availHeight));
+          var maximized = window.screenY <= 12
+            && window.outerWidth >= window.screen.availWidth - 24
+            && window.outerHeight >= window.screen.availHeight - 24;
+          var touchesTaskbar = windowBottom >= workBottom - 16;
+          var overlap = Math.max(fromVh > 0 ? fromVh : 0, pastScreen > 0 ? pastScreen : 0);
+          if ((maximized || touchesTaskbar) && taskbar >= 24) overlap = Math.max(overlap, taskbar);
+          if (overlap < 8 || overlap > 96) overlap = 0;
+          root.style.setProperty('--win-taskbar', overlap + 'px');
+          root.classList.toggle('win-taskbar-offset', overlap > 0);
+        }
+        syncWindowsTaskbar();
+        window.addEventListener('resize', syncWindowsTaskbar);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -3031,7 +3031,7 @@ const EmailThreadLeadPage: React.FC = () => {
           color: #1d4ed8 !important;
         }
       `}</style>
-      <div className="flex h-full min-h-0 overflow-hidden" style={{ height: '100vh', maxHeight: '100vh' }}>
+      <div className="flex h-full min-h-0 overflow-hidden" style={{ height: 'calc(100vh - var(--win-taskbar, 0px))', maxHeight: 'calc(100vh - var(--win-taskbar, 0px))' }}>
           {/* Desktop: grey icon rail — All / Unread / Read (WhatsApp Leads style) */}
           {!isMobile && (
             <div className="flex h-full min-h-0 w-[4.5rem] flex-shrink-0 flex-col items-center border-r border-gray-200 bg-gray-50">
@@ -3223,7 +3223,7 @@ const EmailThreadLeadPage: React.FC = () => {
           </div>
 
           {/* Right Panel - Chat (header only above main content) */}
-          <div className={`${isMobile ? 'w-full' : 'flex-1'} relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-slate-100 ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: '100vh', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, zIndex: 40 } : {}}>
+          <div className={`${isMobile ? 'w-full' : 'flex-1'} relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-slate-100 ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: 'calc(100vh - var(--win-taskbar, 0px))', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, bottom: 'var(--win-taskbar, 0px)', zIndex: 40 } : {}}>
             {/* Page header — list title OR selected chat header (frosted) */}
             {!isMobile && (
               <div className="absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 border-b border-white/40 bg-white/55 px-4 py-3 shadow-sm backdrop-blur-xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/40 md:px-6 md:py-3">

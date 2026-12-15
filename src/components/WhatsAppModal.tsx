@@ -13,7 +13,7 @@ const WhatsAppModal: React.FC<WhatsAppModalProps> = ({ isOpen, onClose, selected
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-[9999] bg-gray-100">
+    <div className="wa-screen fixed inset-0 z-[9999] bg-gray-100">
       <WhatsAppPage selectedContact={selectedContact} onClose={onClose} />
     </div>
   );

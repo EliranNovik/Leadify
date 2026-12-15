@@ -3,7 +3,7 @@ import { encode as base64Encode } from 'https://deno.land/std@0.177.0/encoding/b
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.8';
 import { corsHeaders } from '../_shared/cors.ts';
 import { supabase as supabaseService } from '../_shared/supabase-client.ts';
-import { OPENAI_CHAT_COMPLETIONS_URL, OPENAI_CHAT_MODEL, buildChatCompletionBody } from '../_shared/openaiModels.ts';
+import { AI_MODELS, OPENAI_CHAT_COMPLETIONS_URL, buildChatCompletionBody } from '../_shared/openaiModels.ts';
 
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY');
 const RESPONSES_URL = 'https://api.openai.com/v1/responses';
@@ -155,6 +155,9 @@ async function summarizeImage(bytes: Uint8Array, mime: string, fileName: string)
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(buildChatCompletionBody({
+      tier: 'lightweight',
+      reasoningEffort: 'low',
+      task: 'document-summary',
       temperature: 0.25,
       maxTokens: 1200,
       messages: [
@@ -192,7 +195,7 @@ async function summarizeWithResponses(bytes: Uint8Array, mime: string, fileName:
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: OPENAI_CHAT_MODEL,
+      model: AI_MODELS.lightweight.model,
       reasoning: { effort: 'low' },
       input: [
         {

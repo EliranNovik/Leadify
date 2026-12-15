@@ -1946,7 +1946,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
   return createPortal(
     <div
-      className={`fixed inset-0 ${WHATSAPP_CHAT_THREAD_BG_CLASS} z-[9999] overflow-hidden ${whatsAppTheme.rootClass}`}
+      className={`wa-screen fixed inset-0 ${WHATSAPP_CHAT_THREAD_BG_CLASS} z-[9999] overflow-hidden ${whatsAppTheme.rootClass}`}
       /* DaisyUI's own per-element theming, so buttons, inputs and dropdowns follow the switch too. */
       data-theme={whatsAppTheme.isDark ? 'dark' : 'light'}
     >
@@ -2376,7 +2376,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
         </div>
 
         {/* Input Area — sits under the thread so a new bubble lands above the field */}
-        <div className="relative z-20 shrink-0 bg-white px-4 pb-4 pt-2">
+        <div className="wa-composer-dock relative z-20 shrink-0 bg-white px-4 pb-4 pt-2">
           {/* AI Suggestions Dropdown - Above everything */}
           {showAISuggestions && (
             <div className="mb-2 pointer-events-auto">
@@ -2452,7 +2452,8 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
 
           {/* Input Field and Buttons */}
-          <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} relative pointer-events-auto ${composerExpanded ? '!rounded-xl' : ''}`}>
+          <div className="flex items-center gap-2 pointer-events-auto">
+          <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} relative min-w-0 flex-1 !w-auto ${composerExpanded ? '!rounded-xl' : ''}`}>
             {/* Consolidated Tools Button */}
             <div className="relative flex items-center gap-1 self-end" ref={desktopToolsRef}>
               <button
@@ -2468,7 +2469,6 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
               >
                 <PlusIcon className="w-6 h-6" strokeWidth={2} />
               </button>
-              <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
 
               {/* Tools Dropdown Menu */}
               {showDesktopTools && (
@@ -2629,7 +2629,8 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                 scrollbarWidth: 'none',
               }}
             />
-
+            <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
+          </div>
             <button
               type="button"
               onClick={(e) => {
@@ -2647,7 +2648,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                 }
               }}
               disabled={(!newMessage.trim() && !selectedTemplate && !selectedFile) || sending || uploadingMedia || whatsAppSendBlockedByWindow(inputLocked, selectedTemplate, isPexChat)}
-              className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
+              className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} h-10 w-10 min-h-10 min-w-10 shrink-0`}
               style={{ background: '#000000', borderColor: 'transparent' }}
               title={selectedFile ? 'Send media' : selectedTemplate ? 'Send template' : 'Send message'}
             >

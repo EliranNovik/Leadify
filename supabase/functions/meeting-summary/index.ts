@@ -442,6 +442,8 @@ serve(async (req) => {
     // Generate AI summary
     const completion = await openai.chat.completions.create(
       buildChatCompletionBody({
+        tier: 'standard',
+        task: 'meeting-summary',
         temperature: 0,
         response_format: { type: "json_object" },
         messages: [

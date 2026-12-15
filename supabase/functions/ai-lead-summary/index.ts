@@ -58,6 +58,8 @@ Lead Information:
 ${content}`;
 
     const body = buildChatCompletionBody({
+      tier: 'standard',
+      task: 'lead-summary',
       messages: [
         { 
           role: 'system', 

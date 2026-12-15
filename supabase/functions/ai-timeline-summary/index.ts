@@ -39,6 +39,9 @@ serve(async (req) => {
     const prompt = `You are a professional legal CRM assistant. Based ONLY on the latest messages below, write a short, precise summary of the current situation and the most important next actions. Focus on what the user should do next. Be concise and actionable.\n\nTimeline:\n${timelineText}`;
 
     const body = buildChatCompletionBody({
+      tier: 'lightweight',
+      reasoningEffort: 'low',
+      task: 'timeline-summary',
       messages: [
         { role: 'system', content: 'You are an expert CRM assistant.' },
         { role: 'user', content: prompt },

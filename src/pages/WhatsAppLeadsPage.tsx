@@ -3268,12 +3268,12 @@ const WhatsAppLeadsPage: React.FC = () => {
 
   return (
     <div
-      className={`fixed inset-0 bg-gray-100 z-[9999] overflow-hidden ${whatsAppTheme.rootClass}`}
+      className={`wa-screen fixed inset-0 bg-gray-100 z-[9999] overflow-hidden ${whatsAppTheme.rootClass}`}
       /* DaisyUI's own per-element theming, so buttons, inputs and dropdowns follow the switch too. */
       data-theme={whatsAppTheme.isDark ? 'dark' : 'light'}
     >
       <WhatsAppThemeStyles />
-      <div className={`h-full flex flex-col overflow-hidden ${waAiOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: '100vh', maxHeight: '100vh' }}>
+      <div className={`h-full flex flex-col overflow-hidden ${waAiOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: 'calc(100vh - var(--win-taskbar, 0px))', maxHeight: 'calc(100vh - var(--win-taskbar, 0px))' }}>
         {/* Page header — on desktop, active chat contact + actions live here (not in chat panel) */}
         <div className={`relative z-30 flex items-center gap-3 md:gap-4 p-4 md:px-6 md:py-3 min-h-0 ${WHATSAPP_CHAT_HEADER_GLASS_CLASS}`}>
           <div className={`flex items-center gap-2 md:gap-3 min-w-0 flex-shrink-0 ${!isMobile && selectedLead ? 'md:border-r md:border-gray-200 md:pr-4' : ''}`}>
@@ -3705,7 +3705,7 @@ const WhatsAppLeadsPage: React.FC = () => {
           </div>
 
           {/* Right Panel - Chat */}
-          <div className={`${isMobile ? 'w-full' : 'flex-1'} flex flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} relative min-h-0 ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: '100vh', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, zIndex: 40 } : { overflow: 'hidden' }}>
+          <div className={`${isMobile ? 'w-full' : 'flex-1'} flex flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} relative min-h-0 ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: 'calc(100vh - var(--win-taskbar, 0px))', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, bottom: 'var(--win-taskbar, 0px)', zIndex: 40 } : { overflow: 'hidden' }}>
             {selectedLead ? (
               <div
                 className={`flex flex-1 min-h-0 min-w-0 w-full ${
@@ -4228,16 +4228,17 @@ const WhatsAppLeadsPage: React.FC = () => {
 
                 {/* Input Area - Sticky with glassy blur on mobile */}
                 <div
-                  className={`flex-none border-t transition-all duration-200 relative ${isMobile
+                  className={`wa-composer-dock flex-none border-t transition-all duration-200 relative ${isMobile
                     ? 'bg-white/80 backdrop-blur-lg supports-[backdrop-filter]:bg-white/70 border-gray-300/50'
                     : 'bg-white border-gray-200'
                     }`}
-                  style={isMobile ? { zIndex: 50, position: 'sticky', bottom: 0, paddingBottom: `calc(30px + env(safe-area-inset-bottom))` } : { overflow: 'visible' }}
+                  style={isMobile ? { zIndex: 50, position: 'sticky', bottom: 0, paddingBottom: `calc(30px + env(safe-area-inset-bottom) + var(--win-taskbar, 0px))` } : { overflow: 'visible' }}
                 >
                   {/* Input Form */}
                   <form onSubmit={handleSendMessage} className={`flex items-center ${isMobile ? 'p-3' : 'px-3 py-2'}`}>
                     <div className="relative space-y-2 pointer-events-auto" style={{ overflow: 'visible', flex: 1, minWidth: 0 }}>
-                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} items-center`} style={{ width: '100%' }}>
+                      <div className="flex items-center gap-2" style={{ width: '100%' }}>
+                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} min-w-0 flex-1 !w-auto items-center`}>
                         {/* Dropdown Button - Always visible */}
                         <div className="relative flex-shrink-0" ref={mobileToolsRef} style={{ overflow: 'visible' }}>
                           <button
@@ -4426,8 +4427,7 @@ const WhatsAppLeadsPage: React.FC = () => {
                             minHeight: isMobile ? '40px' : '36px',
                           }}
                         />
-
-                        {/* Send Button */}
+                      </div>
                         <button
                           type="button"
                           onClick={(e) => {
@@ -4445,7 +4445,7 @@ const WhatsAppLeadsPage: React.FC = () => {
                             }
                           }}
                           disabled={(!newMessage.trim() && !selectedTemplate && !selectedFile) || sending || uploadingMedia || whatsAppSendBlockedByWindow(inputLocked, selectedTemplate, isPexChat)}
-                          className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
+                          className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} h-10 w-10 min-h-10 min-w-10 shrink-0`}
                           style={{ background: '#000000', borderColor: 'transparent' }}
                           title={selectedFile ? 'Send media' : selectedTemplate ? 'Send template' : 'Send message'}
                         >

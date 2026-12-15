@@ -4,7 +4,7 @@ import {
   createThinkingSseResponse,
   streamOpenAiJsonCompletion,
 } from '../_shared/aiStreamJson.ts';
-import { OPENAI_CHAT_COMPLETIONS_URL, buildChatCompletionBody } from '../_shared/openaiModels.ts';
+import { OPENAI_CHAT_COMPLETIONS_URL, assistantTierForRequest, buildChatCompletionBody } from '../_shared/openaiModels.ts';
 
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY');
 
@@ -423,7 +423,11 @@ serve(async (req) => {
       ? `${baseSystem}\n\nMANDATORY RMQ AI CONTROL CENTER CONTEXT (same Rules / Behaviour / Service, preferences, firm lessons, and prior chats as the main RMQ AI chat). Follow every active guide and preference below. If CONTINUING FROM PRIOR CHAT or PRIOR CHATS appear, stay in flow and reuse draft style/decisions. Prior chats are historical — confirm live facts from the CRM case file:\n${sharedAdminContext}`
       : baseSystem;
 
+    const staffAssistant = isWhatsApp || isEmailFollowup;
     const openaiBody = buildChatCompletionBody({
+      tier: staffAssistant ? assistantTierForRequest({ text: remarks }) : 'standard',
+      allowEscalate: !staffAssistant,
+      task: isWhatsApp ? 'whatsapp' : isEmailFollowup ? 'email' : isMeetingBrief ? 'meeting-brief' : 'document',
       response_format: { type: 'json_object' },
       messages: [
         {

@@ -58,6 +58,9 @@ ${draft.trim()}`;
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(buildChatCompletionBody({
+        tier: 'lightweight',
+        reasoningEffort: 'low',
+        task: 'meeting-notes-summary',
         messages: [
           {
             role: 'system',

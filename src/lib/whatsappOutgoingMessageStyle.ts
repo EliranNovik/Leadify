@@ -134,7 +134,7 @@ export const WHATSAPP_MESSAGE_BOLD_FONT_WEIGHT = 600;
 
 /** Composer: tools + textarea + send sit inside one input field. */
 export const WHATSAPP_COMPOSER_FIELD_CLASS =
-  'wa-composer-field flex items-end w-full min-w-0 rounded-full border border-gray-200/80 bg-gray-100 px-1.5 py-1 gap-1';
+  'wa-composer-field flex items-end w-full min-w-0 rounded-full border border-gray-200/80 bg-[#fbfcfd] px-1.5 py-1 gap-1';
 
 export const WHATSAPP_COMPOSER_TEXTAREA_CLASS =
   'textarea scrollbar-hide flex-1 min-w-0 resize-none overflow-hidden border-0 bg-transparent shadow-none focus:outline-none focus:border-0 focus:shadow-none px-1 py-2 min-h-0 h-auto leading-normal text-start [unicode-bidi:plaintext]';

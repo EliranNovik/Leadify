@@ -3319,6 +3319,47 @@ html .doc-viewer-glass textarea::placeholder {
   color-scheme: light;
 }
 
+/*
+ * Windows taskbar: --win-taskbar is set from index.html when 100vh is taller than the window.
+ * Full-height shells and fixed bottom bars then stop at the visible window.
+ */
+html.win-taskbar-offset .h-screen,
+html.win-taskbar-offset .h-\[100vh\],
+html.win-taskbar-offset .h-\[100dvh\],
+html.win-taskbar-offset .h-\[100lvh\],
+html.win-taskbar-offset .max-h-screen,
+html.win-taskbar-offset .max-h-\[100vh\],
+html.win-taskbar-offset .max-h-\[100dvh\],
+html.win-taskbar-offset .max-h-\[100lvh\] {
+  height: calc(100vh - var(--win-taskbar, 0px)) !important;
+  max-height: calc(100vh - var(--win-taskbar, 0px)) !important;
+}
+
+html.win-taskbar-offset .min-h-screen,
+html.win-taskbar-offset .min-h-\[100vh\],
+html.win-taskbar-offset .min-h-\[100dvh\],
+html.win-taskbar-offset .min-h-\[100lvh\] {
+  min-height: calc(100vh - var(--win-taskbar, 0px)) !important;
+}
+
+html.win-taskbar-offset .fixed.inset-0,
+html.win-taskbar-offset .fixed.bottom-0,
+html.win-taskbar-offset .fixed.inset-x-0.bottom-0 {
+  bottom: var(--win-taskbar, 0px) !important;
+}
+
+/* The WhatsApp screen used to stretch back over the taskbar. Keep the whole
+   window, including the field and the buttons beside it, above that bar. */
+html.win-taskbar-offset .wa-screen.fixed.inset-0 {
+  bottom: var(--win-taskbar, 0px) !important;
+  height: calc(100vh - var(--win-taskbar, 0px)) !important;
+  max-height: calc(100vh - var(--win-taskbar, 0px)) !important;
+}
+
+html.win-taskbar-offset .wa-composer-dock {
+  padding-bottom: 1rem !important;
+}
+
 /* Mobile sheets: no hairline under the title or above the footer buttons. */
 @media (max-width: 767px) {
   [data-sheet-header],

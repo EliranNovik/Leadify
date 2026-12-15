@@ -101,6 +101,8 @@ Return ONLY one message suggestion that would be appropriate as the next message
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(buildChatCompletionBody({
+        tier: 'standard',
+        task: 'whatsapp-suggestions',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt }

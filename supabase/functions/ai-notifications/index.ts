@@ -293,6 +293,8 @@ Generate a structured list grouped by category with key details only.`;
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(buildChatCompletionBody({
+        tier: 'lightweight',
+        task: 'notification',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt }

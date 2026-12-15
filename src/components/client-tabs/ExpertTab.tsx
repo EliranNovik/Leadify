@@ -1116,6 +1116,8 @@ Lead Information:
 ${combinedText}`;
 
         const requestBody = buildChatCompletionBody({
+          tier: 'standard',
+          task: 'expert-lead-summary',
           messages: [
             { role: 'system', content: 'You are an expert legal CRM assistant. Create clear, concise summaries. Always write in clean, plain text paragraphs without any markdown formatting, bullet points, or special characters.' },
             { role: 'user', content: prompt }

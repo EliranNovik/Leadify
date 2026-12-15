@@ -233,6 +233,8 @@ serve(async (req) => {
         .join('\n');
 
       const checkBody = buildChatCompletionBody({
+        tier: 'advanced',
+        task: 'contract-principles',
         response_format: { type: 'json_object' },
         messages: [
           {
@@ -349,6 +351,9 @@ ${currentContractText.trim()}`,
       : baseSystem;
 
     const openaiBody = buildChatCompletionBody({
+      tier: isChat ? 'operational' : 'advanced',
+      allowEscalate: isChat,
+      task: isChat ? 'contract-chat' : 'contract-review',
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: systemContent },
@@ -356,8 +361,6 @@ ${currentContractText.trim()}`,
       ],
       maxTokens: isChat ? 2200 : 4500,
       temperature: isChat ? 0.2 : 0.35,
-      // Chat edits should stay snappy; full summary can think a bit more.
-      reasoningEffort: isChat ? 'low' : 'low',
     });
 
     const parseAndBuild = (raw: string) => {

@@ -1,6 +1,6 @@
 import { serve } from 'https://deno.land/std@0.177.0/http/server.ts';
 import { corsHeaders } from '../_shared/cors.ts';
-import { OPENAI_CHAT_COMPLETIONS_URL, buildChatCompletionBody } from '../_shared/openaiModels.ts';
+import { OPENAI_CHAT_COMPLETIONS_URL, assistantTierForRequest, buildChatCompletionBody } from '../_shared/openaiModels.ts';
 
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY');
 const OPENAI_FALLBACK_MODEL = Deno.env.get('OPENAI_FALLBACK_MODEL') || 'gpt-4o-mini';
@@ -192,6 +192,8 @@ serve(async (req) => {
 
     const wantStream = body.stream === true;
     const completionPayload = {
+      tier: assistantTierForRequest({ messages: openaiMessages }),
+      task: 'chat',
       messages: openaiMessages,
       maxTokens: 4096,
       temperature: 0.4,
@@ -201,7 +203,10 @@ serve(async (req) => {
 
     const callModel = async (overrideModel?: string) => {
       const payload = buildChatCompletionBody(completionPayload);
-      if (overrideModel) payload.model = overrideModel;
+      if (overrideModel) {
+        payload.model = overrideModel;
+        if (!/^gpt-(5\.6|6)([\.-]|$)/i.test(overrideModel)) delete payload.reasoning_effort;
+      }
       return fetch(OPENAI_CHAT_COMPLETIONS_URL, {
         method: 'POST',
         headers: {

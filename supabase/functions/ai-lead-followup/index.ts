@@ -1216,6 +1216,9 @@ REQUIRED one-sentence addendum at the end of the summary for this NEW lead (not 
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(buildChatCompletionBody({
+        tier: 'standard',
+        allowEscalate: true,
+        task: 'lead-followup',
         temperature: 0.35,
         maxTokens: 1400,
         response_format: { type: 'json_object' },

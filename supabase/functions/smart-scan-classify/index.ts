@@ -3,8 +3,8 @@ import { encode as base64Encode } from 'https://deno.land/std@0.177.0/encoding/b
 import { corsHeaders } from '../_shared/cors.ts';
 import { supabase } from '../_shared/supabase-client.ts';
 import {
+  AI_MODELS,
   OPENAI_CHAT_COMPLETIONS_URL,
-  OPENAI_CHAT_MODEL,
   buildChatCompletionBody,
 } from '../_shared/openaiModels.ts';
 
@@ -763,7 +763,7 @@ async function classifyPdfRequest(fileId: string, prompt: string): Promise<Recor
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: OPENAI_CHAT_MODEL,
+      model: AI_MODELS.lightweight.model,
       reasoning: { effort: 'low' },
       max_output_tokens: 2500,
       input: [
@@ -831,7 +831,7 @@ async function classifyPdf(blob: Blob, fileName: string, pageCount: number): Pro
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: OPENAI_CHAT_MODEL,
+          model: AI_MODELS.lightweight.model,
           reasoning: { effort: 'low' },
           input: [
             {
@@ -888,6 +888,9 @@ async function classifyImage(bytes: Uint8Array, mime: string, fileName: string):
       },
       body: JSON.stringify(
         buildChatCompletionBody({
+          tier: 'lightweight',
+          reasoningEffort: 'low',
+          task: 'document-classify',
           temperature: 0.1,
           maxTokens: 1200,
           response_format: withJsonFormat ? { type: 'json_object' } : undefined,

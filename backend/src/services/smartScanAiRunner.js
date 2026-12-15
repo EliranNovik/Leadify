@@ -58,9 +58,25 @@ function getOpenAiKey() {
 function resolveModel() {
   const dedicated = (process.env.SMART_SCAN_OPENAI_MODEL || process.env.OPENAI_VISION_MODEL || '').trim();
   if (dedicated) return dedicated;
-  const shared = (process.env.OPENAI_CHAT_MODEL || '').trim();
-  if (shared && !/sol|cursor/i.test(shared)) return shared;
-  return 'gpt-4o';
+  return 'gpt-6-luna';
+}
+
+function isReasoningModel(model) {
+  return /^gpt-(5\.6|6)([\.-]|$)/i.test(String(model || ''));
+}
+
+function chatPayload(model, body) {
+  const next = { ...body, model };
+  if (!isReasoningModel(model)) return next;
+  delete next.temperature;
+  if (!next.reasoning_effort) next.reasoning_effort = 'low';
+  return next;
+}
+
+function responsesPayload(model, body) {
+  const next = { ...body, model };
+  if (isReasoningModel(model) && !next.reasoning) next.reasoning = { effort: 'low' };
+  return next;
 }
 
 function nowIso() {
@@ -620,8 +636,7 @@ async function deleteOpenAiFile(apiKey, fileId) {
 
 async function fillPerApplicantAktenzeichenFromPdf(apiKey, model, fileId, parsed) {
   if (!(parsed?.documents || []).some(documentNeedsPerApplicantAktenzeichen)) return parsed;
-  const data = await openaiJson(RESPONSES_URL, apiKey, {
-    model,
+  const data = await openaiJson(RESPONSES_URL, apiKey, responsesPayload(model, {
     input: [
       {
         role: 'user',
@@ -631,7 +646,7 @@ async function fillPerApplicantAktenzeichenFromPdf(apiKey, model, fileId, parsed
         ],
       },
     ],
-  });
+  }));
   const text = extractResponsesOutputText(data);
   let statuses = [];
   try {
@@ -653,8 +668,7 @@ async function fillPerApplicantAktenzeichenFromPdf(apiKey, model, fileId, parsed
 
 async function fillPerApplicantAktenzeichenFromImage(apiKey, model, dataUrl, parsed) {
   if (!(parsed?.documents || []).some(documentNeedsPerApplicantAktenzeichen)) return parsed;
-  const data = await openaiJson(CHAT_URL, apiKey, {
-    model,
+  const data = await openaiJson(CHAT_URL, apiKey, chatPayload(model, {
     temperature: 0,
     max_completion_tokens: 600,
     response_format: { type: 'json_object' },
@@ -668,7 +682,7 @@ async function fillPerApplicantAktenzeichenFromImage(apiKey, model, dataUrl, par
         ],
       },
     ],
-  });
+  }));
   const text = data?.choices?.[0]?.message?.content;
   let statuses = [];
   try {
@@ -682,8 +696,7 @@ async function fillPerApplicantAktenzeichenFromImage(apiKey, model, dataUrl, par
 
 async function fillMissingAktenzeichenFromPdf(apiKey, model, fileId, parsed) {
   if (!(parsed?.documents || []).some(documentNeedsAktenzeichen)) return parsed;
-  const data = await openaiJson(RESPONSES_URL, apiKey, {
-    model,
+  const data = await openaiJson(RESPONSES_URL, apiKey, responsesPayload(model, {
     input: [
       {
         role: 'user',
@@ -693,7 +706,7 @@ async function fillMissingAktenzeichenFromPdf(apiKey, model, fileId, parsed) {
         ],
       },
     ],
-  });
+  }));
   const found = referenceFromFollowUpText(extractResponsesOutputText(data));
   if (!found) {
     console.warn('⚠️  Smart Scan Aktenzeichen follow-up found nothing');
@@ -705,8 +718,7 @@ async function fillMissingAktenzeichenFromPdf(apiKey, model, fileId, parsed) {
 
 async function fillMissingAktenzeichenFromImage(apiKey, model, dataUrl, parsed) {
   if (!(parsed?.documents || []).some(documentNeedsAktenzeichen)) return parsed;
-  const data = await openaiJson(CHAT_URL, apiKey, {
-    model,
+  const data = await openaiJson(CHAT_URL, apiKey, chatPayload(model, {
     temperature: 0,
     max_completion_tokens: 400,
     response_format: { type: 'json_object' },
@@ -720,7 +732,7 @@ async function fillMissingAktenzeichenFromImage(apiKey, model, dataUrl, parsed) 
         ],
       },
     ],
-  });
+  }));
   const found = referenceFromFollowUpText(data?.choices?.[0]?.message?.content);
   if (!found) {
     console.warn('⚠️  Smart Scan Aktenzeichen follow-up found nothing');
@@ -753,8 +765,7 @@ function stretchSingleDocumentToFullScan(parsed, pageCount, usedPreview) {
 }
 
 async function classifyPdfResponse(apiKey, model, fileId, prompt) {
-  return openaiJson(RESPONSES_URL, apiKey, {
-    model,
+  return openaiJson(RESPONSES_URL, apiKey, responsesPayload(model, {
     max_output_tokens: 2500,
     input: [
       {
@@ -765,7 +776,7 @@ async function classifyPdfResponse(apiKey, model, fileId, prompt) {
         ],
       },
     ],
-  });
+  }));
 }
 
 async function classifyPdfWithFile(apiKey, model, buffer, uploadName, promptName, pageCount) {
@@ -827,8 +838,7 @@ async function classifyPdf(apiKey, model, buffer, fileName, pageCount) {
 
 async function classifyImage(apiKey, model, buffer, mime, fileName) {
   const dataUrl = `data:${mime};base64,${buffer.toString('base64')}`;
-  const data = await openaiJson(CHAT_URL, apiKey, {
-    model,
+  const data = await openaiJson(CHAT_URL, apiKey, chatPayload(model, {
     temperature: 0.1,
     max_completion_tokens: 2500,
     response_format: { type: 'json_object' },
@@ -842,7 +852,7 @@ async function classifyImage(apiKey, model, buffer, mime, fileName) {
         ],
       },
     ],
-  });
+  }));
   const text = data?.choices?.[0]?.message?.content;
   if (typeof text !== 'string' || !text.trim()) throw new Error('Empty classification from model');
   let parsed = applyAktenzeichenHint(parseModelJson(text), text);

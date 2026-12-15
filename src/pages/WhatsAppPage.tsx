@@ -5840,7 +5840,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
   return (
     <div
-      className={`fixed inset-0 bg-gray-100 z-[9999] ${whatsAppTheme.rootClass}`}
+      className={`wa-screen fixed inset-0 bg-gray-100 z-[9999] ${whatsAppTheme.rootClass}`}
       /* DaisyUI's own per-element theming, so buttons, inputs and dropdowns follow the switch too. */
       data-theme={whatsAppTheme.isDark ? 'dark' : 'light'}
       style={{ overflow: 'visible' }}
@@ -5862,7 +5862,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           .wa-send-arrive { animation: none; }
         }
       `}</style>
-      <div className={`h-full flex flex-col ${waAiOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: '100vh', maxHeight: '100vh', overflow: 'visible' }}>
+      <div className={`h-full flex flex-col ${waAiOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: 'calc(100vh - var(--win-taskbar, 0px))', maxHeight: 'calc(100vh - var(--win-taskbar, 0px))', overflow: 'visible' }}>
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {/* Desktop: grey icon rail (All / My / New message + Settings) */}
           {!isMobile && (
@@ -6266,7 +6266,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           </div>
 
           {/* Right Panel - Chat */}
-          <div className={`${isMobile ? 'w-full' : 'flex-1 p-3 xl:p-4'} flex flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} min-h-0 relative ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: '100vh', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, zIndex: 40 } : { overflow: 'hidden' }}>
+          <div className={`${isMobile ? 'w-full' : 'flex-1 p-3 xl:p-4'} flex flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} min-h-0 relative ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: 'calc(100vh - var(--win-taskbar, 0px))', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, bottom: 'var(--win-taskbar, 0px)', zIndex: 40 } : { overflow: 'hidden' }}>
             {selectedClient ? (
               <div
                 className={`flex flex-1 min-h-0 min-w-0 w-full ${
@@ -7003,7 +7003,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
                 {/* Message Input - Desktop Only */}
                 {!isMobile && (
-                  <div className="relative z-20 shrink-0 bg-white px-4 pb-4 pt-2" style={{ overflow: 'visible' }}>
+                  <div className="wa-composer-dock relative z-20 shrink-0 bg-white px-4 pb-4 pt-2" style={{ overflow: 'visible' }}>
                     {isPexChat && (
                       <div className="mb-2 pointer-events-auto">
                         <WhatsAppPexComposerHint />
@@ -7039,7 +7039,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           />
                         </div>
                       ) : (
-                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} flex-1 ${composerExpanded ? '!rounded-xl' : ''}`} style={{ overflow: 'visible' }}>
+                      <div className="flex flex-1 items-center gap-2" style={{ overflow: 'visible' }}>
+                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} min-w-0 flex-1 !w-auto ${composerExpanded ? '!rounded-xl' : ''}`} style={{ overflow: 'visible' }}>
                       {/* Consolidated Tools Button */}
                       <div className="relative flex items-center gap-1 self-end" ref={desktopToolsRef} style={{ overflow: 'visible' }}>
                         <button
@@ -7054,7 +7055,6 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         >
                           <PlusIcon className="w-6 h-6" strokeWidth={2} />
                         </button>
-                        <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
 
                         {/* Tools Dropdown Menu */}
                         {showDesktopTools && (
@@ -7215,7 +7215,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           scrollbarWidth: 'none',
                         }}
                       />
-
+                      <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
+                      </div>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -7233,7 +7234,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           }
                         }}
                         disabled={(!newMessage.trim() && !selectedTemplate && !selectedFile) || sending || uploadingMedia || whatsAppSendBlockedByWindow(inputLocked, selectedTemplate, isPexChat)}
-                        className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
+                        className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} h-10 w-10 min-h-10 min-w-10 shrink-0`}
                         style={{ background: '#000000', borderColor: 'transparent' }}
                         title={selectedFile ? 'Send media' : selectedTemplate ? 'Send template' : 'Send message'}
                       >
@@ -7292,7 +7293,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 {isMobile && (
                   <div
                     className="lg:hidden absolute bottom-0 left-0 right-0 pt-3 px-3 z-[100] pointer-events-none"
-                    style={{ overflow: 'visible', paddingBottom: 'max(1rem, calc(env(safe-area-inset-bottom, 0px) + 56px))' }}
+                    style={{ overflow: 'visible', paddingBottom: 'max(1rem, calc(env(safe-area-inset-bottom, 0px) + 56px + var(--win-taskbar, 0px)))' }}
                   >
                     {/* AI Suggestions Dropdown - Mobile */}
                     {showAISuggestions && (
@@ -7366,8 +7367,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           onCancel={() => setShowVoiceRecorder(false)}
                         />
                       ) : (
-                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} ${composerExpanded ? '!rounded-xl' : ''}`}>
-                        <div className="relative flex items-center gap-1" ref={mobileToolsRef} style={{ overflow: 'visible' }}>
+                      <div className="flex items-center gap-2">
+                      <div className={`${WHATSAPP_COMPOSER_FIELD_CLASS} min-w-0 flex-1 !w-auto ${composerExpanded ? '!rounded-xl' : ''}`}>
+                        <div className="relative flex items-center gap-1 self-end" ref={mobileToolsRef} style={{ overflow: 'visible' }}>
                           <button
                             type="button"
                             onClick={() => {
@@ -7379,7 +7381,6 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           >
                             <PlusIcon className="w-6 h-6" strokeWidth={2} />
                           </button>
-                          <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
                           {showMobileDropdown && (
                             <div className="absolute left-0 z-[9999] bg-white border border-gray-200 rounded-xl shadow-xl w-64 divide-y divide-gray-100 pointer-events-auto" style={{ top: 'auto', bottom: 'calc(100% + 8px)' }}>
                               <WhatsAppTemplateMenuItem
@@ -7524,7 +7525,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             scrollbarWidth: 'none',
                           }}
                         />
-
+                        <WhatsAppAiOpenButton compact onClick={() => setWaAiOpen(true)} />
+                      </div>
                         <button
                           type="button"
                           onClick={(e) => {
@@ -7542,7 +7544,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             }
                           }}
                           disabled={(!newMessage.trim() && !selectedTemplate && !selectedFile) || sending || uploadingMedia || whatsAppSendBlockedByWindow(inputLocked, selectedTemplate, isPexChat)}
-                          className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} w-10 h-10 min-h-10 min-w-10`}
+                          className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} h-10 w-10 min-h-10 min-w-10 shrink-0`}
                           style={{ background: '#000000', borderColor: 'transparent' }}
                           title={selectedFile ? 'Send media' : selectedTemplate ? 'Send template' : 'Send message'}
                         >

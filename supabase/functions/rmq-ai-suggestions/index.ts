@@ -65,6 +65,8 @@ serve(async (req) => {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(buildChatCompletionBody({
+        tier: 'standard',
+        task: 'rmq-suggestions',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },

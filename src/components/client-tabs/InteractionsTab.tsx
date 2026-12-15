@@ -50,6 +50,7 @@ import { useRealtimeRefresh, type RealtimeChangePayload } from '../../hooks/useR
 import { toast } from 'react-hot-toast';
 import ContractAiReviewPanel, { type ContractAiReviewMessage } from '../ContractAiReviewPanel';
 import { resolveLeadIdForComposeAi, runEmailComposeAiChat } from '../../lib/emailComposeAiChat';
+import { LEAD_INTELLIGENCE_DRAFT_EVENT, takeLeadIntelligenceDraft } from '../../lib/leadIntelligence/draftRequest';
 import { EMAIL_AI_QUICK_ACTIONS } from '../../lib/aiProfessionalWriting';
 import { createPortal } from 'react-dom';
 import AISummaryPanel from './AISummaryPanel';
@@ -8065,6 +8066,35 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     client.topic,
     selectedContactForEmail,
   ]);
+
+  const openNewEmailComposeRef = useRef(openNewEmailCompose);
+  openNewEmailComposeRef.current = openNewEmailCompose;
+  const applyEmailAiRef = useRef(handleApplyEmailAiChat);
+  applyEmailAiRef.current = handleApplyEmailAiChat;
+  const pendingIntelligenceDraftRef = useRef<string | null>(null);
+  const [intelligenceDraftNonce, setIntelligenceDraftNonce] = useState(0);
+
+  useEffect(() => {
+    const consume = () => {
+      const remarks = takeLeadIntelligenceDraft();
+      if (!remarks) return;
+      pendingIntelligenceDraftRef.current = remarks;
+      openNewEmailComposeRef.current();
+      setIntelligenceDraftNonce((nonce) => nonce + 1);
+    };
+    consume();
+    window.addEventListener(LEAD_INTELLIGENCE_DRAFT_EVENT, consume);
+    return () => window.removeEventListener(LEAD_INTELLIGENCE_DRAFT_EVENT, consume);
+  }, []);
+
+  useEffect(() => {
+    if (!intelligenceDraftNonce || !showCompose) return;
+    const remarks = pendingIntelligenceDraftRef.current;
+    if (!remarks) return;
+    pendingIntelligenceDraftRef.current = null;
+    setAiChatOpen(true);
+    void applyEmailAiRef.current(remarks);
+  }, [intelligenceDraftNonce, showCompose]);
 
   const openReplyCompose = useCallback(() => {
     const emailToUse = selectedContactForEmail?.contact.email || client.email;

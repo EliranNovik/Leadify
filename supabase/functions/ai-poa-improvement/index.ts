@@ -361,6 +361,9 @@ serve(async (req) => {
           : 3200;
 
     const openaiBody = buildChatCompletionBody({
+      tier: fastEdit ? 'operational' : 'advanced',
+      allowEscalate: Boolean(fastEdit),
+      task: fastEdit ? 'poa-edit' : 'poa-review',
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: systemContent },

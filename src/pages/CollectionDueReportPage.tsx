@@ -3735,7 +3735,7 @@ const CollectionDueReport = ({
           />
 
           {/* Drawer */}
-          <div className="fixed top-0 right-0 bottom-0 w-full max-w-4xl bg-white shadow-2xl flex flex-col z-[10001]" style={{ height: '100vh', top: 0, left: 'auto' }}>
+          <div className="fixed top-0 right-0 bottom-0 w-full max-w-4xl bg-white shadow-2xl flex flex-col z-[10001]" style={{ height: 'calc(100vh - var(--win-taskbar, 0px))', top: 0, bottom: 'var(--win-taskbar, 0px)', left: 'auto' }}>
             {/* Header */}
             <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200">
               <div>
