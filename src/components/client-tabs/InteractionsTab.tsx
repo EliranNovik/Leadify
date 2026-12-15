@@ -281,6 +281,14 @@ import {
   stripLegacyDescriptionPrefix,
   updateLegacyLeadInteraction,
 } from '../../lib/legacyLeadInteractions';
+import {
+  isEmailImportFile,
+  manualEmailClockFromInputs,
+  manualEmailFieldsFromFile,
+  parseEmailFile,
+  type ManualEmailFromFile,
+  type ParsedEmailFile,
+} from '../../lib/importedEmailInteraction';
 
 const leadFieldFlagLabel = (key: string): string => {
   const map: Record<string, string> = {
@@ -1065,7 +1073,26 @@ const TruncatedContent: React.FC<{
   
   const { truncated: truncatedContent, isTruncated } = truncateHtmlByChars(content, maxCharacters);
   const [isExpanded, setIsExpanded] = useState(false);
-  
+
+  const collapse = (event: React.MouseEvent) => {
+    event.stopPropagation();
+    setIsExpanded(false);
+  };
+
+  const closeButton = (edge: 'top' | 'bottom') => (
+    <button
+      type="button"
+      onClick={collapse}
+      className={`inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600 shadow-sm hover:bg-slate-50 hover:text-slate-900 ${
+        edge === 'top' ? 'mb-2' : 'mt-3'
+      }`}
+      aria-label="Close"
+    >
+      <XMarkIcon className="h-3.5 w-3.5" />
+      Close
+    </button>
+  );
+
   return (
     <div 
       className="text-base sm:text-base text-gray-700 break-words mb-4"
@@ -1074,6 +1101,9 @@ const TruncatedContent: React.FC<{
         lineHeight: '1.6'
       }}
     >
+      {isExpanded && isTruncated && (
+        <div className="flex justify-end">{closeButton('top')}</div>
+      )}
       {subject && (
         <div 
           className="font-bold text-base sm:text-lg mb-2 text-gray-900"
@@ -1090,16 +1120,20 @@ const TruncatedContent: React.FC<{
           __html: isExpanded ? content : truncatedContent
         }} 
       />
-      {isTruncated && (
+      {isTruncated && !isExpanded && (
         <button
+          type="button"
           onClick={(e) => {
             e.stopPropagation();
-            setIsExpanded(!isExpanded);
+            setIsExpanded(true);
           }}
           className="mt-2 text-sm text-blue-600 hover:text-blue-800 font-medium"
         >
-          {isExpanded ? 'Show less' : 'Show more'}
+          Show more
         </button>
+      )}
+      {isExpanded && isTruncated && (
+        <div className="flex justify-end">{closeButton('bottom')}</div>
       )}
     </div>
   );
@@ -1783,6 +1817,18 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const [editData, setEditData] = useState({ date: '', time: '', content: '', observation: '', length: '', direction: 'out' as 'in' | 'out' });
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [contactDrawerOpen, setContactDrawerOpen] = useState(false);
+  const [emailDropActive, setEmailDropActive] = useState(false);
+  const [importingEmailFile, setImportingEmailFile] = useState(false);
+  const [emailImportQueue, setEmailImportQueue] = useState<Array<{
+    fileName: string;
+    parsed: ParsedEmailFile;
+    fields: ManualEmailFromFile;
+  }>>([]);
+  const [emailImportDate, setEmailImportDate] = useState('');
+  const [emailImportTime, setEmailImportTime] = useState('');
+  const [savingEmailImport, setSavingEmailImport] = useState(false);
+  const emailDropDepthRef = useRef(0);
+  const emailFileInputRef = useRef<HTMLInputElement | null>(null);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [newContact, setNewContact] = useState({
     method: 'email',
@@ -2345,7 +2391,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const [showContactSelector, setShowContactSelector] = useState(false);
   const [showContactSelectorForEmail, setShowContactSelectorForEmail] = useState(false);
   const contactActionsRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const [showFloatingContactButtons, setShowFloatingContactButtons] = useState(false);
+  const [showScrollTop, setShowScrollTop] = useState(false);
   const [selectedContactForWhatsApp, setSelectedContactForWhatsApp] = useState<{
     contact: ContactInfo;
     leadId: string | number;
@@ -3437,6 +3485,44 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   }, [interactionsLoading, sortedInteractions.length]);
 
   const hasMoreInteractions = sortedInteractions.length > visibleInteractionsCount;
+
+  useEffect(() => {
+    const el = loadMoreSentinelRef.current;
+    if (!el || !hasMoreInteractions) return;
+    const scrollRoot = document.querySelector('main');
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        setVisibleInteractionsCount((prev) =>
+          Math.min(prev + INITIAL_VISIBLE_INTERACTIONS, sortedInteractions.length),
+        );
+      },
+      { root: scrollRoot instanceof HTMLElement ? scrollRoot : null, rootMargin: '240px 0px', threshold: 0 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasMoreInteractions, sortedInteractions.length, visibleInteractionsCount]);
+
+  useEffect(() => {
+    const main = document.querySelector('main');
+    const scrollEl = main instanceof HTMLElement ? main : null;
+    const onScroll = () => {
+      const top = scrollEl ? scrollEl.scrollTop : window.scrollY;
+      setShowScrollTop(top > 320);
+    };
+    onScroll();
+    const target: HTMLElement | Window = scrollEl || window;
+    target.addEventListener('scroll', onScroll, { passive: true });
+    return () => target.removeEventListener('scroll', onScroll);
+  }, []);
+
+  const scrollInteractionsToTop = () => {
+    const main = document.querySelector('main');
+    if (main instanceof HTMLElement) {
+      main.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
   const renderedInteractions = useMemo(
     () =>
       visibleInteractions.map((row) => {
@@ -9019,6 +9105,210 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     setContactDrawerOpen(false);
   };
 
+  const importEmailFiles = async (fileList: File[]) => {
+    if (!client || importingEmailFile) return;
+    const files = fileList.filter((file) => isEmailImportFile(file) || file.size > 0);
+    const emailFiles = files.filter((file) => isEmailImportFile(file));
+    if (emailFiles.length === 0) {
+      toast.error('Use an Outlook .msg file or an .eml email file.');
+      return;
+    }
+
+    setImportingEmailFile(true);
+    const toastId = toast.loading(
+      emailFiles.length === 1 ? 'Reading email file…' : `Reading ${emailFiles.length} email files…`,
+    );
+    try {
+      const contactLeadId = isLegacyLead ? String(client.id).replace('legacy_', '') : client.id;
+      const contacts = await fetchLeadContacts(contactLeadId, isLegacyLead);
+      const queue: Array<{ fileName: string; parsed: ParsedEmailFile; fields: ManualEmailFromFile }> = [];
+      for (const file of emailFiles) {
+        const parsed = await parseEmailFile(file);
+        const fields = manualEmailFieldsFromFile(parsed, {
+          userEmail,
+          clientEmails: [client.email],
+          contactEmails: contacts.map((contact) => contact.email),
+        });
+        queue.push({ fileName: file.name, parsed, fields });
+      }
+      const first = queue[0];
+      const pad = (n: number) => String(n).padStart(2, '0');
+      setEmailImportDate(
+        `${first.fields.sentAt.getFullYear()}-${pad(first.fields.sentAt.getMonth() + 1)}-${pad(first.fields.sentAt.getDate())}`,
+      );
+      setEmailImportTime(
+        `${pad(first.fields.sentAt.getHours())}:${pad(first.fields.sentAt.getMinutes())}`,
+      );
+      setEmailImportQueue(queue);
+      closeContactDrawer();
+      toast.dismiss(toastId);
+    } catch (error) {
+      console.error('Email file import failed:', error);
+      toast.error(error instanceof Error ? error.message : 'Could not read that email file.', { id: toastId });
+    } finally {
+      setImportingEmailFile(false);
+      if (emailFileInputRef.current) emailFileInputRef.current.value = '';
+    }
+  };
+
+  const confirmEmailImportDate = async () => {
+    const current = emailImportQueue[0];
+    if (!client || !current || savingEmailImport) return;
+    const clock = manualEmailClockFromInputs(emailImportDate, emailImportTime);
+    if (!clock) {
+      toast.error('Choose a date and a time.');
+      return;
+    }
+
+    setSavingEmailImport(true);
+    try {
+      let userFullName = currentUserFullName;
+      let employeeId: number | null = null;
+      try {
+        const { data: { user: authUser } } = await supabase.auth.getUser();
+        if (authUser?.id) {
+          const { data: userData } = await supabase
+            .from('users')
+            .select(`
+              full_name,
+              employee_id,
+              tenants_employee!employee_id(
+                display_name
+              )
+            `)
+            .eq('auth_id', authUser.id)
+            .single();
+          if (userData) {
+            const employee = Array.isArray(userData.tenants_employee)
+              ? userData.tenants_employee[0]
+              : userData.tenants_employee;
+            userFullName = employee?.display_name || userData.full_name || userFullName;
+            employeeId = userData.employee_id ?? null;
+          }
+        }
+      } catch (error) {
+        console.error('Error fetching user for email import:', error);
+      }
+
+      const contacts = await fetchLeadContacts(
+        isLegacyLead ? String(client.id).replace('legacy_', '') : client.id,
+        isLegacyLead,
+      );
+      const contactsByEmail = new Map<string, { id: number; name: string }>();
+      for (const contact of contacts) {
+        const email = contact.email?.trim().toLowerCase();
+        if (email) contactsByEmail.set(email, { id: contact.id, name: contact.name });
+      }
+
+      const { parsed, fields } = current;
+      const partyEmail =
+        fields.direction === 'in'
+          ? fields.fromEmail
+          : [...parsed.to, ...parsed.cc].map((item) => item.email).find((email) => contactsByEmail.has(email)) ||
+            parsed.to[0]?.email ||
+            '';
+      const matched = partyEmail ? contactsByEmail.get(partyEmail.toLowerCase()) : undefined;
+      const recipientName =
+        fields.direction === 'out'
+          ? matched?.name || parsed.to[0]?.name || client.name
+          : userFullName || 'You';
+      const employeeDisplay =
+        fields.direction === 'out'
+          ? userFullName || 'You'
+          : fields.fromName || matched?.name || client.name;
+      const pendingId = isLegacyLead ? `legacy_pending_${Date.now()}` : `manual_${Date.now()}`;
+      const interaction: Interaction = {
+        id: pendingId,
+        date: clock.date,
+        time: clock.time,
+        raw_date: clock.rawDate,
+        employee: employeeDisplay,
+        direction: fields.direction,
+        kind: 'email',
+        length: '',
+        content: fields.content,
+        observation: '',
+        editable: true,
+        contact_id: matched?.id ?? null,
+        contact_name: matched?.name || '',
+        recipient_name: recipientName,
+        sender_email: fields.fromEmail || null,
+        recipient_list: fields.toLine || null,
+      };
+      let placedId: string | number = pendingId;
+      let timeline = sortInteractionsByDate([interaction, ...interactionsRef.current]);
+      setInteractions(timeline);
+      const placedAt = timeline.findIndex((item) => item.id === pendingId);
+      if (placedAt >= 0) {
+        setVisibleInteractionsCount((prev) => Math.max(prev, placedAt + 1));
+      }
+
+      if (isLegacyLead) {
+        const legacyNumericId = parseInt(String(client.id).replace('legacy_', ''), 10);
+        if (Number.isNaN(legacyNumericId)) throw new Error('This legacy lead has no numeric id.');
+        const { dbId, row } = await insertLegacyLeadInteraction({
+          leadId: legacyNumericId,
+          uiKind: 'email',
+          direction: fields.direction,
+          date: clock.date,
+          time: clock.time,
+          content: fields.content,
+          observation: '',
+          employeeId,
+          leadsContactId: matched?.id ?? null,
+        });
+        const timelineId = legacyInteractionTimelineId(dbId);
+        const uiKind = mapLegacyDbKindToUiKind(String(row.kind ?? ''), row.description as string | null);
+        timeline = timeline.map((item) =>
+          item.id === pendingId
+            ? {
+                ...item,
+                id: timelineId,
+                kind: uiKind,
+                date: clock.date,
+                time: clock.time,
+                raw_date: clock.rawDate,
+              }
+            : item,
+        );
+        placedId = timelineId;
+        setInteractions(sortInteractionsByDate(timeline));
+      } else {
+        await insertLeadManualInteraction(String(client.id), interaction);
+      }
+
+      if (onInteractionsCacheUpdate && client.id) {
+        onInteractionsCacheUpdate({
+          leadId: client.id,
+          interactions: timeline,
+          emails,
+          count: timeline.length,
+          fetchedAt: new Date().toISOString(),
+        });
+      }
+
+      const rest = emailImportQueue.slice(1);
+      setEmailImportQueue(rest);
+      if (rest[0]) {
+        const next = rest[0].fields.sentAt;
+        const pad = (n: number) => String(n).padStart(2, '0');
+        setEmailImportDate(`${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`);
+        setEmailImportTime(`${pad(next.getHours())}:${pad(next.getMinutes())}`);
+      }
+      toast.success('Email added on the date you chose.');
+      window.setTimeout(() => {
+        document
+          .querySelector(`[data-interaction-id="${CSS.escape(String(placedId))}"]`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+    } catch (error) {
+      console.error('Email file import failed:', error);
+      toast.error(error instanceof Error ? error.message : 'Could not save that email.');
+    } finally {
+      setSavingEmailImport(false);
+    }
+  };
+
   const handleNewContactChange = (field: string, value: any) => {
     setNewContact((prev) => ({ ...prev, [field]: value }));
   };
@@ -9546,7 +9836,39 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   }, [composeTemplateDropdownOpen]);
 
   return (
-    <div className="px-1 py-2 md:p-3 lg:p-4 flex flex-col xl:flex-row gap-6 md:gap-8 lg:gap-12 items-start min-h-screen w-full">
+    <div
+      className="relative px-1 py-2 md:p-3 lg:p-4 flex flex-col xl:flex-row gap-6 md:gap-8 lg:gap-12 items-start min-h-screen w-full"
+      onDragEnter={(event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
+        event.preventDefault();
+        emailDropDepthRef.current += 1;
+        setEmailDropActive(true);
+      }}
+      onDragOver={(event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={() => {
+        emailDropDepthRef.current = Math.max(0, emailDropDepthRef.current - 1);
+        if (emailDropDepthRef.current === 0) setEmailDropActive(false);
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        emailDropDepthRef.current = 0;
+        setEmailDropActive(false);
+        const files = Array.from(event.dataTransfer?.files || []);
+        if (files.length > 0) void importEmailFiles(files);
+      }}
+    >
+      {emailDropActive ? (
+        <div className="pointer-events-none absolute inset-0 z-[80] flex items-center justify-center rounded-2xl border-2 border-dashed border-[#4218CC] bg-[#4218CC]/10">
+          <div className="rounded-2xl bg-white px-6 py-4 text-center shadow-lg">
+            <p className="text-base font-semibold text-[#4218CC]">Drop the email file</p>
+            <p className="mt-1 text-sm text-slate-500">Outlook .msg or .eml — it is added on the right date</p>
+          </div>
+        </div>
+      ) : null}
       <style>{`
         .email-content a,
         .email-content a:link,
@@ -9966,6 +10288,22 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               </div>
             </div>
 
+            {showScrollTop ? (
+              <button
+                type="button"
+                className={`group fixed right-6 z-[91] flex h-12 items-center justify-center gap-0 rounded-full bg-white px-3 text-sm font-semibold text-slate-700 shadow-lg ring-1 ring-black/5 transition-all hover:gap-2 hover:pr-4 hover:shadow-xl hover:-translate-y-0.5 focus:outline-none ${
+                  showFloatingContactButtons ? 'bottom-6 lg:bottom-[16.5rem]' : 'bottom-6'
+                }`}
+                onClick={scrollInteractionsToTop}
+                title="Back to top"
+                aria-label="Back to top"
+              >
+                <ChevronUpIcon className="h-6 w-6 shrink-0" />
+                <span className="max-w-0 overflow-hidden whitespace-nowrap opacity-0 transition-all duration-200 group-hover:max-w-[6.5rem] group-hover:opacity-100">
+                  Top
+                </span>
+              </button>
+            ) : null}
             {showFloatingContactButtons ? (
                 <div className="fixed bottom-6 right-6 z-[90] hidden flex-col-reverse items-end gap-3 lg:flex">
                   <button
@@ -10186,6 +10524,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                 <div
                   key={row.id}
                   ref={idx === lastEmailIdx ? lastEmailRef : null}
+                  data-interaction-id={String(row.id)}
                   className="relative pl-0 pr-0 sm:pl-20 sm:pr-0 md:pl-24 cursor-pointer group"
                   data-interaction-flag-key={flagTarget ? encodeURIComponent(conversationFlagKey(flagTarget)) : undefined}
                   onClick={() => handleInteractionClick(row, idx)}
@@ -10511,7 +10850,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                           {row.content && (
                             <TruncatedContent
                               content={(() => {
-                                if (row.kind === 'email') {
+                                if (row.kind === 'email' || row.kind === 'email_manual') {
                                   const raw =
                                     row.renderedContent ||
                                     row.renderedContentFallback ||
@@ -10653,18 +10992,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               )}
 
             {hasMoreInteractions && (
-              <div className="flex justify-center pt-4">
-                <button
-                  type="button"
-                  className="btn btn-outline btn-primary"
-                  onClick={() =>
-                    setVisibleInteractionsCount(prev =>
-                      Math.min(prev + INITIAL_VISIBLE_INTERACTIONS, sortedInteractions.length)
-                    )
-                  }
-                >
-                  More ({sortedInteractions.length - visibleInteractionsCount})
-                </button>
+              <div
+                ref={loadMoreSentinelRef}
+                className="flex justify-center py-6 text-sm text-slate-400"
+                aria-hidden
+              >
+                Loading more…
               </div>
             )}
               </div>
@@ -11967,6 +12300,75 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         </InteractionsEmailModal>,
         document.body
       )}
+      {emailImportQueue.length > 0 && createPortal(
+        <div className="fixed inset-0 z-[1100] flex items-center justify-center p-4">
+          <div
+            className="absolute inset-0 bg-black/40"
+            onClick={() => {
+              if (!savingEmailImport) setEmailImportQueue([]);
+            }}
+          />
+          <div
+            className="relative z-10 w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="email-import-date-title"
+          >
+            <h3 id="email-import-date-title" className="text-xl font-bold text-gray-900">
+              When was this email?
+            </h3>
+            <p className="mt-1 text-sm text-gray-500">
+              {emailImportQueue.length > 1
+                ? `Email 1 of ${emailImportQueue.length}. `
+                : ''}
+              {emailImportQueue[0]?.fields.subject || emailImportQueue[0]?.fileName}
+            </p>
+            <p className="mt-2 text-sm text-gray-700">
+              {emailImportQueue[0]?.fields.direction === 'out' ? 'Sent by us' : 'Received from client'}
+              {emailImportQueue[0]?.fields.toLine ? ` · To ${emailImportQueue[0].fields.toLine}` : ''}
+            </p>
+            <div className="mt-5 grid grid-cols-2 gap-3">
+              <label className="block text-sm font-semibold text-gray-800">
+                Date
+                <input
+                  type="date"
+                  className="input input-bordered mt-1 w-full"
+                  value={emailImportDate}
+                  onChange={(event) => setEmailImportDate(event.target.value)}
+                />
+              </label>
+              <label className="block text-sm font-semibold text-gray-800">
+                Time
+                <input
+                  type="time"
+                  className="input input-bordered mt-1 w-full"
+                  value={emailImportTime}
+                  onChange={(event) => setEmailImportTime(event.target.value)}
+                />
+              </label>
+            </div>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={savingEmailImport}
+                onClick={() => setEmailImportQueue([])}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={savingEmailImport || !emailImportDate || !emailImportTime}
+                onClick={() => void confirmEmailImportDate()}
+              >
+                {savingEmailImport ? 'Saving…' : 'Add to timeline'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
       {contactDrawerOpen && createPortal(
         <div className="fixed inset-0 z-[999] flex">
           {/* Overlay */}
@@ -11980,6 +12382,30 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               </button>
             </div>
             <div className="flex flex-col gap-4 flex-1 overflow-y-auto min-h-0 px-8">
+              <div>
+                <input
+                  ref={emailFileInputRef}
+                  type="file"
+                  accept=".eml,.msg,message/rfc822"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => {
+                    const picked = Array.from(event.target.files || []);
+                    if (picked.length > 0) void importEmailFiles(picked);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-outline btn-primary w-full"
+                  disabled={importingEmailFile}
+                  onClick={() => emailFileInputRef.current?.click()}
+                >
+                  {importingEmailFile ? 'Reading email…' : 'Upload email file'}
+                </button>
+                <p className="mt-2 text-xs text-gray-500">
+                  Outlook .msg or .eml. After it loads, choose the date and time for the timeline. You can also drop the file anywhere on this tab.
+                </p>
+              </div>
               <div>
                 <label className="block font-semibold mb-1">Direction</label>
                 <select

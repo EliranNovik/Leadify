@@ -259,6 +259,36 @@ function snapshotInboundRequest(req, extra = {}) {
   }
 }
 
+/** facts/desc may arrive as text or as a nested object. Info tab stores plain text on leads.facts. */
+function coerceFactsText(value) {
+  if (value == null) return null;
+  if (typeof value === 'string') {
+    return value.trim() === '' ? null : value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    const json = JSON.stringify(value);
+    return json && json !== '{}' && json !== '[]' ? json : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One column group per request so a missing newer column cannot roll back facts. */
+async function updateCreatedLeadFields(leadId, fields, label) {
+  if (!leadId || !fields || Object.keys(fields).length === 0) return;
+  try {
+    const { error } = await supabase.from('leads').update(fields).eq('id', leadId);
+    if (error) {
+      console.error(`Error updating lead (${label}):`, error);
+      return;
+    }
+    console.log(`✅ ${label} saved`);
+  } catch (err) {
+    console.error(`Error updating lead (${label}):`, err);
+  }
+}
+
 /**
  * Look up language_id from misc_language table
  * Handles full text (e.g., "Hebrew", "English"), ISO codes (e.g., "HE", "EN"), and Hebrew text (e.g., "עברית")
@@ -594,8 +624,9 @@ const webhookController = {
       const sourceCodeValue = bodyData?.source_code || bodyData?.lead_source;
       const parsedSourceCode = parseIntegerSourceCode(sourceCodeValue);
       
-      // Accept both 'facts' and 'desc' as aliases - prioritize desc if present
-      const factsValue = (bodyData?.desc || bodyData?.facts) || null;
+      // Accept both 'facts' and 'desc' as aliases - prioritize desc if present.
+      // Coerce first: a non-string value has no .match and used to abort the whole create.
+      const factsValue = coerceFactsText(bodyData?.desc) || coerceFactsText(bodyData?.facts) || null;
       
       // Extract country ISO code - check top-level fields first, then parse from facts field
       let countryIsoCode = (bodyData?.country || bodyData?.ISO) || null;
@@ -1018,29 +1049,25 @@ const webhookController = {
       const createdLead = newLead[0];
       console.log('✅ Lead created successfully:', createdLead);
 
-      // Post-insert updates: facts, utm_params, and the raw inbound request.
-      // RPC create_lead_with_source_validation does not set these; trg_auto_create_main_contact runs only on INSERT, so contact is already created.
-      const postInsertUpdates = {
-        inbound_request_body: snapshotInboundRequest(req),
-      };
-      if (formData.facts) postInsertUpdates.facts = formData.facts;
-      if (utmParams) postInsertUpdates.utm_params = utmParams; // requires sql/add_utm_params_to_leads.sql migration
-      try {
-        const { error: updateError } = await supabase
-          .from('leads')
-          .update(postInsertUpdates)
-          .eq('id', createdLead.id);
-
-        if (updateError) {
-          console.error('Error updating lead (facts/utm_params/inbound_request_body):', updateError);
-        } else {
-          if (formData.facts) console.log('✅ Facts updated successfully');
-          if (utmParams) console.log('✅ utm_params saved:', Object.keys(utmParams));
-          console.log('✅ inbound_request_body saved');
-        }
-      } catch (updateErr) {
-        console.error('Error updating lead (facts/utm_params/inbound_request_body):', updateErr);
-      }
+      // RPC create_lead_with_source_validation does not write facts.
+      // Save each follow-up column on its own: one missing column (inbound_request_body
+      // until sql/2026-12-13_leads_inbound_request_body.sql is applied, or utm_params)
+      // used to reject the whole update, so facts never reached the Info tab.
+      await updateCreatedLeadFields(
+        createdLead.id,
+        formData.facts ? { facts: formData.facts } : {},
+        'facts',
+      );
+      await updateCreatedLeadFields(
+        createdLead.id,
+        utmParams ? { utm_params: utmParams } : {},
+        'utm_params',
+      );
+      await updateCreatedLeadFields(
+        createdLead.id,
+        { inbound_request_body: snapshotInboundRequest(req) },
+        'inbound_request_body',
+      );
 
       res.status(201).json({ 
         success: true, 
