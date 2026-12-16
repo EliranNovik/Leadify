@@ -9,6 +9,8 @@ import { buildApiUrl } from '../lib/api';
 import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLinkify';
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
 import { WhatsAppSystemNoticeLine } from '../components/whatsapp/WhatsAppSystemNoticeLine';
+import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from '../components/whatsapp/WhatsAppBusinessLineBadge';
+import { latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
 import { fetchWhatsAppTemplates, testDatabaseAccess, refreshTemplatesFromAPI, type WhatsAppTemplate } from '../lib/whatsappTemplates';
 import WhatsAppTemplatePicker from '../components/whatsapp/WhatsAppTemplatePicker';
 import { generateTemplateParameters } from '../lib/whatsappTemplateParams';
@@ -239,9 +241,11 @@ interface WhatsAppMessage {
   template_id?: number; // Database template ID for proper matching
   profile_picture_url?: string | null; // WhatsApp profile picture URL
   voice_note?: boolean; // True if this is a voice note (not regular audio)
+  transcript?: string | null;
   contact_id?: number; // Contact ID for messages associated with a specific contact
   legacy_id?: number; // Legacy lead ID for legacy leads
   phone_number?: string | null; // Phone number for matching messages to contacts
+  business_phone_number_id?: string | null;
 }
 
 export type WhatsAppPageSelectedContact =
@@ -306,6 +310,7 @@ function findWhatsAppClientByUrlTarget(
 
 const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelectedContact, onClose }) => {
   const navigate = useNavigate();
+  const whatsAppLines = useWhatsAppBusinessLines();
   const [searchParams, setSearchParams] = useSearchParams();
   const pendingOpenFromUrlRef = useRef<{ leadId: string | null; legacyId: string | null } | null>(null);
   const urlConversationHandledRef = useRef(false);
@@ -3448,10 +3453,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       return;
     }
 
-    // Find the last message from the client (incoming message)
-    const lastIncomingMessage = messages
-      .filter(msg => msg.direction === 'in')
-      .sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime())[0];
+    // Only a reply to the company line opens the window. A reply to another number does not.
+    const lastIncomingMessage = latestIncomingOnCompanyLine(messages);
 
     if (lastIncomingMessage) {
       calculateTimeLeft(lastIncomingMessage.sent_at);
@@ -6532,8 +6535,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           )}
 
                           <div
-                            className={`flex w-full min-w-0 ${
-                              message.direction === 'out' ? 'items-end justify-end gap-4' : 'flex-row'
+                            className={`flex w-full min-w-0 items-end gap-4 ${
+                              message.direction === 'out' ? 'justify-end' : 'justify-start'
                             }${
                               arrivingSend &&
                               (message.id === arrivingSend.id ||
@@ -6542,7 +6545,20 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                 : ''
                             }`}
                           >
-                            <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'flex-1 items-start'}`}>
+                            {message.direction === 'in' && (
+                              <WhatsAppAvatar
+                                name={message.sender_name || selectedClient?.name || 'Unknown'}
+                                profilePictureUrl={message.profile_picture_url || selectedClient?.whatsapp_profile_picture_url || null}
+                                colorSeed={selectedClient?.id?.toString() || message.sender_name}
+                                size="sm"
+                              />
+                            )}
+                            <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`}>
+                              <WhatsAppBusinessLineBadge
+                                direction={message.direction}
+                                businessPhoneNumberId={message.business_phone_number_id}
+                                lines={whatsAppLines}
+                              />
 
                               {/* Image or Emoji-only messages - render outside bubble */}
                               {(message.message_type === 'image' || (message.message_type === 'text' && isEmojiOnly(message.message))) ? (
@@ -6829,21 +6845,13 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                   {(message.message_type === 'audio' || message.voice_note) && (message.media_url || message.media_id) && (
                                     <div className="mt-1 w-full min-w-[300px] sm:min-w-[380px]">
                                       <VoiceMessagePlayer
+                                        messageId={message.id}
+                                        transcript={message.transcript}
                                         audioUrl={(message.media_url || message.media_id || '').startsWith('http')
                                           ? (message.media_url || message.media_id || '')
                                           : buildApiUrl(`/api/whatsapp/media/${message.media_url || message.media_id}`)}
                                         className="w-full"
                                         variant={message.direction === 'out' ? 'outgoing' : 'incoming'}
-                                        rightAvatar={
-                                          message.direction !== 'out' ? (
-                                            <WhatsAppAvatar
-                                              name={message.sender_name || selectedClient?.name || 'Unknown'}
-                                              profilePictureUrl={null}
-                                              colorSeed={selectedClient?.id?.toString() || message.sender_name}
-                                              size="md"
-                                            />
-                                          ) : undefined
-                                        }
                                       />
                                       {message.caption && (
                                         <p

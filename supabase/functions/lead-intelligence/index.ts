@@ -10,6 +10,8 @@ Use only the stage expectations and the case file in the user message. The case 
 A later outgoing message does not automatically answer an earlier client question. A thank-you does not always need a reply.
 Do not invent deadlines, documents, employees, or conversations that are not in the case file.
 If Assigned handler is a person's name or "assigned", that role is already done. Do not recommend assigning, confirming, verifying, or recording who the handler is. Missing handler notes are a separate issue.
+If Scheduled meeting names a date, that meeting is booked. Do not say the meeting date is missing. Ignore any stage check that contradicts Scheduled meeting.
+Email, WhatsApp, calls, and manual notes are newest first. The first line of each block is the latest message. Judge the lead from that latest message. Do not describe an older email as the current conversation when a newer one is in the case file.
 Do not change the stage. Detect and recommend only.
 If the case file is too thin to judge conversations, set status to "uncertain" and say what could not be checked.
 If nothing is outstanding and the stage checks are clear, set status to "on_track" and leave missed and outstanding empty.
@@ -21,7 +23,13 @@ missed and outstanding are arrays of { "id", "title", "detail", "when", "page" }
 page is the lead tab where the employee can act: info, roles, contact, marketing, expert, meeting, price, interactions, caseHandling, or finances.
 when is a short relative time only when the case file gives one, otherwise an empty string.
 nextSteps is an array of 1 to 4 items: { "title": "short action name", "detail": "one sentence of what to do" }.
-Each title is a few words. Do not put every action into one sentence.`;
+Each title is a few words. Do not put every action into one sentence.
+You have already read the emails, WhatsApp, and notes. nextSteps are the work to do now, specific enough that you could draft the message or name the edit.
+A step must be one of these: write or send a message and say what it should say; change a contract, offer, price, or signer and say what to change; or the next real step, such as booking a meeting or requesting a document that is missing.
+Do not tell the employee to review, read, check, or search the email thread, WhatsApp, or the conversation. Do not say "see whether they replied" or "check the full thread". Decide from the case file, then recommend the resulting work.
+Good: "Reply on signing" with detail "Write Howard that the agreement is ready to sign and include the signing link."
+Good: "Correct the contract fee" with detail "Change the contract amount to the fee in the meeting summary."
+Bad: "Review the agreement thread". Bad: "Check whether the client replied."`;
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -63,6 +71,7 @@ serve(async (req) => {
       category ? `Category: ${category}` : '',
       `Current stage: ${stageName} (${String(body?.stageId ?? '')})`,
       `Assigned handler: ${String(body?.assignedHandler || 'none')}`,
+      `Scheduled meeting: ${String(body?.scheduledMeeting || 'none')}`,
       `Stage question: ${String(expectation.investigate || '')}`,
       `Stage expects: ${Array.isArray(expectation.expected) ? expectation.expected.join('; ') : ''}`,
       `Stage record checks already found: ${stageChecks.length ? JSON.stringify(stageChecks) : 'none'}`,

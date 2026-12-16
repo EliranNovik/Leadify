@@ -272,6 +272,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
     profilePhotoUrl: authProfilePhotoUrl,
     sessionRefreshNonce,
     supabaseSessionReady,
+    isAdmin,
     isSuperUser,
   } = useAuthContext();
   const { mailboxConnectPending, isModalOpen: isMailboxReconnectModalOpen, showReconnectModal } =
@@ -766,6 +767,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
       { label: 'Smart Scan', path: '/smart-scan', keywords: ['scan', 'scanner', 'documents', 'qr'] },
       { label: 'Communications', path: '/communications', keywords: ['inbox', 'messages', 'needs reply', 'unread'] },
       { label: 'WhatsApp Leads', path: '/whatsapp-leads', keywords: ['whatsapp', 'wa'] },
+      // { label: 'My WhatsApp', path: '/my-whatsapp', keywords: ['whatsapp', 'coexistence', 'business'] },
       { label: 'Email Leads', path: '/email-leads', keywords: ['email', 'mail'] },
       { label: 'Calls Ledger', path: '/calls-ledger', keywords: ['calls', 'phone'] },
       { label: 'Reports', path: '/reports' },
@@ -4553,6 +4555,20 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                       <UserIcon className="h-6 w-6 shrink-0 text-base-content/60" />
                       <span className="text-base font-medium">View profile</span>
                     </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="flex w-full items-center gap-4 border-b border-base-200 px-5 py-4 text-left transition-colors hover:bg-base-200/50 active:bg-base-200/70"
+                        onClick={() => {
+                          setShowProfileDropdown(false);
+                          navigate('/my-whatsapp');
+                        }}
+                      >
+                        <FaWhatsapp className="h-6 w-6 shrink-0 text-green-600" />
+                        <span className="text-base font-medium">My WhatsApp</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       role="menuitem"
@@ -4825,6 +4841,20 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                     <UserIcon className="w-5 h-5 text-base-content/70" />
                     View profile
                   </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="w-full flex items-center gap-2 px-4 py-2.5 text-left text-sm hover:bg-base-200 transition-colors"
+                      onClick={() => {
+                        setShowProfileDropdown(false);
+                        navigate('/my-whatsapp');
+                      }}
+                    >
+                      <FaWhatsapp className="w-5 h-5 text-green-600" />
+                      My WhatsApp
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="menuitem"

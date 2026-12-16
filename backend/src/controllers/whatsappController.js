@@ -15,6 +15,8 @@ const {
 const {
   createCrmLeadFromWhatsAppSourceCode,
 } = require('../lib/whatsappInboundSourceCode');
+const { scheduleVoiceTranscripts, transcribeVoiceMessagesById } = require('../services/whatsappVoiceTranscriptService');
+const { handleCoexistenceChange, accessTokenForPhoneNumber } = require('../services/whatsappCoexistenceService');
 
 // Initialize Supabase client
 const supabase = createClient(
@@ -793,8 +795,19 @@ const handleWebhook = async (req, res) => {
       for (const entry of body.entry || []) {
         for (const change of entry.changes || []) {
           const value = change.value || {};
+          const field = change.field;
+          const businessPhoneNumberId = value.metadata?.phone_number_id || null;
+          const wabaId = entry.id || null;
+
+          if (field === 'smb_message_echoes' || field === 'history' || field === 'smb_app_state_sync') {
+            const ok = await handleCoexistenceChange(change, wabaId, processIncomingMessage);
+            if (ok === false) persistFailed = true;
+            continue;
+          }
 
           console.log('🔍 Webhook value structure:', {
+            field: field || 'messages',
+            phoneNumberId: businessPhoneNumberId,
             hasMessages: !!value.messages,
             messagesLength: value.messages?.length,
             hasContacts: !!value.contacts,
@@ -813,7 +826,11 @@ const handleWebhook = async (req, res) => {
           }
 
           for (const message of value.messages || []) {
-            const saved = await processIncomingMessage(message, contacts);
+            const saved = await processIncomingMessage(message, contacts, {
+              businessPhoneNumberId,
+              wabaId,
+              ingestSource: 'inbound',
+            });
             if (saved === false) persistFailed = true;
           }
 
@@ -845,7 +862,7 @@ async function maybeApplyOvertimeButtonReply(phoneNumber, contextId, text) {
   }
 }
 
-const processIncomingMessage = async (message, webhookContacts = []) => {
+const processIncomingMessage = async (message, webhookContacts = [], options = {}) => {
   let inboundSaved = false;
   try {
     const {
@@ -871,7 +888,11 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
     const isSystemNotice = type === 'system' || Boolean(systemRecord);
     // Customer chats always include `from`. System notices omit it when WhatsApp
     // cannot share the phone (username, or a user-id change). Use the new id if present.
-    let phoneNumber = typeof message?.from === 'string' ? message.from.trim() : '';
+    let phoneNumber = typeof options.customerPhone === 'string' && options.customerPhone.trim()
+      ? options.customerPhone.trim()
+      : typeof message?.from === 'string'
+        ? message.from.trim()
+        : '';
     if (!phoneNumber) {
       const fallback = [systemRecord?.wa_id, systemRecord?.customer]
         .map((value) => (typeof value === 'string' ? value.trim() : ''))
@@ -1175,14 +1196,24 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
     }
 
     // Prepare base message data (without lead_id/legacy_id/contact_id - will be added per match)
+    const quietSync = options.ingestSource === 'history' || options.ingestSource === 'echo' || options.skipNotify === true;
+    if (options.direction === 'out') senderName = 'WhatsApp Business';
+    const sentAtMs = Number(timestamp) * 1000;
+    const sentAt = Number.isFinite(sentAtMs) && sentAtMs > 0
+      ? new Date(sentAtMs).toISOString()
+      : new Date().toISOString();
+
     const baseMessageData = {
       sender_name: senderName,
-      phone_number: phoneNumber, // Store the original phone number from WhatsApp
-      direction: 'in',
-      sent_at: new Date(parseInt(timestamp) * 1000).toISOString(),
+      phone_number: phoneNumber, // Store the customer phone, including echoes sent from the business app
+      direction: options.direction === 'out' ? 'out' : 'in',
+      business_phone_number_id: options.businessPhoneNumberId || null,
+      waba_id: options.wabaId || null,
+      ingest_source: options.ingestSource || 'inbound',
+      sent_at: sentAt,
       whatsapp_message_id: whatsappMessageId,
       whatsapp_status: 'delivered',
-      whatsapp_timestamp: new Date(parseInt(timestamp) * 1000).toISOString(),
+      whatsapp_timestamp: sentAt,
       message_type: type,
       message: '',
       media_url: null,
@@ -1193,7 +1224,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
       caption: null,
       profile_picture_url: profilePictureUrl || null, // Store profile picture URL from webhook
       voice_note: false, // Will be set for voice notes
-      is_read: false,
+      is_read: quietSync,
     };
 
     const isUnknownLeadMessage = matchingLeads.length === 0;
@@ -1205,7 +1236,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
       .map(ml => ml.data)
       .filter(lead => lead.phone !== phoneNumber && lead.mobile !== phoneNumber);
     
-    if (!isSystemNotice && newLeadsToUpdate.length > 0) {
+    if (!quietSync && !isSystemNotice && newLeadsToUpdate.length > 0) {
       const leadIdsToUpdate = newLeadsToUpdate.map(l => l.id);
       await supabase
         .from('leads')
@@ -1218,6 +1249,8 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
     const mediaOwnerIdentifier = matchingLeads.length > 0
       ? (matchingLeads[0].type === 'new' ? matchingLeads[0].data.id : `legacy_${matchingLeads[0].data.id}`)
       : phoneNumber;
+
+    const mediaToken = accessTokenForPhoneNumber(options.businessPhoneNumberId) || ACCESS_TOKEN;
 
     // Handle different message types
     switch (type) {
@@ -1233,7 +1266,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
         baseMessageData.media_size = image.file_size;
         baseMessageData.caption = image.caption;
         {
-          const storedFileName = await downloadAndStoreMedia(image.id, 'image', mediaOwnerIdentifier);
+          const storedFileName = await downloadAndStoreMedia(image.id, 'image', mediaOwnerIdentifier, mediaToken);
           if (storedFileName) baseMessageData.media_url = storedFileName;
         }
         break;
@@ -1246,7 +1279,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
         baseMessageData.media_mime_type = document.mime_type;
         baseMessageData.media_size = document.file_size;
         {
-          const storedFileName = await downloadAndStoreMedia(document.id, 'document', mediaOwnerIdentifier);
+          const storedFileName = await downloadAndStoreMedia(document.id, 'document', mediaOwnerIdentifier, mediaToken);
           if (storedFileName) baseMessageData.media_url = storedFileName;
         }
         break;
@@ -1266,7 +1299,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
         baseMessageData.media_size = audio.file_size;
         baseMessageData.voice_note = isVoiceNote; // Mark as voice note
         {
-          const storedFileName = await downloadAndStoreMedia(audio.id, 'audio', mediaOwnerIdentifier);
+          const storedFileName = await downloadAndStoreMedia(audio.id, 'audio', mediaOwnerIdentifier, mediaToken);
           if (storedFileName) baseMessageData.media_url = storedFileName;
         }
         break;
@@ -1279,7 +1312,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
         baseMessageData.media_size = video.file_size;
         baseMessageData.caption = video.caption;
         {
-          const storedFileName = await downloadAndStoreMedia(video.id, 'video', mediaOwnerIdentifier);
+          const storedFileName = await downloadAndStoreMedia(video.id, 'video', mediaOwnerIdentifier, mediaToken);
           if (storedFileName) baseMessageData.media_url = storedFileName;
         }
         break;
@@ -1357,7 +1390,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
           baseMessageData.media_id = stickerId;
           baseMessageData.media_url = stickerId;
           baseMessageData.media_mime_type = sticker?.mime_type || null;
-          const storedFileName = await downloadAndStoreMedia(stickerId, 'image', mediaOwnerIdentifier);
+          const storedFileName = await downloadAndStoreMedia(stickerId, 'image', mediaOwnerIdentifier, mediaToken);
           if (storedFileName) baseMessageData.media_url = storedFileName;
         } else {
           baseMessageData.message = 'Sticker';
@@ -1439,7 +1472,7 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
     // Landing pages prefill "(source code)" in the first WhatsApp message. An unknown
     // sender with a real misc_leadsource.code becomes that source, not a generic WhatsApp lead.
     // System notices must not open a new lead.
-    if (!isSystemNotice && matchingLeads.length === 0 && matchingContacts.length === 0) {
+    if (!quietSync && !isSystemNotice && matchingLeads.length === 0 && matchingContacts.length === 0) {
       const inboundText = [baseMessageData.message, baseMessageData.caption].filter(Boolean).join('\n');
       createdFromWhatsAppSourceCode = await createCrmLeadFromWhatsAppSourceCode(supabase, {
         phoneNumber,
@@ -1588,6 +1621,8 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
       return false;
     }
 
+    scheduleVoiceTranscripts(insertedRows);
+
     inboundSaved = true;
     if (insertError) {
       console.error('Inbound WhatsApp saved only partially; returning failure so Meta retries:', insertError);
@@ -1621,9 +1656,8 @@ const processIncomingMessage = async (message, webhookContacts = []) => {
         console.log(`🆕 NEW LEAD: ${senderName} (${phoneNumber}) - This will appear on WhatsApp Leads page!`);
       }
 
-      // Send push notifications (non-blocking - don't await to avoid delaying webhook response)
-      // Use setImmediate to send notifications asynchronously after the webhook response
-      setImmediate(async () => {
+      // History and phone-app echoes are already on the employee's phone. Do not notify.
+      if (!quietSync) setImmediate(async () => {
         try {
           // Check in-memory cache to prevent duplicate notifications (handles race conditions)
           // This prevents duplicate notifications for both known and unknown leads
@@ -1933,8 +1967,8 @@ const downloadMediaFromBucket = async (key) => {
 
 // Download and store media file (persist to Supabase Storage + local cache so WhatsApp's
 // temporary media IDs remain viewable long after Meta drops them).
-const downloadAndStoreMedia = async (mediaId, type, leadId) => {
-  if (!mediaId || !ACCESS_TOKEN) return null;
+const downloadAndStoreMedia = async (mediaId, type, leadId, accessToken = ACCESS_TOKEN) => {
+  if (!mediaId || !accessToken) return null;
 
   try {
     const existingPath = findStoredMediaFilePath(mediaId);
@@ -1943,13 +1977,13 @@ const downloadAndStoreMedia = async (mediaId, type, leadId) => {
     }
 
     const mediaResponse = await axios.get(`${WHATSAPP_API_URL}/${mediaId}`, {
-      headers: { Authorization: `Bearer ${ACCESS_TOKEN}` },
+      headers: { Authorization: `Bearer ${accessToken}` },
     });
 
     const mediaUrl = mediaResponse.data.url;
 
     const fileResponse = await axios.get(mediaUrl, {
-      headers: { Authorization: `Bearer ${ACCESS_TOKEN}` },
+      headers: { Authorization: `Bearer ${accessToken}` },
       responseType: 'arraybuffer',
     });
 
@@ -1983,6 +2017,7 @@ const downloadAndStoreMedia = async (mediaId, type, leadId) => {
 
 // Get file extension from MIME type
 const getFileExtension = (mimeType) => {
+  const mime = String(mimeType || '').split(';')[0].trim().toLowerCase();
   const extensions = {
     'image/jpeg': 'jpg',
     'image/png': 'png',
@@ -1994,9 +2029,13 @@ const getFileExtension = (mimeType) => {
     'audio/mpeg': 'mp3',
     'audio/ogg': 'ogg',
     'video/mp4': 'mp4',
-    'video/avi': 'avi'
+    'video/avi': 'avi',
+    'audio/opus': 'ogg',
+    'audio/webm': 'webm',
+    'audio/mp4': 'm4a',
+    'audio/aac': 'aac',
   };
-  return extensions[mimeType] || 'bin';
+  return extensions[mime] || extensions[mimeType] || 'bin';
 };
 
 // Update message status
@@ -2074,6 +2113,33 @@ function getWhatsAppLanguageVariants(lang) {
   else if (lower === 'fr') variants.push('fr_FR');
   else if (lower === 'fr_fr') variants.push('fr');
   return [...new Set(variants)];
+}
+
+/** Free text goes out on the company line. Only a customer reply to that line opens the 24-hour window. */
+async function companyLineCustomerWindowOpen(customerPhone) {
+  const variants = collectWhatsAppPhoneVariants([customerPhone]);
+  if (!variants.length || !PHONE_NUMBER_ID) return false;
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const { data, error } = await supabase
+    .from('whatsapp_messages')
+    .select('id')
+    .eq('direction', 'in')
+    .gte('sent_at', since)
+    .in('phone_number', variants)
+    .or(`business_phone_number_id.is.null,business_phone_number_id.eq.${PHONE_NUMBER_ID}`)
+    .limit(1);
+  if (error) {
+    console.warn('Company-line 24h lookup failed; Meta will decide:', error.message || error);
+    return true;
+  }
+  return Array.isArray(data) && data.length > 0;
+}
+
+function reengagementRequired(res) {
+  return res.status(400).json({
+    error: 'Message failed: More than 24 hours have passed since the customer last replied to this number. You can only send template messages after 24 hours.',
+    code: 'RE_ENGAGEMENT_REQUIRED',
+  });
 }
 
 async function postWhatsAppMessage(messagePayload) {
@@ -2310,6 +2376,9 @@ const sendMessage = async (req, res) => {
         message: 'Message sent successfully (MOCK MODE)'
       };
     } else {
+      if (!isTemplate && !(await companyLineCustomerWindowOpen(sendTo))) {
+        return reengagementRequired(res);
+      }
       console.log('📱 Sending message via REAL WhatsApp API');
       console.log('📱 Message:', message);
       console.log('📱 Phone:', phoneNumber);
@@ -2685,6 +2754,9 @@ const sendMedia = async (req, res) => {
         message: 'Media message sent successfully (MOCK MODE)'
       };
     } else {
+      if (!(await companyLineCustomerWindowOpen(sendTo))) {
+        return reengagementRequired(res);
+      }
       // Send media message using the mediaUrl (which should be the media ID from upload)
       const messagePayload = {
         messaging_product: 'whatsapp',
@@ -2746,6 +2818,8 @@ const sendMedia = async (req, res) => {
       console.error('Error saving outgoing media message:', insertResult.error);
       return respondWhatsAppSent(res, responseData, insertResult);
     }
+
+    scheduleVoiceTranscripts(insertedMedia);
 
     if (routeViaPex && insertedMedia?.[0]?.id) {
       responseData.rowId = insertedMedia[0].id;
@@ -3454,11 +3528,24 @@ const syncTemplates = async (req, res) => {
   }
 };
 
+const transcribeVoice = async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const transcripts = await transcribeVoiceMessagesById(ids);
+    res.json({ success: true, transcripts });
+  } catch (error) {
+    const status = error?.code === 'NO_OPENAI_KEY' ? 503 : 500;
+    console.error('POST /api/whatsapp/transcribe-voice failed:', error.message || error);
+    res.status(status).json({ success: false, error: error.message || 'Transcription failed', transcripts: [] });
+  }
+};
+
 module.exports = {
   verifyWebhook,
   handleWebhook,
   sendMessage,
   sendMedia,
+  transcribeVoice,
   getMessageStatus,
   getConversation,
   findLeadsByPhone,

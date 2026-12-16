@@ -3,7 +3,7 @@ import { caseSheetIdentity, fetchCaseSheetsTextForAi } from './caseSheetApi';
 import { CASE_SHEET_AI_MARKER } from './caseSheetAiText';
 import type { Lead } from './supabase';
 import { getStageName } from './stageUtils';
-import { getFrontendBaseUrl } from './api';
+import { buildApiUrl, getFrontendBaseUrl } from './api';
 import { buildPoaUrl } from './poaApi';
 import { applyContractLinkPreviewHtml } from './leadContractLink';
 import { fetchLeadContacts } from './contactHelpers';
@@ -14,6 +14,7 @@ import {
   fetchLeadEmailsForTimeline,
 } from './interactions/emailFilters';
 import { fetchLeadManualInteractionsMerged, type ManualInteractionRecord } from './leadManualInteractions';
+import { requestWhatsAppVoiceTranscripts } from './whatsappVoiceTranscript';
 
 export type LeadFollowupVerdict = 'high' | 'medium' | 'low' | 'not_worth';
 
@@ -828,48 +829,90 @@ type CaseWhatsAppRow = {
   message?: unknown;
   sent_at?: unknown;
   sender_name?: unknown;
+  message_type?: unknown;
+  voice_note?: unknown;
+  transcript?: unknown;
 };
+
+const WA_SELECT = 'id, direction, message, sent_at, sender_name, message_type, voice_note, transcript';
+const WA_SELECT_PLAIN = 'id, direction, message, sent_at, sender_name';
+
+function whatsappLineBody(row: CaseWhatsAppRow): string {
+  const transcript = String(row.transcript || '').trim();
+  if (transcript) return `Voice: ${transcript}`;
+  const voice = row.message_type === 'audio' || row.voice_note === true;
+  const message = String(row.message || '').trim();
+  if (voice && (!message || /^(voice|audio) message$/i.test(message))) return 'Voice message (no transcript yet)';
+  return message;
+}
+
+async function attachMissingVoiceTranscripts(rows: CaseWhatsAppRow[]): Promise<CaseWhatsAppRow[]> {
+  const ids = rows
+    .filter((row) => {
+      const voice = row.message_type === 'audio' || row.voice_note === true;
+      return voice && row.id != null && !String(row.transcript || '').trim();
+    })
+    .map((row) => Number(row.id))
+    .filter((id) => Number.isFinite(id))
+    .slice(0, 4);
+  if (!ids.length) return rows;
+  try {
+    const saved = await Promise.race([
+      requestWhatsAppVoiceTranscripts(ids),
+      new Promise<Array<{ id: number; transcript: string }>>((resolve) => {
+        setTimeout(() => resolve([]), 28000);
+      }),
+    ]);
+    if (!saved.length) return rows;
+    const byId = new Map(saved.map((row) => [String(row.id), row.transcript]));
+    return rows.map((row) => {
+      const transcript = byId.get(String(row.id));
+      return transcript ? { ...row, transcript } : row;
+    });
+  } catch {
+    return rows;
+  }
+}
 
 async function fetchWhatsAppForCaseFile(
   rawId: string,
   isLegacy: boolean,
   linkedLegacyId: number | null,
 ): Promise<CaseWhatsAppRow[]> {
-  const select = 'id, direction, message, sent_at, sender_name';
-  const queries: Array<PromiseLike<{ data: CaseWhatsAppRow[] | null }>> = [];
-  if (!isLegacy) {
-    queries.push(
-      supabase
-        .from('whatsapp_messages')
-        .select(select)
-        .eq('lead_id', rawId)
-        .order('sent_at', { ascending: false })
-        .limit(24),
-    );
-  }
+  const load = async (column: 'lead_id' | 'legacy_id', value: string | number) => {
+    const rich = await supabase
+      .from('whatsapp_messages')
+      .select(WA_SELECT)
+      .eq(column, value)
+      .order('sent_at', { ascending: false })
+      .limit(24);
+    if (!rich.error) return (rich.data || []) as CaseWhatsAppRow[];
+    const plain = await supabase
+      .from('whatsapp_messages')
+      .select(WA_SELECT_PLAIN)
+      .eq(column, value)
+      .order('sent_at', { ascending: false })
+      .limit(24);
+    return (plain.data || []) as CaseWhatsAppRow[];
+  };
+
+  const queries: Array<Promise<CaseWhatsAppRow[]>> = [];
+  if (!isLegacy) queries.push(load('lead_id', rawId));
   const legacyKey = isLegacy ? Number.parseInt(rawId, 10) : linkedLegacyId;
-  if (legacyKey != null && Number.isFinite(legacyKey)) {
-    queries.push(
-      supabase
-        .from('whatsapp_messages')
-        .select(select)
-        .eq('legacy_id', legacyKey)
-        .order('sent_at', { ascending: false })
-        .limit(24),
-    );
-  }
+  if (legacyKey != null && Number.isFinite(legacyKey)) queries.push(load('legacy_id', legacyKey));
   if (!queries.length) return [];
   const results = await Promise.all(queries);
   const byKey = new Map<string, CaseWhatsAppRow>();
-  for (const res of results) {
-    for (const row of res.data || []) {
+  for (const rows of results) {
+    for (const row of rows) {
       const key = String(row.id ?? `${row.sent_at}:${row.message}`);
       if (!byKey.has(key)) byKey.set(key, row);
     }
   }
-  return [...byKey.values()]
+  const newest = [...byKey.values()]
     .sort((a, b) => String(b.sent_at || '').localeCompare(String(a.sent_at || '')))
     .slice(0, 24);
+  return attachMissingVoiceTranscripts(newest);
 }
 
 async function fetchEmailsForCaseFile(
@@ -1121,7 +1164,7 @@ async function assembleLeadCaseFileFromDb(leadId: string, isLegacy: boolean): Pr
       (row) =>
         `${row.direction || '?'} ${String(row.sent_at || '').slice(0, 16)}${
           row.sender_name ? ` ${row.sender_name}` : ''
-        }: ${clipCaseText(row.message, 800)}`,
+        }: ${clipCaseText(whatsappLineBody(row), 800)}`,
     )
     .filter((line) => !line.endsWith(': '));
 

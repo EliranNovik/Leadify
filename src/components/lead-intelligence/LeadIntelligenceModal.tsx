@@ -2,12 +2,15 @@ import { XMarkIcon } from '@heroicons/react/24/outline';
 import { createPortal } from 'react-dom';
 import { findingPage } from '../../lib/leadIntelligence/findingPage';
 import { nextStepsFromText } from '../../lib/leadIntelligence/nextSteps';
-import { summaryLines } from '../../lib/leadIntelligence/summaryLines';
 import { expectationForStage } from '../../lib/leadIntelligence/stageExpectations';
+import type { StaleAgreement } from '../../lib/leadIntelligence/staleAgreement';
 import type { LeadIntelligenceInsight } from '../../lib/leadIntelligence/types';
+import StaleAgreementBanner from './StaleAgreementBanner';
+import SummaryBrief from './SummaryBrief';
 
 type Props = {
   insight: LeadIntelligenceInsight;
+  staleAgreement?: StaleAgreement | null;
   onClose: () => void;
   onRefresh: () => void;
   onDeep: () => void;
@@ -31,6 +34,7 @@ function formatWhen(iso: string | null): string {
 
 export default function LeadIntelligenceModal({
   insight,
+  staleAgreement,
   onClose,
   onRefresh,
   onDeep,
@@ -70,6 +74,7 @@ export default function LeadIntelligenceModal({
           </button>
         </div>
         <div className="space-y-6 px-5 py-6 sm:px-8">
+          {staleAgreement ? <StaleAgreementBanner days={staleAgreement.days} /> : null}
           <section className="rounded-2xl bg-slate-50 p-5 dark:bg-base-200">
             <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Current stage</p>
             <p className="mt-1 text-lg font-semibold">{insight.stageName || 'Unknown stage'}</p>
@@ -80,11 +85,7 @@ export default function LeadIntelligenceModal({
               ))}
             </ul>
           </section>
-          <div className="space-y-2">
-            {summaryLines(insight.summary).map((line) => (
-              <p key={line} className="text-base leading-7 text-slate-800 dark:text-base-content">{line}</p>
-            ))}
-          </div>
+          <SummaryBrief summary={insight.summary} surface="page" />
           <section>
             <h3 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Missed interactions</h3>
             {missed.length === 0 ? (
@@ -142,6 +143,9 @@ export default function LeadIntelligenceModal({
           </section>
           <section className="rounded-2xl border border-violet-200 bg-violet-50 p-5 dark:border-violet-900/40 dark:bg-violet-950/30">
             <p className="text-xs font-semibold uppercase tracking-wide text-violet-700">Recommended next action</p>
+            {nextStepsFromText(insight.nextAction, insight.nextSteps).length === 0 ? (
+              <p className="mt-3 text-sm text-slate-600">Check lead again. The next step will be what to write or change.</p>
+            ) : (
             <ol className="mt-3 space-y-3">
               {nextStepsFromText(insight.nextAction, insight.nextSteps).map((step, index) => (
                 <li key={`${step.title}-${index}`} className="flex gap-3">
@@ -155,6 +159,7 @@ export default function LeadIntelligenceModal({
                 </li>
               ))}
             </ol>
+            )}
             <div className="mt-4 flex flex-wrap gap-2">
               <button
                 type="button"

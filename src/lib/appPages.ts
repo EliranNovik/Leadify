@@ -28,6 +28,7 @@ export const APP_PAGES: AppPage[] = [
   { path: '/communications', label: 'Communications', keywords: ['inbox', 'messages'] },
   { path: '/whatsapp', label: 'WhatsApp', keywords: ['chat', 'messages'] },
   { path: '/whatsapp-leads', label: 'WhatsApp Leads', keywords: ['chat'] },
+  // { path: '/my-whatsapp', label: 'My WhatsApp', keywords: ['coexistence', 'business', 'employee'] },
   { path: '/email-leads', label: 'Email Leads', keywords: ['mail'] },
   { path: '/calls-ledger', label: 'Calls Ledger', keywords: ['phone', 'teams', 'cti'] },
 

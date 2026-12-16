@@ -13,9 +13,11 @@ import { findingPage } from '../../lib/leadIntelligence/findingPage';
 import { draftRequestFromInsight, queueLeadIntelligenceDraft } from '../../lib/leadIntelligence/draftRequest';
 import { nextStepsFromText } from '../../lib/leadIntelligence/nextSteps';
 import { hideSettledHandlerWork } from '../../lib/leadIntelligence/settledRoles';
-import { summaryLines } from '../../lib/leadIntelligence/summaryLines';
+import { loadStaleAgreement, type StaleAgreement } from '../../lib/leadIntelligence/staleAgreement';
 import type { LeadIntelligenceInsight } from '../../lib/leadIntelligence/types';
 import LeadIntelligenceModal from './LeadIntelligenceModal';
+import StaleAgreementBanner from './StaleAgreementBanner';
+import SummaryBrief from './SummaryBrief';
 
 type Props = {
   client: LeadStageSnapshot & { name?: string | null };
@@ -49,6 +51,7 @@ export default function LeadIntelligencePanel({ client, stageName, onOpenInterac
     }
   });
   const [hovering, setHovering] = useState(false);
+  const [staleAgreement, setStaleAgreement] = useState<StaleAgreement | null>(null);
   const expanded = dock === 'open' || hovering;
 
   const setDockMode = (next: 'open' | 'icon') => {
@@ -66,6 +69,17 @@ export default function LeadIntelligencePanel({ client, stageName, onOpenInterac
     setInsight(stageInsight(client, stageName));
     loadLeadIntelligence(client, stageName).then((saved) => {
       if (!cancelled) setInsight(saved);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client.id, client.stage, stageName]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setStaleAgreement(null);
+    loadStaleAgreement(client, stageName).then((row) => {
+      if (!cancelled) setStaleAgreement(row);
     });
     return () => {
       cancelled = true;
@@ -160,11 +174,8 @@ export default function LeadIntelligencePanel({ client, stageName, onOpenInterac
         </div>
 
         <div className="space-y-3 px-3.5 py-3">
-          <div className="space-y-2 px-1">
-            {summaryLines(insight.summary).map((line) => (
-              <p key={line} className="text-sm leading-6 text-gray-700 dark:text-[#e6e7eb]">{line}</p>
-            ))}
-          </div>
+          {staleAgreement ? <StaleAgreementBanner days={staleAgreement.days} /> : null}
+          <SummaryBrief summary={view.summary} />
 
           {onTrack ? (
             <p className="rounded-2xl bg-white px-4 py-3 text-sm font-medium text-emerald-700 dark:bg-[#1c1e22]">
@@ -223,6 +234,11 @@ export default function LeadIntelligencePanel({ client, stageName, onOpenInterac
 
           <div className="rounded-2xl bg-white px-3.5 py-3 dark:bg-[#1c1e22]">
             <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Next action</p>
+            {nextStepsFromText(view.nextAction, view.nextSteps).length === 0 ? (
+              <p className="mt-2 text-sm leading-5 text-gray-500 dark:text-[#9a9da6]">
+                Check lead again. The next step will be what to write or change.
+              </p>
+            ) : (
             <ol className="mt-2 space-y-2.5">
               {nextStepsFromText(view.nextAction, view.nextSteps).map((step, index) => (
                 <li key={`${step.title}-${index}`} className="flex gap-2.5">
@@ -236,6 +252,7 @@ export default function LeadIntelligencePanel({ client, stageName, onOpenInterac
                 </li>
               ))}
             </ol>
+            )}
             {attention ? (
               <div className="mt-3 flex flex-wrap gap-2">
                 <button
@@ -291,7 +308,9 @@ export default function LeadIntelligencePanel({ client, stageName, onOpenInterac
         ) : (
           <button
             type="button"
-            className="relative flex h-14 w-14 items-center justify-center rounded-full text-white shadow-[0_12px_30px_rgba(99,102,241,0.35)] transition hover:brightness-110"
+            className={`relative flex h-14 w-14 items-center justify-center rounded-full text-white shadow-[0_12px_30px_rgba(99,102,241,0.35)] transition hover:brightness-110 ${
+              staleAgreement ? 'ring-4 ring-red-600' : ''
+            }`}
             aria-label="Open lead intelligence"
             title="Lead Intelligence"
             style={{ background: 'linear-gradient(90deg, #6366f1 0%, #38bdf8 100%)' }}
@@ -309,6 +328,7 @@ export default function LeadIntelligencePanel({ client, stageName, onOpenInterac
       {open ? (
         <LeadIntelligenceModal
           insight={view}
+          staleAgreement={staleAgreement}
           refreshing={refreshing}
           onClose={() => setOpen(false)}
           onRefresh={() => void run(false)}

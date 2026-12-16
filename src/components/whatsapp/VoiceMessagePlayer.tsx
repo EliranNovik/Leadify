@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { PlayIcon } from '@heroicons/react/24/solid';
+import { requestWhatsAppVoiceTranscripts } from '../../lib/whatsappVoiceTranscript';
 import WhatsAppAvatar from './WhatsAppAvatar';
 
 interface VoiceMessagePlayerProps {
@@ -7,6 +8,8 @@ interface VoiceMessagePlayerProps {
   className?: string;
   variant?: 'incoming' | 'outgoing';
   rightAvatar?: React.ReactNode;
+  messageId?: number | string | null;
+  transcript?: string | null;
   /** @deprecated Pass `rightAvatar` instead */
   senderName?: string;
   /** @deprecated Pass `rightAvatar` instead */
@@ -20,6 +23,8 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   className = '',
   variant = 'incoming',
   rightAvatar,
+  messageId,
+  transcript,
   senderName = 'User',
   profilePictureUrl = null,
   showAvatar = false,
@@ -30,6 +35,25 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [hasError, setHasError] = useState(false);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const [savedTranscript, setSavedTranscript] = useState(String(transcript || '').trim());
+
+  useEffect(() => {
+    const initial = String(transcript || '').trim();
+    if (initial) {
+      setSavedTranscript(initial);
+      return;
+    }
+    const id = Number(messageId);
+    if (!Number.isFinite(id) || id <= 0) return;
+    let cancelled = false;
+    requestWhatsAppVoiceTranscripts([id]).then((rows) => {
+      const match = rows.find((row) => row.id === id);
+      if (!cancelled && match?.transcript) setSavedTranscript(match.transcript);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [messageId, transcript]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -119,8 +143,18 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
     </button>
   );
 
+  const transcriptLine = savedTranscript ? (
+    <p
+      className={`mt-1.5 whitespace-pre-wrap px-1 text-sm leading-5 ${isOutgoing ? 'text-white/90' : 'text-gray-700'}`}
+      dir="auto"
+    >
+      {savedTranscript}
+    </p>
+  ) : null;
+
   if (hasError) {
     return (
+      <div className="w-full">
       <div
         className={`flex w-full min-w-[300px] max-w-full items-center gap-2 rounded-lg bg-transparent p-2 sm:min-w-[380px] ${className}`}
       >
@@ -130,10 +164,13 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
         </div>
         {resolvedRightAvatar ? <div className="shrink-0">{resolvedRightAvatar}</div> : null}
       </div>
+      {transcriptLine}
+      </div>
     );
   }
 
   return (
+    <div className="w-full">
     <div
       className={`flex w-full min-w-[300px] max-w-full items-center gap-2 rounded-lg bg-transparent p-2 sm:min-w-[380px] ${className}`}
     >
@@ -165,6 +202,8 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
       </div>
 
       {resolvedRightAvatar ? <div className="shrink-0">{resolvedRightAvatar}</div> : null}
+    </div>
+    {transcriptLine}
     </div>
   );
 };

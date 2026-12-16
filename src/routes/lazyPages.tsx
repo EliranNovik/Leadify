@@ -24,6 +24,7 @@ export const LazyDoubleLeadsPage = lazy(() => import('../pages/DoubleLeadsPage')
 export const LazyAdminPage = lazy(() => import('../components/admin/AdminPage'));
 export const LazyTeamsPage = lazy(() => import('../pages/TeamsPage'));
 export const LazyWhatsAppPage = lazy(() => import('../pages/WhatsAppPage'));
+export const LazyWhatsAppCoexistencePage = lazy(() => import('../pages/WhatsAppCoexistencePage'));
 export const LazyWhatsAppLeadsPage = lazy(() => import('../pages/WhatsAppLeadsPage'));
 export const LazyEmailThreadLeadPage = lazy(() => import('../pages/EmailThreadLeadPage'));
 export const LazyCollectionPage = lazy(() => import('../pages/CollectionPage'));

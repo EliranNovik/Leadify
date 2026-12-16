@@ -1,5 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { FaWhatsapp } from 'react-icons/fa';
+import toast from 'react-hot-toast';
 import {
   ArrowPathIcon,
   ChatBubbleLeftRightIcon,
@@ -7,11 +9,41 @@ import {
   EnvelopeIcon,
   InboxIcon,
   MagnifyingGlassIcon,
-  UserGroupIcon,
-  UserIcon,
+  PaperAirplaneIcon,
   WrenchScrewdriverIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { useAuthContext } from '../contexts/AuthContext';
+import { buildApiUrl } from '../lib/api';
+import { isCompanyWhatsAppBusinessNumber } from '../lib/whatsappBusinessLine';
+import { readWhatsAppSendJson, whatsAppDispatchSucceeded, whatsAppSendResultToast } from '../lib/pexWhatsAppChat';
+import {
+  WHATSAPP_BUBBLE_TEXT_CLASS,
+  WHATSAPP_CHAT_BUBBLE_META_CLASS,
+  WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS,
+  WHATSAPP_CHAT_THREAD_BG_CLASS,
+  WHATSAPP_COMPOSER_FIELD_CLASS,
+  WHATSAPP_COMPOSER_SEND_BTN_CLASS,
+  WHATSAPP_COMPOSER_TEXTAREA_CLASS,
+  WHATSAPP_INCOMING_BUBBLE_CLASS,
+  WHATSAPP_OUTGOING_BUBBLE_CLASS,
+  WHATSAPP_OUTGOING_MESSAGE_GRADIENT,
+  WHATSAPP_OUTGOING_TEXT_COLOR,
+  growWhatsAppComposerTextarea,
+  whatsAppBubbleShapeClass,
+  whatsAppChatBubbleAlignClass,
+  whatsAppComposerDir,
+  whatsAppComposerMaxHeightPx,
+} from '../lib/whatsappOutgoingMessageStyle';
+import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
+import WhatsAppAiAssistant, { WhatsAppAiOpenButton } from '../components/whatsapp/WhatsAppAiAssistant';
+import { mailboxPartyLabel } from '../lib/aiAgentMailbox';
+import {
+  EmailContentWithErrorHandling,
+  emailBodyPlainTextLength,
+  ensureFormattedEmailHtml,
+  isOfficeEmail,
+} from '../components/client-tabs/interactionsEmailViewUtils';
 import {
   conversationInQueue,
   conversationMatchesChannel,
@@ -19,6 +51,7 @@ import {
   conversationMatchesSearch,
   fetchConversationThread,
   fetchInboxConversations,
+  INBOX_DATA_REVISION,
   inboxLoadErrorMessage,
   invalidateInboxCache,
   formatInboxWait,
@@ -68,8 +101,170 @@ function formatWhen(value: string): string {
   return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
+function formatEmailWhen(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function emailSubjectLine(subject?: string | null): string {
+  let text = String(subject || '').trim();
+  if (!text) return '(no subject)';
+  for (let i = 0; i < 8; i += 1) {
+    const next = text.replace(/^(re|fw|fwd|aw|sv|vs|antw)\s*:\s*/i, '').trim();
+    if (next === text) break;
+    text = next;
+  }
+  return text || '(no subject)';
+}
+
+function initialsFromName(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0][0] || ''}${parts[parts.length - 1][0] || ''}`.toUpperCase();
+  return (parts[0] || '?').slice(0, 2).toUpperCase();
+}
+
+function EmailThreadPane({ items, clientName }: { items: InboxThreadItem[]; clientName: string }) {
+  if (items.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-slate-300 bg-white/70 px-4 py-10 text-center text-sm text-slate-500">
+        No emails in this conversation.
+      </div>
+    );
+  }
+  const newestFirst = [...items].sort((a, b) => new Date(b.sentAt).getTime() - new Date(a.sentAt).getTime());
+  const latest = newestFirst[0];
+  const participants = Array.from(
+    new Set(
+      items
+        .map((item) => (item.direction === 'out' ? item.sender : clientName || item.sender))
+        .map((name) => String(name || '').trim())
+        .filter(Boolean),
+    ),
+  );
+  return (
+    <div className="mx-auto flex w-full max-w-4xl flex-col gap-3">
+      <div className="px-0.5">
+        <h2 className="text-base font-bold leading-snug text-slate-900 md:text-lg" dir="auto">
+          {emailSubjectLine(latest?.subject)}
+        </h2>
+        <div className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs text-slate-500">
+          <span className="shrink-0 font-semibold text-slate-600">Participants:</span>
+          <span className="min-w-0 font-medium text-slate-700" dir="auto">
+            {participants.join(', ') || '—'}
+          </span>
+        </div>
+      </div>
+      {newestFirst.map((item) => (
+        <InboxEmailCard key={item.id} item={item} clientName={clientName} />
+      ))}
+    </div>
+  );
+}
+
+function InboxEmailCard({ item, clientName }: { item: InboxThreadItem; clientName: string }) {
+  const outgoing = item.direction === 'out' || isOfficeEmail(item.fromEmail);
+  const senderLabel = String(item.sender || '').trim();
+  const personName = outgoing
+    ? (senderLabel && senderLabel.toLowerCase() !== clientName.trim().toLowerCase()
+        ? senderLabel
+        : mailboxPartyLabel(item.fromEmail, senderLabel || 'Team'))
+    : clientName || senderLabel || 'Client';
+  const from = item.fromEmail || '';
+  const recipients = String(item.toEmail || '')
+    .split(/[,;]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const raw = item.html || item.content;
+  const html = emailBodyPlainTextLength(raw) > 0 ? ensureFormattedEmailHtml(raw) : '';
+
+  return (
+    <article className="rounded-xl border border-slate-200/80 bg-white px-3 py-4 shadow-sm md:px-5 md:py-5">
+      <div className="mb-3">
+        <div className="flex items-center gap-2.5">
+          <div
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[0.7rem] font-bold uppercase tracking-wide text-white shadow-sm ring-2 ring-white/90 ${
+              outgoing ? 'bg-[#4218CC]' : 'bg-emerald-500'
+            }`}
+            aria-hidden
+          >
+            {initialsFromName(personName)}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="min-w-0 truncate text-sm font-semibold text-gray-900" dir="auto">
+                {personName}
+              </span>
+              <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                <span
+                  className={`inline-flex shrink-0 items-center justify-center ${
+                    outgoing ? 'text-blue-600' : 'text-emerald-600'
+                  }`}
+                  title={outgoing ? 'Sent' : 'Inbox'}
+                  aria-label={outgoing ? 'Sent' : 'Inbox'}
+                >
+                  {outgoing ? <PaperAirplaneIcon className="h-5 w-5" /> : <InboxIcon className="h-5 w-5" />}
+                </span>
+                <span className="rounded-full bg-slate-50 px-2.5 py-1 text-xs font-semibold tabular-nums text-slate-600">
+                  {formatEmailWhen(item.sentAt)}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="mt-2 flex w-full min-w-0 flex-wrap items-center gap-1.5">
+          {from ? (
+            <span
+              className="inline-flex min-w-0 items-center gap-1 rounded-full bg-slate-50 px-2.5 py-1 text-[11px] text-slate-600"
+              dir="ltr"
+              title={from}
+            >
+              <span className="shrink-0 font-semibold text-slate-500">From</span>
+              <a href={`mailto:${from}`} className="min-w-0 truncate text-blue-600 underline underline-offset-2 hover:text-blue-800">
+                {mailboxPartyLabel(from, from)}
+              </a>
+            </span>
+          ) : null}
+          {recipients.length > 0 ? (
+            <span className="inline-flex min-w-0 items-center gap-1 rounded-full bg-slate-50 px-2.5 py-1 text-[11px] text-slate-600" dir="ltr">
+              <span className="shrink-0 font-semibold text-slate-500">To</span>
+              <span className="min-w-0 truncate">
+                {recipients.map((recipient, idx) => (
+                  <span key={`${recipient}-${idx}`}>
+                    <a href={`mailto:${recipient}`} className="text-blue-600 underline underline-offset-2 hover:text-blue-800">
+                      {mailboxPartyLabel(recipient, recipient)}
+                    </a>
+                    {idx < recipients.length - 1 ? ', ' : ''}
+                  </span>
+                ))}
+              </span>
+            </span>
+          ) : null}
+        </div>
+      </div>
+      {html ? (
+        <div className="mt-4">
+          <EmailContentWithErrorHandling html={html} emailId={item.id} />
+        </div>
+      ) : (
+        <p className="mt-4 whitespace-pre-wrap break-words text-sm text-gray-700" dir="auto">
+          {item.content}
+        </p>
+      )}
+    </article>
+  );
+}
+
 const CommunicationsInboxPage: React.FC = () => {
   const navigate = useNavigate();
+  const { userFullName } = useAuthContext();
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const threadScrollRef = useRef<HTMLDivElement>(null);
   const [conversations, setConversations] = useState<InboxConversation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -82,6 +277,9 @@ const CommunicationsInboxPage: React.FC = () => {
   const [threadLoading, setThreadLoading] = useState(false);
   const [markingRead, setMarkingRead] = useState(false);
   const [showReworkModal, setShowReworkModal] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
 
   useEffect(() => {
     if (!showReworkModal) return;
@@ -95,6 +293,7 @@ const CommunicationsInboxPage: React.FC = () => {
   const loadInbox = useCallback(async () => {
     setLoading(true);
     setError(null);
+    invalidateInboxCache();
     try {
       const rows = await fetchInboxConversations();
       setConversations(rows);
@@ -108,7 +307,7 @@ const CommunicationsInboxPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [INBOX_DATA_REVISION]);
 
   useEffect(() => {
     void loadInbox();
@@ -168,7 +367,101 @@ const CommunicationsInboxPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
+  }, [selected?.key, INBOX_DATA_REVISION]);
+
+  useEffect(() => {
+    setDraft('');
+    setAiOpen(false);
   }, [selected?.key]);
+
+  useLayoutEffect(() => {
+    if (threadLoading) return;
+    const pane = threadScrollRef.current;
+    if (!pane) return;
+    const pinToLatest = () => {
+      pane.scrollTop = selected?.lastChannel === 'email' ? 0 : pane.scrollHeight;
+    };
+    pinToLatest();
+    const frame = requestAnimationFrame(pinToLatest);
+    return () => cancelAnimationFrame(frame);
+  }, [threadLoading, thread, selected?.key, selected?.lastChannel]);
+
+  const whatsAppWindowClosed = useMemo(() => {
+    const lastInbound = [...thread].reverse().find((item) =>
+      item.channel === 'whatsapp'
+      && item.direction === 'in'
+      && isCompanyWhatsAppBusinessNumber(item.businessPhoneNumberId),
+    );
+    if (!lastInbound) return true;
+    return Date.now() - new Date(lastInbound.sentAt).getTime() > 24 * 60 * 60 * 1000;
+  }, [thread]);
+
+  const canSendWhatsApp = Boolean(selected?.phone);
+
+  const handleSendWhatsApp = async () => {
+    if (!selected || !draft.trim() || sending) return;
+    if (!selected.phone) {
+      toast.error('This contact has no phone number.');
+      return;
+    }
+    if (whatsAppWindowClosed) {
+      toast.error('The 24-hour window is closed on the company number. Use a template from the lead.');
+      return;
+    }
+    const leadId = selected.leadType === 'legacy'
+      ? `legacy_${selected.legacyLeadId}`
+      : selected.newLeadId;
+    if (!leadId) {
+      toast.error('This conversation is not linked to a lead.');
+      return;
+    }
+    const text = draft.trim();
+    setSending(true);
+    try {
+      const response = await fetch(buildApiUrl('/api/whatsapp/send-message'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          leadId,
+          phoneNumber: selected.phone,
+          message: text,
+          sender_name: userFullName || 'You',
+        }),
+      });
+      const result = await readWhatsAppSendJson(response);
+      if (!whatsAppDispatchSucceeded(response.ok, result)) {
+        throw new Error(result.error || 'Failed to send message');
+      }
+      setDraft('');
+      setThread((prev) => [
+        ...prev,
+        {
+          id: `whatsapp-local-${Date.now()}`,
+          channel: 'whatsapp',
+          direction: 'out',
+          sentAt: new Date().toISOString(),
+          sender: userFullName || 'You',
+          content: text,
+          isRead: true,
+        },
+      ]);
+      setConversations((prev) =>
+        prev.map((row) =>
+          row.key === selected.key
+            ? { ...row, lastSnippet: text, lastChannel: 'whatsapp', lastAt: new Date().toISOString(), lastDirection: 'out', needsReply: false, state: 'waiting' }
+            : row,
+        ),
+      );
+      toast.success(whatsAppSendResultToast(result));
+      if (composerRef.current) {
+        growWhatsAppComposerTextarea(composerRef.current, { minPx: 40, maxPx: whatsAppComposerMaxHeightPx(null) });
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to send message');
+    } finally {
+      setSending(false);
+    }
+  };
 
   const handleMarkRead = async () => {
     if (!selected) return;
@@ -207,7 +500,7 @@ const CommunicationsInboxPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-gray-100 p-4 md:p-6">
+    <div className={`flex h-[calc(100dvh-3.5rem)] flex-col overflow-hidden bg-gray-100 p-4 md:p-6 ${aiOpen ? 'md:pr-[28rem]' : ''}`}>
       <div className="mb-5 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-3 text-gray-900">
@@ -223,22 +516,21 @@ const CommunicationsInboxPage: React.FC = () => {
                 Under construction
               </button>
             </div>
-            <div className="flex rounded-xl bg-gray-200 p-1">
+            <div className="flex rounded-full bg-gray-200 p-0.5">
               {CONTACT_SCOPES.map((item) => (
                 <button
                   key={item.id}
                   type="button"
-                  className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold ${
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
                     contactScope === item.id
                       ? 'bg-white text-gray-900 shadow-sm'
                       : 'text-gray-600 hover:text-gray-900'
                   }`}
                   onClick={() => setContactScope(item.id)}
                 >
-                  {item.id === 'all' ? <UserGroupIcon className="h-6 w-6" /> : <UserIcon className="h-6 w-6" />}
                   {item.label}
                   <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] ${
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] ${
                       contactScope === item.id ? 'bg-gray-100 text-gray-700' : 'text-gray-500'
                     }`}
                   >
@@ -330,19 +622,19 @@ const CommunicationsInboxPage: React.FC = () => {
         <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       ) : null}
 
-      <div className="grid min-h-[70vh] grid-cols-1 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm lg:grid-cols-[minmax(20rem,26rem)_minmax(0,1fr)]">
-        <div className="border-b border-gray-100 lg:border-b-0 lg:border-r">
+      <div className="flex min-h-0 flex-1 flex-col gap-4 lg:flex-row">
+        <div className="flex max-h-[38vh] w-full shrink-0 flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm lg:max-h-none lg:w-96 lg:max-w-none">
           <div className="border-b border-gray-100 px-4 py-3 text-xs font-semibold uppercase tracking-wide text-gray-500">
             Conversations
           </div>
-          <div className="max-h-[70vh] overflow-y-auto">
+          <div className="min-h-0 flex-1 overflow-y-auto">
             {loading ? (
               <div className="flex justify-center py-16">
                 <span className="loading loading-spinner loading-md text-primary" />
               </div>
             ) : visible.length === 0 ? (
               <div className="px-6 py-16 text-center text-sm text-gray-500">
-                No conversations in this view. Switch to All contacts, or open WhatsApp if you expect threads there.
+                No conversations in this view. Switch to All, or choose another channel.
               </div>
             ) : (
               visible.map((row) => {
@@ -398,48 +690,85 @@ const CommunicationsInboxPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex min-h-[70vh] flex-col">
+        <div className={`flex min-h-0 min-w-0 flex-1 justify-center rounded-2xl ${selected?.lastChannel === 'email' ? 'bg-slate-100' : WHATSAPP_CHAT_THREAD_BG_CLASS}`}>
           {!selected ? (
             <div className="flex flex-1 items-center justify-center text-sm text-gray-500">
               Select a conversation
             </div>
-          ) : (
-            <>
-              <div className="border-b border-gray-100 px-5 py-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-xl font-bold text-gray-900">{selected.leadName}</h2>
-                    <div className="mt-1 flex flex-wrap gap-2 text-xs text-gray-500">
-                      {selected.leadNumber ? <span>#{selected.leadNumber}</span> : null}
-                      {selected.category ? <span className="rounded-full bg-gray-100 px-2 py-0.5">{selected.category}</span> : null}
-                      {selected.stage ? <span className="rounded-full bg-gray-100 px-2 py-0.5">{selected.stage}</span> : null}
+          ) : selected.lastChannel === 'email' ? (
+            <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-slate-200 bg-slate-100 shadow-sm">
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <EnvelopeIcon className="h-5 w-5 shrink-0 text-slate-500" />
+                  <div className="min-w-0 leading-tight">
+                    <div className="truncate text-sm font-semibold text-gray-900">{selected.leadName}</div>
+                    <div className="truncate text-xs text-gray-500">
+                      {[selected.leadNumber ? `#${selected.leadNumber}` : '', selected.email || ''].filter(Boolean).join(' · ')}
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => void handleMarkRead()}
-                      disabled={markingRead || selected.unreadCount === 0}
-                    >
-                      <CheckIcon className="h-4 w-4" />
-                      Mark read
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={openLead}>
-                      Open lead
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={openWhatsApp}>
-                      <ChatBubbleLeftRightIcon className="h-4 w-4" />
-                      WhatsApp
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={openEmail}>
-                      <EnvelopeIcon className="h-4 w-4" />
-                      Email
-                    </button>
-                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => void handleMarkRead()}
+                    disabled={markingRead || selected.unreadCount === 0}
+                  >
+                    <CheckIcon className="h-4 w-4" />
+                    Read
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={openLead}>
+                    Open lead
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={openEmail}>
+                    <EnvelopeIcon className="h-4 w-4" />
+                  </button>
                 </div>
               </div>
-              <div className="flex-1 overflow-y-auto px-5 py-4">
+              <div ref={threadScrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-slate-100 px-3 py-4 md:px-5">
+                {threadLoading ? (
+                  <div className="flex justify-center py-16">
+                    <span className="loading loading-spinner loading-md text-primary" />
+                  </div>
+                ) : (
+                  <EmailThreadPane items={thread.filter((item) => item.channel === 'email')} clientName={selected.leadName} />
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="wa-chat-sheet flex h-full w-full flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-gray-100 bg-white/80 px-3 py-2 backdrop-blur">
+                <div className="flex min-w-0 items-center gap-2">
+                  <FaWhatsapp className="h-5 w-5 shrink-0 text-green-600" />
+                  <div className="min-w-0 leading-tight">
+                    <div className="truncate text-sm font-semibold text-gray-900">{selected.leadName}</div>
+                    <div className="truncate text-xs text-gray-500">
+                      {[selected.leadNumber ? `#${selected.leadNumber}` : '', selected.phone || ''].filter(Boolean).join(' · ')}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => void handleMarkRead()}
+                    disabled={markingRead || selected.unreadCount === 0}
+                  >
+                    <CheckIcon className="h-4 w-4" />
+                    Read
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={openLead}>
+                    Open lead
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={openWhatsApp}>
+                    <ChatBubbleLeftRightIcon className="h-4 w-4" />
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={openEmail}>
+                    <EnvelopeIcon className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+              <div ref={threadScrollRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-white px-4 py-4">
                 {threadLoading ? (
                   <div className="flex justify-center py-16">
                     <span className="loading loading-spinner loading-md text-primary" />
@@ -447,46 +776,112 @@ const CommunicationsInboxPage: React.FC = () => {
                 ) : thread.length === 0 ? (
                   <div className="py-16 text-center text-sm text-gray-500">No messages in this conversation.</div>
                 ) : (
-                  <div className="space-y-3">
-                    {thread.map((item) => {
-                      const rtl = hasHebrew(item.content);
-                      return (
-                      <div
-                        key={item.id}
-                        className={`max-w-2xl rounded-2xl px-4 py-3 ${
-                          item.direction === 'in' ? 'bg-gray-50 text-gray-800' : 'ml-auto bg-indigo-50 text-gray-800'
-                        }`}
-                      >
-                        <div className="mb-1 flex items-center justify-between gap-3 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-                          <span>
-                            {item.channel === 'email' ? 'Email' : 'WhatsApp'} • {item.sender}
-                          </span>
-                          <span>{formatWhen(item.sentAt)}</span>
-                        </div>
-                        <p
-                          className="whitespace-pre-wrap break-words text-sm leading-relaxed"
-                          dir={rtl ? 'rtl' : 'ltr'}
-                          style={{ textAlign: rtl ? 'right' : 'left' }}
+                  thread.filter((item) => item.channel === 'whatsapp').map((item) => {
+                    const mine = item.direction === 'out';
+                    return (
+                      <div key={item.id} className={`flex w-full items-end gap-3 ${mine ? 'justify-end' : 'justify-start'}`}>
+                        {!mine && (
+                          <WhatsAppAvatar name={selected.leadName} colorSeed={selected.key} size="sm" />
+                        )}
+                        <div
+                          className={`${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(mine ? 'out' : 'in')} ${whatsAppBubbleShapeClass(mine ? 'out' : 'in')} ${
+                            mine ? WHATSAPP_OUTGOING_BUBBLE_CLASS : WHATSAPP_INCOMING_BUBBLE_CLASS
+                          }`}
+                          style={mine ? { background: WHATSAPP_OUTGOING_MESSAGE_GRADIENT } : undefined}
                         >
-                          {item.content}
-                        </p>
+                          <p
+                            className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-[17px] leading-snug`}
+                            dir={whatsAppComposerDir(item.content)}
+                            style={{ color: mine ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined }}
+                          >
+                            {item.content}
+                          </p>
+                          <div className={WHATSAPP_CHAT_BUBBLE_META_CLASS}>
+                            <span>{formatWhen(item.sentAt)}</span>
+                          </div>
+                        </div>
+                        {mine && (
+                          <WhatsAppAvatar name={item.sender || userFullName || 'You'} colorSeed={item.sender || 'staff'} size="sm" />
+                        )}
                       </div>
-                      );
-                    })}
-                  </div>
+                    );
+                  })
                 )}
               </div>
-              <div className="border-t border-gray-100 px-5 py-3 text-xs text-gray-500">
-                Reply in{' '}
-                <Link className="font-semibold text-indigo-600 no-underline" to={`/whatsapp?tab=${contactScope === 'mine' ? 'my' : 'all'}${selected.newLeadId ? `&leadId=${encodeURIComponent(selected.newLeadId)}` : ''}${selected.legacyLeadId != null ? `&legacyId=${selected.legacyLeadId}` : ''}`}>
-                  WhatsApp
-                </Link>{' '}
-                or the lead interactions tab.
-              </div>
-            </>
+              {canSendWhatsApp ? (
+                <form
+                  className="wa-composer-dock shrink-0 bg-white px-4 pb-4 pt-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleSendWhatsApp();
+                  }}
+                >
+                  {whatsAppWindowClosed ? (
+                    <p className="mb-2 text-xs text-amber-800">
+                      The company number’s 24-hour window is closed. AI can still answer, and a free-text WhatsApp message cannot be sent.
+                    </p>
+                  ) : null}
+                  <div className="flex items-end gap-2">
+                    <div className={WHATSAPP_COMPOSER_FIELD_CLASS}>
+                      <textarea
+                        ref={composerRef}
+                        value={draft}
+                        rows={1}
+                        disabled={sending || whatsAppWindowClosed}
+                        placeholder={whatsAppWindowClosed ? 'Window closed' : 'Type a message...'}
+                        dir={whatsAppComposerDir(draft)}
+                        onChange={(event) => {
+                          setDraft(event.target.value);
+                          growWhatsAppComposerTextarea(event.target, { minPx: 40, maxPx: whatsAppComposerMaxHeightPx(null) });
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' && !event.shiftKey) {
+                            event.preventDefault();
+                            void handleSendWhatsApp();
+                          }
+                        }}
+                        className={WHATSAPP_COMPOSER_TEXTAREA_CLASS}
+                        style={{ minHeight: 40, maxHeight: whatsAppComposerMaxHeightPx(null) }}
+                      />
+                      <WhatsAppAiOpenButton compact onClick={() => setAiOpen(true)} disabled={!selected} />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={!draft.trim() || sending || whatsAppWindowClosed}
+                      className={`${WHATSAPP_COMPOSER_SEND_BTN_CLASS} h-10 w-10 min-h-10 min-w-10`}
+                      style={{ background: '#000000', borderColor: 'transparent' }}
+                      title="Send WhatsApp message"
+                    >
+                      {sending ? <span className="loading loading-spinner loading-sm" /> : <PaperAirplaneIcon className="h-5 w-5" />}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="shrink-0 border-t border-gray-100 px-4 py-3 text-xs text-gray-500">
+                  This conversation has no phone number, so a WhatsApp reply cannot be sent from here.
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>
+
+      <WhatsAppAiAssistant
+        isOpen={aiOpen}
+        onClose={() => setAiOpen(false)}
+        draft={draft}
+        onDraftChange={setDraft}
+        windowClosed={whatsAppWindowClosed}
+        clientName={selected?.leadName}
+        leadNumber={selected?.leadNumber}
+        leadId={selected?.leadType === 'legacy' ? String(selected.legacyLeadId || '') : selected?.newLeadId}
+        isLegacy={selected?.leadType === 'legacy'}
+        category={selected?.category}
+        messages={thread.filter((item) => item.channel === 'whatsapp').map((item) => ({
+          direction: item.direction,
+          message: item.content,
+        }))}
+      />
 
       {showReworkModal ? (
         <dialog className="modal modal-open" aria-labelledby="inbox-rework-title">

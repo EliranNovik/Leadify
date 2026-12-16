@@ -169,6 +169,14 @@ export const CRM_APP_MAP: CrmAppPlace[] = [
     section: 'Inbox',
     keywords: ['whatsapp', 'wa', 'whats app', 'chat leads'],
   },
+  // {
+  //   id: 'my-whatsapp',
+  //   title: 'My WhatsApp',
+  //   path: '/my-whatsapp',
+  //   how: 'Sidebar → My WhatsApp',
+  //   section: 'Inbox',
+  //   keywords: ['whatsapp business', 'coexistence', 'employee whatsapp', 'my chats'],
+  // },
   {
     id: 'email-leads',
     title: 'Email leads',

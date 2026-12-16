@@ -25,6 +25,21 @@ function splitClauses(text: string): string[] {
   return clauses.filter((clause) => clause.trim().length > 2);
 }
 
+const DO_WORK =
+  /\b(write|draft|send|reply|answer|update|change|amend|edit|book|schedule|reschedule|cancel|issue|prepare|collect|request|call|tell|offer|correct|sign)\b/i;
+const READ_TITLE = /^(review|check|read|look|see|confirm|verify|establish|search|scan)\b/i;
+const THREAD = /\b(e-?mail|thread|conversation|whatsapp|inbox|messages|correspondence)\b/i;
+const LOOKUP = /\b(whether|if)\b[\s\S]{0,80}\b(replied|reply|sent|answered|unanswered|remain open|was sent)\b/i;
+
+/** Reading the thread is the check's job. A next step has to be work: write, change, or do. */
+export function isResearchStep(step: LeadIntelligenceStep): boolean {
+  const text = `${step.title} ${step.detail}`;
+  const reading = THREAD.test(text) || LOOKUP.test(text) || /\b(full email|agreement thread|email thread)\b/i.test(text);
+  if (!reading) return false;
+  if (DO_WORK.test(step.title)) return false;
+  return READ_TITLE.test(step.title) || !DO_WORK.test(text);
+}
+
 function stepFromText(text: string): LeadIntelligenceStep {
   const clean = tidy(text);
   const split = clean.split(/\s+[—–]\s+|\s+-\s+(?=[A-Z])/);
@@ -37,8 +52,8 @@ function stepFromText(text: string): LeadIntelligenceStep {
 export function nextStepsFromText(text: string, steps?: LeadIntelligenceStep[]): LeadIntelligenceStep[] {
   const given = (steps || [])
     .map((step) => ({ title: tidy(step.title), detail: String(step.detail || '').trim() }))
-    .filter((step) => step.title);
-  if (given.length) return given.slice(0, 6);
+    .filter((step) => step.title && !isResearchStep(step));
+  if ((steps || []).some((step) => tidy(step.title))) return given.slice(0, 6);
 
   const raw = text.trim();
   if (!raw) return [];
@@ -47,5 +62,8 @@ export function nextStepsFromText(text: string, steps?: LeadIntelligenceStep[]):
     .map((line) => line.replace(/^\d+[\).\]]\s*/, '').trim())
     .filter(Boolean);
   const clauses = lines.length > 1 ? lines : splitClauses(raw);
-  return clauses.slice(0, 6).map(stepFromText).filter((step) => step.title);
+  return clauses
+    .slice(0, 6)
+    .map(stepFromText)
+    .filter((step) => step.title && !isResearchStep(step));
 }

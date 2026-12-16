@@ -145,6 +145,12 @@ import {
   type HandlerEmailFlagTarget,
 } from '../../lib/handlerEmailFlag';
 import { fetchWhatsAppTemplates, type WhatsAppTemplate } from '../../lib/whatsappTemplates';
+import {
+  COMPANY_WHATSAPP_LINE,
+  mergeWhatsAppBusinessLines,
+  whatsAppLineForMessage,
+  type WhatsAppBusinessLine,
+} from '../../lib/whatsappBusinessLine';
 import { interactionsDevLog, interactionsDevWarn } from '../../lib/interactions/devLog';
 import {
   fileAttachmentsForUi,
@@ -3227,6 +3233,21 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   
   // WhatsApp templates state
   const [whatsAppTemplates, setWhatsAppTemplates] = useState<WhatsAppTemplate[]>([]);
+  const [whatsAppLines, setWhatsAppLines] = useState<WhatsAppBusinessLine[]>(() => mergeWhatsAppBusinessLines([]));
+
+  useEffect(() => {
+    let cancelled = false;
+    supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('phone_number_id, display_phone_number, status')
+      .then(({ data }) => {
+        if (cancelled || !data) return;
+        setWhatsAppLines(mergeWhatsAppBusinessLines(data));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   
   // Emoji picker state
   const [isEmojiPickerOpen, setIsEmojiPickerOpen] = useState(false);
@@ -4968,7 +4989,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                   let query = supabase
                     .from('whatsapp_messages')
                     .select(
-                      'id, sent_at, sender_name, direction, message, whatsapp_status, error_message, contact_id, lead_id, legacy_id, phone_number, template_id, media_url, media_id, message_type, media_filename, media_mime_type, caption, whatsapp_message_id'
+                      'id, sent_at, sender_name, direction, message, whatsapp_status, error_message, contact_id, lead_id, legacy_id, phone_number, template_id, media_url, media_id, message_type, media_filename, media_mime_type, caption, whatsapp_message_id, business_phone_number_id'
                     )
                     .limit(FETCH_BATCH_SIZE);
                   if (isLegacyLead) {
@@ -4989,7 +5010,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                       const byContact = await supabase
                         .from('whatsapp_messages')
                         .select(
-                          'id, sent_at, sender_name, direction, message, whatsapp_status, error_message, contact_id, lead_id, legacy_id, phone_number, template_id, media_url, media_id, message_type, media_filename, media_mime_type, caption, whatsapp_message_id'
+                          'id, sent_at, sender_name, direction, message, whatsapp_status, error_message, contact_id, lead_id, legacy_id, phone_number, template_id, media_url, media_id, message_type, media_filename, media_mime_type, caption, whatsapp_message_id, business_phone_number_id'
                         )
                         .in('contact_id', contactIds)
                         .limit(FETCH_BATCH_SIZE)
@@ -5088,6 +5109,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               media_mime_type: msg.media_mime_type || null,
               caption: msg.caption || null,
               whatsapp_message_id: msg.whatsapp_message_id || null,
+              business_phone_number_id: msg.business_phone_number_id || null,
             };
           }).filter((msg: any) => msg !== null),
           ),
@@ -10807,6 +10829,24 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                               onClick={(e) => e.stopPropagation()}
                             >
                               {/* Show status badge for WhatsApp and Call interactions */}
+                              {row.kind === 'whatsapp' && !row.editable && (() => {
+                                const line = whatsAppLineForMessage((row as any).business_phone_number_id, whatsAppLines);
+                                if (!line.test && line.phoneNumberId === COMPANY_WHATSAPP_LINE.phoneNumberId) return null;
+                                const received = row.direction !== 'out';
+                                return (
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium shadow-sm ${line.test ? 'bg-amber-100 text-amber-900' : 'bg-emerald-50 text-emerald-800'}`}
+                                    title={received ? `Received on ${line.display}` : `Sent from ${line.display}`}
+                                  >
+                                    {line.display}
+                                    {line.test ? (
+                                      <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
+                                        Test
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                );
+                              })()}
                               {row.kind === 'whatsapp' && row.status && (
                                 <span className={`px-3 py-1 rounded-full font-medium shadow-sm bg-base-200 text-base-content text-sm sm:text-xs ${row.status.toLowerCase().includes('not') ? 'opacity-80' : ''}`}>
                                   {row.status}

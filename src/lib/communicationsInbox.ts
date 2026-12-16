@@ -3,6 +3,7 @@ import { resolveSessionUser } from './resolveSessionUser';
 import { employeeHasAnySalesRoleOnLeadBundle } from '../utils/rolePercentageCalculator';
 import { fetchHeaderUnreadEmailsForBadge } from './headerEmailNotifications';
 import { htmlToPlainEmail } from './emailBodyHtml';
+import { isOfficeEmail } from '../components/client-tabs/interactionsEmailViewUtils';
 import { fetchContactIdsLinkedToLeads } from './whatsappPageLoadHelpers';
 
 const LOOKBACK_DAYS = 90;
@@ -12,10 +13,16 @@ const MSG_PER_CHUNK = 80;
 const QUERY_CONCURRENCY = 3;
 const THREAD_LIMIT = 80;
 const CACHE_MS = 45_000;
-const CACHE_VERSION = 6;
+const CACHE_VERSION = 9;
 const LATEST_WA_LIMIT = 500;
+const LATEST_EMAIL_LIMIT = 50;
+export const INBOX_DATA_REVISION = 11;
 const WA_SELECT =
   'id, lead_id, legacy_id, contact_id, sender_id, sender_name, message, sent_at, direction, is_read, phone_number';
+const EMAIL_LIST_SELECT =
+  'id, client_id, legacy_id, sender_name, sender_email, subject, body_preview, sent_at, direction, is_read';
+const EMAIL_INBOX_SELECT =
+  'id, client_id, legacy_id, sender_name, sender_email, subject, sent_at, direction, is_read';
 
 export type InboxChannel = 'whatsapp' | 'email';
 export type InboxQueueTab = 'all' | 'inbox' | 'needs_reply' | 'waiting' | 'unread';
@@ -67,6 +74,11 @@ export type InboxThreadItem = {
   sender: string;
   content: string;
   isRead: boolean;
+  businessPhoneNumberId?: string | null;
+  subject?: string | null;
+  fromEmail?: string | null;
+  toEmail?: string | null;
+  html?: string | null;
 };
 
 type EmailRow = {
@@ -75,6 +87,7 @@ type EmailRow = {
   legacy_id?: number | string | null;
   sender_name?: string | null;
   sender_email?: string | null;
+  recipient_list?: string | null;
   subject?: string | null;
   body_preview?: string | null;
   body_html?: string | null;
@@ -154,8 +167,11 @@ function asLegacyId(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function isInboundEmail(direction?: string | null): boolean {
-  return String(direction || '').toLowerCase() === 'incoming';
+function isInboundEmail(direction?: string | null, senderEmail?: string | null): boolean {
+  // Staff mail is sometimes stored as incoming. The office address is the same check the email window uses.
+  if (isOfficeEmail(senderEmail)) return false;
+  const value = String(direction || '').toLowerCase();
+  return value === 'incoming' || value === 'in';
 }
 
 function isInboundWhatsApp(direction?: string | null): boolean {
@@ -177,10 +193,14 @@ function emailBodyText(row: EmailRow): string {
 }
 
 function snippetFromEmail(row: EmailRow): string {
-  const subject = String(row.subject || '').trim();
-  const preview = emailBodyText(row);
-  if (subject && preview && preview !== subject) return `${subject}\n${preview}`;
-  return subject || preview || '(email)';
+  try {
+    const subject = String(row.subject || '').trim();
+    const preview = emailBodyText(row);
+    if (subject && preview && preview !== subject) return `${subject}\n${preview}`;
+    return subject || preview || '(email)';
+  } catch {
+    return String(row.subject || '').trim() || '(email)';
+  }
 }
 
 function snippetFromWhatsApp(row: WhatsAppRow): string {
@@ -288,6 +308,105 @@ async function fetchRecentByColumn<T>(
         }
         return (data || []) as T[];
       }),
+    );
+    rows.push(...pages.flat());
+  }
+  return rows;
+}
+
+async function fetchLatestEmailRows(): Promise<EmailRow[]> {
+  const run = (limit: number) =>
+    supabase
+      .from('emails')
+      .select(EMAIL_INBOX_SELECT)
+      .order('sent_at', { ascending: false })
+      .limit(limit);
+
+  const { data, error } = await run(LATEST_EMAIL_LIMIT);
+  if (!error) return (data || []) as EmailRow[];
+  if (isTimeoutError(error)) {
+    console.warn('[communicationsInbox] timeout email latest, retrying smaller page', error);
+    const retry = await run(20);
+    if (retry.error) {
+      console.warn('[communicationsInbox] timeout email latest retry', retry.error);
+      return [];
+    }
+    return (retry.data || []) as EmailRow[];
+  }
+  throw error;
+}
+
+const LEAD_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function recentWhatsAppLeadTargets(rows: WhatsAppRow[], limit: number): { clientIds: string[]; legacyIds: number[] } {
+  const sorted = [...rows].sort(
+    (a, b) => new Date(String(b.sent_at || 0)).getTime() - new Date(String(a.sent_at || 0)).getTime(),
+  );
+  const clientIds: string[] = [];
+  const legacyIds: number[] = [];
+  const seenClients = new Set<string>();
+  const seenLegacy = new Set<number>();
+  for (const row of sorted) {
+    if (clientIds.length >= limit && legacyIds.length >= limit) break;
+    const clientId = row.lead_id ? String(row.lead_id) : '';
+    if (clientId && LEAD_UUID_RE.test(clientId) && clientIds.length < limit && !seenClients.has(clientId)) {
+      seenClients.add(clientId);
+      clientIds.push(clientId);
+    }
+    const legacyId = asLegacyId(row.legacy_id);
+    if (legacyId != null && legacyIds.length < limit && !seenLegacy.has(legacyId)) {
+      seenLegacy.add(legacyId);
+      legacyIds.push(legacyId);
+    }
+  }
+  return { clientIds, legacyIds };
+}
+
+function parseEmailTimeline(data: unknown): EmailRow[] {
+  let parsed = data;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      parsed = [];
+    }
+  }
+  return Array.isArray(parsed) ? (parsed as EmailRow[]) : [];
+}
+
+/** Indexed lead timeline. Direct inbox scans time out for signed-in staff. */
+async function fetchLeadEmailTimeline(
+  clientId: string | null,
+  legacyId: number | null,
+  limit: number,
+): Promise<EmailRow[]> {
+  if (!clientId && legacyId == null) return [];
+  const { data, error } = await supabase.rpc('email_lead_timeline', {
+    p_client_id: clientId,
+    p_legacy_id: legacyId,
+    p_contact_ids: null,
+    p_sender_emails: null,
+    p_limit: limit,
+    p_lookback_days: 180,
+  });
+  if (error) {
+    console.warn('[communicationsInbox] email timeline failed', error.message || error);
+    return [];
+  }
+  return parseEmailTimeline(data);
+}
+
+async function fetchEmailsForLeads(clientIds: string[], legacyIds: number[]): Promise<EmailRow[]> {
+  const jobs: Array<{ clientId: string | null; legacyId: number | null }> = [
+    ...clientIds.map((clientId) => ({ clientId, legacyId: null })),
+    ...legacyIds.map((legacyId) => ({ clientId: null, legacyId })),
+  ];
+  const rows: EmailRow[] = [];
+  const concurrency = 4;
+  for (let i = 0; i < jobs.length; i += concurrency) {
+    const wave = jobs.slice(i, i + concurrency);
+    const pages = await Promise.all(
+      wave.map((job) => fetchLeadEmailTimeline(job.clientId, job.legacyId, 5)),
     );
     rows.push(...pages.flat());
   }
@@ -547,7 +666,7 @@ export function conversationMatchesScope(conversation: InboxConversation, scope:
 
 export function conversationMatchesChannel(conversation: InboxConversation, channel: InboxChannel | 'all'): boolean {
   if (channel === 'all') return true;
-  return conversation.channels.includes(channel);
+  return conversation.lastChannel === channel;
 }
 
 export function conversationMatchesSearch(conversation: InboxConversation, query: string): boolean {
@@ -647,6 +766,8 @@ async function loadInboxConversations(actor: InboxActor): Promise<InboxConversat
 
   const leadIds = new Set<string>();
   const legacyIds = new Set<number>();
+  const emailLeadIds = new Set<string>();
+  const emailLegacyIds = new Set<number>();
   const contactIds: number[] = [];
   for (const id of assignedNewIds) leadIds.add(id);
   for (const id of assignedLegacyIds) legacyIds.add(id);
@@ -658,27 +779,84 @@ async function loadInboxConversations(actor: InboxActor): Promise<InboxConversat
     if (Number.isFinite(contactId) && contactId > 0) contactIds.push(contactId);
   }
   for (const row of unreadEmails) {
-    if (row.client_id) leadIds.add(String(row.client_id));
+    if (row.client_id) {
+      const id = String(row.client_id);
+      leadIds.add(id);
+      emailLeadIds.add(id);
+    }
     const legacyId = asLegacyId(row.legacy_id);
-    if (legacyId != null) legacyIds.add(legacyId);
+    if (legacyId != null) {
+      legacyIds.add(legacyId);
+      emailLegacyIds.add(legacyId);
+    }
   }
 
   const contactParents = await fetchContactParentLeadIds(contactIds);
   for (const id of contactParents.newIds) leadIds.add(id);
   for (const id of contactParents.legacyIds) legacyIds.add(id);
 
-  const unreadEmailIds = unreadEmails.map((row) => row.id).filter((id) => id != null && id !== '');
-
-  const [newLeads, legacyLeads, emailsById] = await Promise.all([
-    fetchRowsByIds<any>('leads', 'id', Array.from(leadIds).slice(0, MAX_ASSIGNED_LEADS * 2), NEW_LEAD_SELECT),
-    fetchRowsByIds<any>('leads_lead', 'id', Array.from(legacyIds).slice(0, MAX_ASSIGNED_LEADS * 2), LEGACY_LEAD_SELECT),
-    fetchRowsByIds<EmailRow>(
-      'emails',
-      'id',
-      unreadEmailIds.slice(0, 80),
-      'id, client_id, legacy_id, sender_name, sender_email, subject, body_preview, sent_at, direction, is_read',
-    ),
+  const leadTargets = recentWhatsAppLeadTargets(whatsapp, 16);
+  const [latestEmails, leadEmails] = await Promise.all([
+    fetchLatestEmailRows().catch((error) => {
+      console.warn('[communicationsInbox] latest emails failed', error);
+      return [] as EmailRow[];
+    }),
+    fetchEmailsForLeads(leadTargets.clientIds, leadTargets.legacyIds).catch((error) => {
+      console.warn('[communicationsInbox] lead emails failed', error);
+      return [] as EmailRow[];
+    }),
   ]);
+  for (const row of [...latestEmails, ...leadEmails]) {
+    if (row.client_id) {
+      const id = String(row.client_id);
+      leadIds.add(id);
+      emailLeadIds.add(id);
+    }
+    const legacyId = asLegacyId(row.legacy_id);
+    if (legacyId != null) {
+      legacyIds.add(legacyId);
+      emailLegacyIds.add(legacyId);
+    }
+  }
+
+  const emailById = new Map<string, EmailRow>();
+  for (const row of [...latestEmails, ...leadEmails]) {
+    if (row?.id == null) continue;
+    emailById.set(String(row.id), row);
+  }
+  const unreadEmailIds = unreadEmails
+    .map((row) => row.id)
+    .filter((id) => id != null && id !== '' && !emailById.has(String(id)));
+
+  const prioritize = <T,>(ids: T[], first: Set<T>, limit: number): T[] => {
+    const preferred: T[] = [];
+    const rest: T[] = [];
+    for (const id of ids) {
+      if (first.has(id)) preferred.push(id);
+      else rest.push(id);
+    }
+    return [...preferred, ...rest].slice(0, limit);
+  };
+
+  const [newLeads, legacyLeads, unreadEmailRows] = await Promise.all([
+    fetchRowsByIds<any>(
+      'leads',
+      'id',
+      prioritize(Array.from(leadIds), emailLeadIds, MAX_ASSIGNED_LEADS * 2),
+      NEW_LEAD_SELECT,
+    ),
+    fetchRowsByIds<any>(
+      'leads_lead',
+      'id',
+      prioritize(Array.from(legacyIds), emailLegacyIds, MAX_ASSIGNED_LEADS * 2),
+      LEGACY_LEAD_SELECT,
+    ),
+    fetchRowsByIds<EmailRow>('emails', 'id', unreadEmailIds.slice(0, 80), EMAIL_LIST_SELECT),
+  ]);
+  for (const row of unreadEmailRows) {
+    if (row?.id == null) continue;
+    emailById.set(String(row.id), row);
+  }
   const newById = new Map<string, any>(assigned.newById);
   const legacyById = new Map<number, any>(assigned.legacyById);
   for (const lead of newLeads) {
@@ -689,7 +867,7 @@ async function loadInboxConversations(actor: InboxActor): Promise<InboxConversat
     if (id != null) legacyById.set(id, lead);
   }
 
-  const emails = emailsById;
+  const emails = Array.from(emailById.values());
 
   if (emails.length === 0 && whatsapp.length === 0) return [];
 
@@ -741,7 +919,12 @@ async function loadInboxConversations(actor: InboxActor): Promise<InboxConversat
     );
     const newLead = resolved.newLead;
     const legacyId = resolved.legacyId;
-    const newLeadId = newLead?.id != null ? String(newLead.id) : opts.newLeadId && newById.has(opts.newLeadId) ? opts.newLeadId : null;
+    const newLeadId =
+      newLead?.id != null
+        ? String(newLead.id)
+        : opts.newLeadId && (newById.has(opts.newLeadId) || opts.channel === 'email')
+          ? opts.newLeadId
+          : null;
     const key = conversationKey(newLeadId, legacyId);
     if (!key) return;
 
@@ -789,7 +972,7 @@ async function loadInboxConversations(actor: InboxActor): Promise<InboxConversat
   for (const row of emails) {
     const sentAt = row.sent_at ? String(row.sent_at) : '';
     if (!sentAt) continue;
-    const inbound = isInboundEmail(row.direction);
+    const inbound = isInboundEmail(row.direction, row.sender_email);
     touch({
       newLeadId: row.client_id ? String(row.client_id) : null,
       legacyLeadId: asLegacyId(row.legacy_id),
@@ -907,22 +1090,31 @@ export async function fetchInboxCounts(): Promise<InboxCounts> {
 
 export async function fetchConversationThread(conversation: InboxConversation): Promise<InboxThreadItem[]> {
   const items: InboxThreadItem[] = [];
-  const emailSelect = 'id, sender_name, sender_email, subject, body_preview, body_html, sent_at, direction, is_read';
-  const waSelect = 'id, sender_name, message, sent_at, direction, is_read';
+  const waSelect = 'id, sender_name, message, sent_at, direction, is_read, business_phone_number_id';
   const jobs: Array<Promise<{ channel: InboxChannel; data: any[]; error: any }>> = [];
 
-  const addEmail = (column: 'client_id' | 'legacy_id', value: string | number) => {
-    jobs.push(
-      supabase
-        .from('emails')
-        .select(emailSelect)
-        .eq(column, value)
-        .gte('sent_at', lookbackIso(180))
-        .order('sent_at', { ascending: false })
-        .limit(THREAD_LIMIT)
-        .then(({ data, error }) => ({ channel: 'email' as const, data: data || [], error })),
-    );
-  };
+  const clientId = conversation.newLeadId && LEAD_UUID_RE.test(conversation.newLeadId) ? conversation.newLeadId : null;
+  const emailRows = (
+    await Promise.all([
+      fetchLeadEmailTimeline(clientId, null, THREAD_LIMIT),
+      fetchLeadEmailTimeline(null, conversation.legacyLeadId, THREAD_LIMIT),
+    ])
+  ).flat();
+  const emailIds = Array.from(new Set(emailRows.map((row) => row.id).filter((id) => id != null && id !== ''))) as Array<string | number>;
+  const htmlById = new Map<string, string>();
+  if (emailIds.length > 0) {
+    const bodies = await fetchRowsByIds<{ id: string | number; body_html?: string | null }>(
+      'emails',
+      'id',
+      emailIds.slice(0, THREAD_LIMIT),
+      'id, body_html',
+    ).catch(() => [] as Array<{ id: string | number; body_html?: string | null }>);
+    for (const row of bodies) {
+      const html = String(row.body_html || '').trim();
+      if (html) htmlById.set(String(row.id), html);
+    }
+  }
+
   const addWhatsApp = (column: 'lead_id' | 'legacy_id', value: string | number) => {
     jobs.push(
       supabase
@@ -937,12 +1129,30 @@ export async function fetchConversationThread(conversation: InboxConversation): 
   };
 
   if (conversation.newLeadId) {
-    addEmail('client_id', conversation.newLeadId);
     addWhatsApp('lead_id', conversation.newLeadId);
   }
   if (conversation.legacyLeadId != null) {
-    addEmail('legacy_id', conversation.legacyLeadId);
     addWhatsApp('legacy_id', conversation.legacyLeadId);
+  }
+
+  for (const row of emailRows) {
+    if (!row.sent_at || row.id == null) continue;
+    const itemId = `email-${row.id}`;
+    if (items.some((item) => item.id === itemId)) continue;
+    const html = htmlById.get(String(row.id)) || String(row.body_html || row.body_preview || '').trim() || null;
+    items.push({
+      id: itemId,
+      channel: 'email',
+      direction: isInboundEmail(row.direction, row.sender_email) ? 'in' : 'out',
+      sentAt: String(row.sent_at),
+      sender: String(row.sender_name || row.sender_email || 'Email'),
+      content: emailThreadContent({ ...row, body_html: html }),
+      isRead: row.is_read === true,
+      subject: String(row.subject || '').trim() || null,
+      fromEmail: String(row.sender_email || '').trim() || null,
+      toEmail: String(row.recipient_list || '').trim() || null,
+      html,
+    });
   }
 
   const results = await Promise.all(jobs);
@@ -964,11 +1174,15 @@ export async function fetchConversationThread(conversation: InboxConversation): 
         items.push({
           id: itemId,
           channel: 'email',
-          direction: isInboundEmail(row.direction) ? 'in' : 'out',
+          direction: isInboundEmail(row.direction, row.sender_email) ? 'in' : 'out',
           sentAt: String(row.sent_at),
           sender: String(row.sender_name || row.sender_email || 'Email'),
           content: emailThreadContent(row),
           isRead: row.is_read === true,
+          subject: String(row.subject || '').trim() || null,
+          fromEmail: String(row.sender_email || '').trim() || null,
+          toEmail: String(row.recipient_list || '').trim() || null,
+          html: String(row.body_html || row.body_preview || '').trim() || null,
         });
       } else {
         items.push({
@@ -979,6 +1193,7 @@ export async function fetchConversationThread(conversation: InboxConversation): 
           sender: String(row.sender_name || 'WhatsApp'),
           content: whatsappThreadContent(row),
           isRead: row.is_read === true,
+          businessPhoneNumberId: row.business_phone_number_id || null,
         });
       }
     }

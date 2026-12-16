@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const whatsappController = require('../controllers/whatsappController');
+const coexistence = require('../services/whatsappCoexistenceService');
 
 // Import multer middleware
 const multer = require('multer');
@@ -44,6 +45,13 @@ router.get('/find-leads/:phoneNumber', whatsappController.findLeadsByPhone);
 
 // Upload media to WhatsApp
 router.post('/upload-media', upload.single('file'), whatsappController.uploadMedia);
+
+// Save a transcript on each voice message that does not have one yet.
+router.post('/transcribe-voice', whatsappController.transcribeVoice);
+
+// Connect an employee's WhatsApp Business app (coexistence). Stores the token on the server.
+router.post('/coexistence/connect', coexistence.connectNumber);
+router.get('/coexistence/mine', coexistence.listMine);
 
 // Get media from WhatsApp
 router.get('/media/:mediaId', whatsappController.getMedia);

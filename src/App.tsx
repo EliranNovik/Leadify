@@ -158,6 +158,7 @@ import {
   LazySmartScanPage,
   LazyWhatsAppLeadsPage,
   LazyWhatsAppPage,
+  LazyWhatsAppCoexistencePage,
   LazyRMQMessagesPage,
   LazyRmqAiControlPage,
 } from './routes/lazyPages';
@@ -1294,6 +1295,7 @@ const AppContentInner: React.FC = () => {
                     <Route path="/smart-scan" element={<RouteSuspense><LazySmartScanPage /></RouteSuspense>} />
                     <Route path="/communications" element={<RouteSuspense><LazyCommunicationsInboxPage /></RouteSuspense>} />
                     <Route path="/whatsapp-leads" element={<RouteSuspense><LazyWhatsAppLeadsPage /></RouteSuspense>} />
+                    <Route path="/my-whatsapp" element={<RouteSuspense><LazyWhatsAppCoexistencePage /></RouteSuspense>} />
                     <Route path="/email-leads" element={<RouteSuspense><LazyEmailThreadLeadPage /></RouteSuspense>} />
                     <Route path="/collection" element={<RouteSuspense><LazyCollectionPage /></RouteSuspense>} />
                     <Route path="/performance" element={<RouteSuspense><LazyMyPerformancePage /></RouteSuspense>} />

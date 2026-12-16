@@ -15,10 +15,10 @@ export const WHATSAPP_OUTGOING_TEXT_COLOR = 'var(--wa-bubble-out-text, #000000)'
 export const WHATSAPP_OUTGOING_VOICE_PLAYER_CLASS = 'bg-black/10';
 
 /**
- * Incoming message bubble. Carries a hook class alongside the light utilities so the dark theme can
- * give it WhatsApp's own incoming colour rather than the panel grey that plain `bg-white` maps to.
+ * Incoming message bubble. Grey in light mode so it reads on a white sheet. The hook class lets the
+ * dark theme paint WhatsApp's own incoming colour instead of the remapped panel background.
  */
-export const WHATSAPP_INCOMING_BUBBLE_CLASS = 'wa-bubble-in bg-white text-gray-900';
+export const WHATSAPP_INCOMING_BUBBLE_CLASS = 'wa-bubble-in bg-gray-100 text-gray-900';
 
 /** Links inside outgoing bubbles. */
 export const WHATSAPP_OUTGOING_LINK_COLOR = 'var(--wa-bubble-out-link, #1d4ed8)';

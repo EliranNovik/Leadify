@@ -12,6 +12,8 @@ import { useAdminRole } from '../hooks/useAdminRole';
 import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLinkify';
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
 import { WhatsAppSystemNoticeLine } from './whatsapp/WhatsAppSystemNoticeLine';
+import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from './whatsapp/WhatsAppBusinessLineBadge';
+import { latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
 import {
   fetchWhatsAppTemplates,
   type WhatsAppTemplate,
@@ -110,9 +112,11 @@ interface WhatsAppMessage {
   error_message?: string;
   profile_picture_url?: string | null; // WhatsApp profile picture URL
   voice_note?: boolean; // True if this is a voice note (not regular audio)
+  transcript?: string | null;
   template_id?: number;
   contact_id?: number | null;
   phone_number?: string | null;
+  business_phone_number_id?: string | null;
 }
 
 interface SchedulerWhatsAppModalProps {
@@ -139,6 +143,7 @@ interface SchedulerWhatsAppModalProps {
 
 const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen, onClose, client, selectedContact: propSelectedContact, onClientUpdate, hideContactSelector = false, showContactSidebar = false }) => {
   const { isSuperUser } = useAdminRole();
+  const whatsAppLines = useWhatsAppBusinessLines();
   const navigate = useNavigate();
   const whatsAppTheme = useWhatsAppTheme();
 
@@ -1435,9 +1440,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
       return;
     }
 
-    const lastIncomingMessage = messages
-      .filter(msg => msg.direction === 'in')
-      .sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime())[0];
+    const lastIncomingMessage = latestIncomingOnCompanyLine(messages);
 
     if (lastIncomingMessage) {
       calculateTimeLeft(lastIncomingMessage.sent_at);
@@ -1939,9 +1942,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
   const displayName = activeContact?.name || client?.name || 'Unknown';
   const displayPhone = activeContact?.phone || activeContact?.mobile || client?.phone || client?.mobile || '';
 
-  const lastIncomingMessage = messages
-    .filter(msg => msg.direction === 'in')
-    .sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime())[0];
+  const lastIncomingMessage = latestIncomingOnCompanyLine(messages);
   const clientLocked = lastIncomingMessage ? isClientLocked(lastIncomingMessage.sent_at) : false;
 
   return createPortal(
@@ -2149,14 +2150,26 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                     </div>
                   )}
 
-                  <div data-whatsapp-id={message.id} className={`flex w-full min-w-0 ${message.direction === 'out' ? 'items-end justify-end gap-4' : 'flex-col items-start'}${
+                  <div data-whatsapp-id={message.id} className={`flex w-full min-w-0 items-end gap-4 ${message.direction === 'out' ? 'justify-end' : 'justify-start'}${
                     arrivingSend &&
                     (message.id === arrivingSend.id ||
                       (arrivingSend.waId && message.whatsapp_message_id === arrivingSend.waId))
                       ? ' wa-send-arrive'
                       : ''
                   }`}>
-                    <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'w-full items-start'}`}>
+                    {message.direction === 'in' && (
+                      <WhatsAppAvatar
+                        name={displayName}
+                        colorSeed={activeContact?.id?.toString() || displayName}
+                        size="sm"
+                      />
+                    )}
+                    <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`}>
+                    <WhatsAppBusinessLineBadge
+                      direction={message.direction}
+                      businessPhoneNumberId={message.business_phone_number_id}
+                      lines={whatsAppLines}
+                    />
                     {/* Image or Emoji-only messages - render outside bubble */}
                     {(message.message_type === 'image' || (message.message_type === 'text' && isEmojiOnly(message.message))) ? (
                       <div className={`flex flex-col ${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(message.direction)}`}>
@@ -2286,6 +2299,8 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                         {(message.message_type === 'audio' || message.voice_note) && (message.media_url || message.media_id) && (
                           <div className="mt-2">
                             <VoiceMessagePlayer
+                              messageId={message.id}
+                              transcript={message.transcript}
                               audioUrl={(message.media_url || message.media_id || '').startsWith('http')
                                 ? (message.media_url || message.media_id || '')
                                 : buildApiUrl(`/api/whatsapp/media/${message.media_url || message.media_id}`)}
@@ -2311,7 +2326,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                                 {renderTextWithLinks(message.caption, 'outgoing')}
                               </p>
                             )}
-                            {!message.caption && message.message && (
+                            {!message.caption && message.message && !/^(voice|audio) message$/i.test(String(message.message).trim()) && (
                               <p
                                 className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-base mt-2`}
                                 dir={whatsAppComposerDir(message.message || '')}
@@ -2345,14 +2360,6 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                               </span>
                             )}
                         </div>
-                      </div>
-                    )}
-                    {message.direction === 'in' && (
-                      <div className="flex items-center gap-2 mt-1 ml-2">
-                        <WhatsAppAvatar
-                          name={displayName}
-                          size="sm"
-                        />
                       </div>
                     )}
                     </div>

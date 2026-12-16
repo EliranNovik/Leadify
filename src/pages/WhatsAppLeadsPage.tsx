@@ -20,6 +20,7 @@ import {
   sortWhatsAppMessagesBySentAt,
 } from '../lib/whatsappOptimisticMessage';
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
+import { latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
 import { WhatsAppSystemNoticeLine } from '../components/whatsapp/WhatsAppSystemNoticeLine';
 import {
   archiveWhatsAppLeadPhone,
@@ -160,6 +161,7 @@ interface WhatsAppLead {
   last_message_at: string;
   profile_picture_url?: string | null; // WhatsApp profile picture URL
   voice_note?: boolean; // True if this is a voice note (not regular audio)
+  transcript?: string | null;
 }
 
 const WHATSAPP_MEDIA_UNAVAILABLE_PLACEHOLDER =
@@ -946,29 +948,21 @@ const WhatsAppLeadsPage: React.FC = () => {
       return;
     }
 
-    // Find the last message from the client (incoming message)
-    const lastIncomingMessage = messages
-      .filter(msg => msg.direction === 'in')
-      .sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime())[0];
+    // Only a reply to the company line opens the window. A reply to another number does not.
+    const lastIncomingMessage = latestIncomingOnCompanyLine(messages);
 
-    if (lastIncomingMessage) {
+    if (lastIncomingMessage?.sent_at) {
       calculateTimeLeft(lastIncomingMessage.sent_at);
 
       // Update timer every minute
       const interval = setInterval(() => {
-        calculateTimeLeft(lastIncomingMessage.sent_at);
+        calculateTimeLeft(lastIncomingMessage.sent_at as string);
       }, 60000); // Update every minute
 
       return () => clearInterval(interval);
     } else {
-      // If no incoming messages, check the selected lead's last message time
-      calculateTimeLeft(selectedLead.last_message_at);
-
-      const interval = setInterval(() => {
-        calculateTimeLeft(selectedLead.last_message_at);
-      }, 60000);
-
-      return () => clearInterval(interval);
+      setTimeLeft('');
+      setIsLocked(true);
     }
   }, [selectedLead, messages, isPexChat]);
 
@@ -4042,6 +4036,8 @@ const WhatsAppLeadsPage: React.FC = () => {
                                 {(message.message_type === 'audio' || message.voice_note) && (message.media_url || message.media_id) && (
                                   <div className="mt-2">
                                     <VoiceMessagePlayer
+                                      messageId={message.id}
+                                      transcript={message.transcript}
                                       audioUrl={resolveWhatsAppMediaUrl(getMessageMediaRef(message)) || ''}
                                       className={message.direction === 'out' ? WHATSAPP_OUTGOING_VOICE_PLAYER_CLASS : 'bg-gray-50'}
                                       senderName={message.sender_name || 'Unknown'}
@@ -4065,7 +4061,7 @@ const WhatsAppLeadsPage: React.FC = () => {
                                         {renderTextWithLinks(message.caption, 'outgoing')}
                                       </p>
                                     )}
-                                    {!message.caption && message.message && (
+                                    {!message.caption && message.message && !/^(voice|audio) message$/i.test(message.message.trim()) && (
                                       <p
                                         className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-base mt-2`}
                                         dir={whatsAppComposerDir(message.message || '')}

@@ -3,6 +3,8 @@ import { supabase } from '../supabase';
 import { expectationForStage, stageSignalsForLead, type LeadStageSnapshot } from './stageExpectations';
 import { readSavedInsight, writeSavedInsight } from './storage';
 import { nextStepsFromText } from './nextSteps';
+import { clipCaseFileForIntelligence } from './clipCaseFile';
+import { attachScheduledMeeting, hideFalseMissingMeeting, scheduledMeetingLabel } from './leadMeetings';
 import { assignedHandlerName, hideSettledHandlerWork } from './settledRoles';
 import type { LeadIntelligenceFinding, LeadIntelligenceInsight, LeadIntelligenceStep, LeadPageId } from './types';
 
@@ -41,9 +43,7 @@ export function stageInsight(lead: LeadStageSnapshot, stageName: string): LeadIn
 }
 
 function clipCaseFile(text: string): string {
-  const clean = text.replace(/\s+\n/g, '\n').trim();
-  if (clean.length <= 14000) return clean;
-  return `${clean.slice(0, 5000)}\n\n[…middle of the case file omitted…]\n\n${clean.slice(-8000)}`;
+  return clipCaseFileForIntelligence(text);
 }
 
 function asFindings(value: unknown, prefix: string): LeadIntelligenceFinding[] {
@@ -79,10 +79,13 @@ function summaryText(value: unknown): string {
 }
 
 export async function loadLeadIntelligence(lead: LeadStageSnapshot, stageName: string): Promise<LeadIntelligenceInsight> {
-  const key = leadIntelligenceKey(lead);
+  const linked = await attachScheduledMeeting(lead);
+  const key = leadIntelligenceKey(linked);
   const saved = await readSavedInsight(key);
-  if (saved && saved.stageId === String(lead.stage ?? '') && saved.source !== 'stage') return saved;
-  return stageInsight(lead, stageName);
+  if (saved && saved.stageId === String(linked.stage ?? '') && saved.source !== 'stage') {
+    return hideFalseMissingMeeting(hideSettledHandlerWork(saved, linked), linked);
+  }
+  return stageInsight(linked, stageName);
 }
 
 export async function analyzeLeadIntelligence(params: {
@@ -91,7 +94,8 @@ export async function analyzeLeadIntelligence(params: {
   deep?: boolean;
   dismissedIds?: string[];
 }): Promise<LeadIntelligenceInsight> {
-  const { lead, stageName } = params;
+  const lead = await attachScheduledMeeting(params.lead);
+  const { stageName } = params;
   const key = leadIntelligenceKey(lead);
   const isLegacy = lead.lead_type === 'legacy' || String(lead.id ?? '').startsWith('legacy_');
   const leadId = String(lead.id ?? '').replace(/^legacy_/, '');
@@ -110,6 +114,7 @@ export async function analyzeLeadIntelligence(params: {
       stageId: lead.stage ?? null,
       stageName,
       assignedHandler: assignedHandlerName(lead),
+      scheduledMeeting: scheduledMeetingLabel(lead),
       deep: params.deep === true,
       expectation,
       stageChecks,
@@ -151,7 +156,7 @@ export async function analyzeLeadIntelligence(params: {
     model: typeof payload.model === 'string' ? payload.model : undefined,
     dismissedIds: params.dismissedIds || [],
   };
-  const settled = hideSettledHandlerWork(insight, lead);
+  const settled = hideFalseMissingMeeting(hideSettledHandlerWork(insight, lead), lead);
   await writeSavedInsight(key, settled);
   return settled;
 }
