@@ -275,6 +275,17 @@ const getLeadSidebarTitle = (lead: WhatsAppLead): string =>
   leadHasSidebarDisplayName(lead) ? (lead.sender_name || '').trim() : 'Unknown contact';
 
 const WhatsAppLeadsPage: React.FC = () => {
+  const debugWaLeadsRenderStart = performance.now();
+  // #region agent log
+  const debugWaLeadsSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugWaLeadsRenderStart);
+    if (ms > 80 && debugWaLeadsSlowLogs.current < 8) {
+      debugWaLeadsSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H13',location:'WhatsAppLeadsPage.tsx:render',message:'whatsapp leads render slow',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const { isSuperUser } = useAdminRole();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();

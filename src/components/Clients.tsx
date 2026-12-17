@@ -274,6 +274,10 @@ const CLIENTS_DEBUG = typeof window !== 'undefined' && (window as any).__CLIENTS
 // Keyed by selectedClient.id. Only resolved values are stored, so seeding them is accurate (not a guess).
 const masterChildrenCache = new Map<string, { isMasterLead: boolean; subLeads: any[] }>();
 const subLeadMasterCountCache = new Map<string, number>();
+// Last known upcoming-meeting result per lead. The page remounts on return, and the check
+// starts false, so the stage button flashed "Schedule Meeting" and then flipped back to
+// "Reschedule Meeting" even though the meeting had not changed.
+const scheduledMeetingsCache = new Map<string, { has: boolean; nextDate: string | null }>();
 
 type PaymentPlanBadgeCache = {
   hasPlan: boolean;
@@ -717,6 +721,17 @@ const Clients: React.FC<ClientsProps> = ({
   clientsAppNavOpen = false,
   onToggleClientsAppNav,
 }) => {
+  const debugClientsRenderStart = performance.now();
+  // #region agent log
+  const debugClientsSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugClientsRenderStart);
+    if (ms > 80 && debugClientsSlowLogs.current < 12) {
+      debugClientsSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H6',location:'Clients.tsx:render',message:'lead render slow',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const getClientTabMemoryKey = useCallback((client: any): string | null => {
     if (!client) return null;
     const leadType = client.lead_type || (String(client.id || '').startsWith('legacy_') ? 'legacy' : 'new');
@@ -1112,6 +1127,13 @@ const Clients: React.FC<ClientsProps> = ({
     return result;
   }, [allCategories]);
   const rawParams = useParams<{ lead_number?: string; '*'?: string }>();
+  // #region agent log
+  useEffect(() => {
+    const raw = rawParams.lead_number ?? '';
+    const kind = /^\d/.test(raw) ? 'legacy' : raw ? 'new' : 'none';
+    fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H6',location:'Clients.tsx:mount',message:'lead page mounted',data:{msSinceNav:Math.round(performance.now()),kind},timestamp:Date.now()})}).catch(()=>{});
+  }, []);
+  // #endregion
   // Decode params so encoded segments like 210456%2F2 (210456/2) are recognized
   const lead_number = (() => {
     const raw = rawParams.lead_number ?? '';
@@ -1978,6 +2000,9 @@ const Clients: React.FC<ClientsProps> = ({
     // react to real DB changes here so we don't double-sync and make the header jump on every focus.
     refreshOnFocus: false,
     onChange: () => {
+      // #region agent log
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H28',location:'Clients.tsx:realtime',message:'lead realtime change',data:{channel:selectedLeadRealtime.channelName},timestamp:Date.now()})}).catch(()=>{});
+      // #endregion
       if (selectedClient?.id) {
         void syncClientFromServer(selectedClient.id, { silent: true });
       }
@@ -2057,6 +2082,16 @@ const Clients: React.FC<ClientsProps> = ({
   const [showRescheduleDrawer, setShowRescheduleDrawer] = useState(false);
   const [hasScheduledMeetings, setHasScheduledMeetings] = useState(false);
   const [nextMeetingDate, setNextMeetingDate] = useState<string | null>(null);
+  const scheduledMeetingsResolvedKeyRef = useRef('');
+  const scheduledMeetingsKey = selectedClient?.id ? String(selectedClient.id) : '';
+  const rememberedMeetings = scheduledMeetingsKey ? scheduledMeetingsCache.get(scheduledMeetingsKey) : undefined;
+  const meetingsResolvedThisMount = scheduledMeetingsResolvedKeyRef.current === scheduledMeetingsKey && scheduledMeetingsKey !== '';
+  const hasScheduledMeetingsForUi = meetingsResolvedThisMount
+    ? hasScheduledMeetings
+    : (rememberedMeetings?.has ?? false);
+  const nextMeetingDateForUi = meetingsResolvedThisMount
+    ? nextMeetingDate
+    : (rememberedMeetings?.nextDate ?? null);
   const [rescheduleMeetings, setRescheduleMeetings] = useState<any[]>([]);
   const [rescheduleFormData, setRescheduleFormData] = useState<any>({
     date: getTomorrowDate(), // Default to tomorrow so button is enabled
@@ -3014,13 +3049,16 @@ const Clients: React.FC<ClientsProps> = ({
       const { data, error } = await query.limit(1);
       if (cancelled) return;
 
-      if (!error && data && data.length > 0) {
-        setHasScheduledMeetings(true);
-        setNextMeetingDate(data[0].meeting_date);
-      } else {
-        setHasScheduledMeetings(false);
-        setNextMeetingDate(null);
-      }
+      const meetingRows = !error && data ? data.length : 0;
+      const hasMeeting = meetingRows > 0;
+      const nextDate = hasMeeting ? data![0].meeting_date : null;
+      scheduledMeetingsCache.set(String(selectedClient.id), { has: hasMeeting, nextDate });
+      scheduledMeetingsResolvedKeyRef.current = String(selectedClient.id);
+      // #region agent log
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',runId:'post-fix',hypothesisId:'H29',location:'Clients.tsx:meetings',message:'scheduled meetings check',data:{meetingRows,queryError:Boolean(error),legacy:isLegacyLead,stage:Number(selectedClient.stage)},timestamp:Date.now()})}).catch(()=>{});
+      // #endregion
+      setHasScheduledMeetings(hasMeeting);
+      setNextMeetingDate(nextDate);
     };
 
     checkScheduledMeetings();
@@ -3182,13 +3220,12 @@ const Clients: React.FC<ClientsProps> = ({
 
       const { data, error } = await query.limit(1);
 
-      if (!error && data && data.length > 0) {
-        setHasScheduledMeetings(true);
-        setNextMeetingDate(data[0].meeting_date);
-      } else {
-        setHasScheduledMeetings(false);
-        setNextMeetingDate(null);
-      }
+      const hasMeeting = !error && !!data && data.length > 0;
+      const nextDate = hasMeeting ? data![0].meeting_date : null;
+      scheduledMeetingsCache.set(String(selectedClient.id), { has: hasMeeting, nextDate });
+      scheduledMeetingsResolvedKeyRef.current = String(selectedClient.id);
+      setHasScheduledMeetings(hasMeeting);
+      setNextMeetingDate(nextDate);
     };
 
     await checkScheduledMeetings();
@@ -3868,6 +3905,9 @@ const Clients: React.FC<ClientsProps> = ({
                 findDuplicateContacts(normalizedPersistedData);
               }
               clientsPerfMark('cache-hit');
+              // #region agent log
+              fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H27',location:'Clients.tsx:cache',message:'lead page cache hit',data:{cacheAgeMs:Math.round(cacheAge),tab:new URLSearchParams(window.location.search).get('tab')||'info'},timestamp:Date.now()})}).catch(()=>{});
+              // #endregion
               if (clientsLoadStartRef.current != null) {
                 const loadStart = clientsLoadStartRef.current;
                 clientsPerfLog('cache hit (total to client set)', performance.now() - loadStart);
@@ -4027,6 +4067,9 @@ const Clients: React.FC<ClientsProps> = ({
         }
         if (effectiveLeadNumber) {
           clientsPerfMark('queries-start');
+          // #region agent log
+          fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H27',location:'Clients.tsx:fetch',message:'lead page network load',data:{tab:new URLSearchParams(window.location.search).get('tab')||'info'},timestamp:Date.now()})}).catch(()=>{});
+          // #endregion
           // Try to find the lead in both tables - run queries in parallel for faster loading
           let clientData = null;
 
@@ -12835,7 +12878,7 @@ const Clients: React.FC<ClientsProps> = ({
               </a>
             </li>
             {/* Only show "Meeting Ended" for stage 21 if there are upcoming meetings */}
-            {!(areStagesEquivalent(currentStageName, 'Meeting rescheduling') || (isStageNumeric && stageNumeric === 21)) || hasScheduledMeetings ? (
+            {!(areStagesEquivalent(currentStageName, 'Meeting rescheduling') || (isStageNumeric && stageNumeric === 21)) || hasScheduledMeetingsForUi ? (
               <li>
                 <a className="flex items-center gap-3 py-3 saira-regular" onClick={() => handleStageUpdate('Meeting Ended')}>
                   <CheckCircleIcon className="w-5 h-5 text-black" />
@@ -13889,7 +13932,7 @@ const Clients: React.FC<ClientsProps> = ({
                       <NoSymbolIcon className="h-5 w-5" aria-hidden />
                       Inactive
                     </span>
-                    {hasScheduledMeetings && nextMeetingDate && (
+                    {hasScheduledMeetingsForUi && nextMeetingDateForUi && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -13899,7 +13942,7 @@ const Clients: React.FC<ClientsProps> = ({
                         className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
                       >
                         Meeting{' '}
-                        {new Date(nextMeetingDate).toLocaleDateString('en-GB', {
+                        {new Date(nextMeetingDateForUi).toLocaleDateString('en-GB', {
                           day: '2-digit',
                           month: '2-digit',
                           year: 'numeric',
@@ -14206,7 +14249,7 @@ const Clients: React.FC<ClientsProps> = ({
                 navigate(getRescheduleMeetingPath(selectedClient?.lead_number || selectedClient?.id));
               }
             }}
-            hasScheduledMeetings={hasScheduledMeetings}
+            hasScheduledMeetings={hasScheduledMeetingsForUi}
             isStageNumeric={isStageNumeric}
             stageNumeric={stageNumeric ?? undefined}
             dropdownsContent={

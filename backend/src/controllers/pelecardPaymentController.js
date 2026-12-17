@@ -12,7 +12,8 @@ const {
   isOpenFinancePending,
 } = require('../lib/paymentLinkRevive');
 const { openFinanceStatus } = require('../lib/pelecardCallback');
-const payperInvoiceService = require('../services/payperInvoiceService');
+// Payper tax invoices are parked. Manual retry and status polling use WizCloud.
+const wizcloudInvoiceService = require('../services/wizcloudInvoiceService');
 const { sendPaymentConfirmationEmail } = require('../services/paymentConfirmationEmailService');
 const {
   resolvePlanBillingContact,
@@ -262,12 +263,12 @@ async function getPaymentStatus(req, res) {
     }
 
     if (
-      payperInvoiceService.isAutomatedInvoiceEnabled() &&
+      wizcloudInvoiceService.isAutomatedInvoiceEnabled() &&
       payment.status === 'paid' &&
-      payment.payper_invoice_status !== 'success' &&
-      payment.payper_invoice_status !== 'failed' &&
-      payment.payper_invoice_status !== 'skipped' &&
-      payment.payper_invoice_status !== 'skipped_no_email'
+      payment.wizcloud_invoice_status !== 'success' &&
+      payment.wizcloud_invoice_status !== 'failed' &&
+      payment.wizcloud_invoice_status !== 'skipped' &&
+      !payment.payper_invoice_link
     ) {
       payment = (await reconciliation.tryCreatePayperInvoiceForPaidLink(payment)) || payment;
     }
@@ -279,8 +280,8 @@ async function getPaymentStatus(req, res) {
       // before sending, so overlapping polls cannot emit duplicate templates.
       void sendPaymentConfirmationEmail(payment, {
         paidAt: payment.paid_at,
-        invoiceLink: payment.payper_invoice_link || null,
-        invoiceNumber: payment.payper_invoice_number || null,
+        invoiceLink: payment.wizcloud_invoice_link || payment.payper_invoice_link || null,
+        invoiceNumber: payment.wizcloud_invoice_number || payment.payper_invoice_number || null,
       });
       payment = (await reconciliation.fetchPaymentByToken(paymentId)) || payment;
     }
@@ -310,6 +311,9 @@ async function getPaymentStatus(req, res) {
       payper_invoice_link: payment.payper_invoice_link || null,
       payper_invoice_number: payment.payper_invoice_number || null,
       payper_invoice_status: payment.payper_invoice_status || null,
+      wizcloud_invoice_link: payment.wizcloud_invoice_link || null,
+      wizcloud_invoice_number: payment.wizcloud_invoice_number || null,
+      wizcloud_invoice_status: payment.wizcloud_invoice_status || null,
     });
   } catch (error) {
     console.error('Get payment status error:', error);
@@ -758,7 +762,10 @@ async function createPayperInvoice(req, res) {
 
     const callbackData = payment.pelecard_raw_response?.callback || {};
     const verifyPayload = payment.pelecard_raw_response?.pelecard || {};
-    const result = await payperInvoiceService.createPayperInvoiceForPayment(payment, {
+    // const result = await payperInvoiceService.createPayperInvoiceForPayment(payment, {
+    //   callbackData, verifyPayload, forceRetry: true,
+    // });
+    const result = await wizcloudInvoiceService.createWizcloudInvoiceForPayment(payment, {
       callbackData,
       verifyPayload,
       forceRetry: true,
@@ -768,8 +775,16 @@ async function createPayperInvoice(req, res) {
 
     const emailResult = await sendPaymentConfirmationEmail(payment, {
       paidAt: payment.paid_at,
-      invoiceLink: payment.payper_invoice_link || result.invoiceLink || null,
-      invoiceNumber: payment.payper_invoice_number || result.invoiceNumber || null,
+      invoiceLink:
+        payment.wizcloud_invoice_link ||
+        payment.payper_invoice_link ||
+        result.invoiceLink ||
+        null,
+      invoiceNumber:
+        payment.wizcloud_invoice_number ||
+        payment.payper_invoice_number ||
+        result.invoiceNumber ||
+        null,
       force: true,
     });
 
@@ -778,9 +793,12 @@ async function createPayperInvoice(req, res) {
     return sendNoCacheJson(res, {
       success: Boolean(result.success),
       ...result,
-      payper_invoice_link: payment.payper_invoice_link || result.invoiceLink || null,
-      payper_invoice_number: payment.payper_invoice_number || result.invoiceNumber || null,
+      payper_invoice_link: payment.payper_invoice_link || null,
+      payper_invoice_number: payment.payper_invoice_number || null,
       payper_invoice_status: payment.payper_invoice_status || null,
+      wizcloud_invoice_link: payment.wizcloud_invoice_link || result.invoiceLink || null,
+      wizcloud_invoice_number: payment.wizcloud_invoice_number || result.invoiceNumber || null,
+      wizcloud_invoice_status: payment.wizcloud_invoice_status || null,
       confirmation_email_sent: Boolean(payment.payment_confirmation_email_sent_at),
       confirmation_email: emailResult,
     });

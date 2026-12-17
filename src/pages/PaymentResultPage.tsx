@@ -111,11 +111,13 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
       if (data.confirmation_email_sent) {
         setConfirmationEmailSent(true);
       }
-      if (data.payper_invoice_link) {
-        setInvoiceLink(data.payper_invoice_link);
+      const receiptLink = data.wizcloud_invoice_link || data.payper_invoice_link;
+      const receiptNumber = data.wizcloud_invoice_number || data.payper_invoice_number;
+      if (receiptLink) {
+        setInvoiceLink(receiptLink);
       }
-      if (data.payper_invoice_number) {
-        setInvoiceNumber(data.payper_invoice_number);
+      if (receiptNumber) {
+        setInvoiceNumber(receiptNumber);
       }
     };
 
@@ -269,17 +271,20 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
       if (data.confirmation_email_sent) {
         setConfirmationEmailSent(true);
       }
-      if (data.payper_invoice_link) {
-        setInvoiceLink(data.payper_invoice_link);
+      const receiptLink = data.wizcloud_invoice_link || data.payper_invoice_link;
+      const receiptNumber = data.wizcloud_invoice_number || data.payper_invoice_number;
+      const receiptStatus = data.wizcloud_invoice_status || data.payper_invoice_status;
+      if (receiptLink) {
+        setInvoiceLink(receiptLink);
       }
-      if (data.payper_invoice_number) {
-        setInvoiceNumber(data.payper_invoice_number);
+      if (receiptNumber) {
+        setInvoiceNumber(receiptNumber);
       }
       const invoiceDone =
-        Boolean(data.payper_invoice_link) ||
-        data.payper_invoice_status === 'failed' ||
-        data.payper_invoice_status === 'skipped' ||
-        data.payper_invoice_status === 'skipped_no_email';
+        Boolean(receiptLink) ||
+        receiptStatus === 'failed' ||
+        receiptStatus === 'skipped' ||
+        receiptStatus === 'skipped_no_email';
       if ((data.confirmation_email_sent && invoiceDone) || attempts >= maxAttempts) {
         window.clearInterval(timer);
       }
@@ -475,7 +480,8 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
                   {invoiceNumber ? `View tax invoice #${invoiceNumber}` : 'View tax invoice-receipt'}
                 </a>
               )}
-              {!invoiceLink && statusData?.payper_invoice_status === 'pending' && (
+              {!invoiceLink &&
+                (statusData?.wizcloud_invoice_status || statusData?.payper_invoice_status) === 'pending' && (
                 <p className="text-sm text-gray-500 mb-4">Preparing your tax invoice…</p>
               )}
               <p className="text-xs text-gray-500">You can safely close this window.</p>

@@ -15,6 +15,10 @@ import { FaLinkedin, FaWhatsapp, FaEnvelope } from 'react-icons/fa';
 import PublicNeedAssistanceWidget from '../components/public/PublicNeedAssistanceWidget';
 import { OFFICE_EMAIL, OFFICE_PHONE_TEL, WHATSAPP_URL } from '../components/public/publicContactInfo';
 import toast from 'react-hot-toast';
+
+// #region agent log
+let debugPublicContractSetStateDuringRender = 0;
+// #endregion
 import { fetchEmployeeProfileById } from '../lib/fetchEmployeeProfile';
 import {
   fetchRecruitmentUserById,
@@ -910,6 +914,7 @@ const PublicContractView: React.FC<{
 
     // Defer applicant field detection to avoid blocking initial render
     const detectApplicantFields = () => {
+      const debugScanStarted = performance.now();
       const contentStr = JSON.stringify(template.content);
 
       // Helper function to recursively extract text content from template structure
@@ -1041,6 +1046,9 @@ const PublicContractView: React.FC<{
 
         return hasChanges ? merged : prev;
       });
+      // #region agent log
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H4',location:'PublicContractView.tsx:applicantScan',message:'applicant field scan',data:{ms:Math.round(performance.now()-debugScanStarted),chars:contentStr.length,fields:sortedApplicantIds.length},timestamp:Date.now()})}).catch(()=>{});
+      // #endregion
     };
 
     // Defer applicant field detection to avoid blocking initial render
@@ -1790,6 +1798,9 @@ const PublicContractView: React.FC<{
             const dateValue = clientFields[id];
             // Date fields are NEVER applicant fields - explicitly exclude
             if (applicantFieldIds.includes(id)) {
+              // #region agent log
+              debugPublicContractSetStateDuringRender += 1;
+              // #endregion
               setApplicantFieldIds(prev => prev.filter(aid => aid !== id));
             }
 
@@ -1937,9 +1948,15 @@ const PublicContractView: React.FC<{
             if (isActuallyDateField) {
               // Remove from applicant fields if it's there (using base ID)
               if (applicantFieldIds.includes(baseId)) {
+                // #region agent log
+                debugPublicContractSetStateDuringRender += 1;
+                // #endregion
                 setApplicantFieldIds(prev => prev.filter(aid => aid !== baseId));
               }
               if (activeApplicantFields.includes(baseId)) {
+                // #region agent log
+                debugPublicContractSetStateDuringRender += 1;
+                // #endregion
                 setActiveApplicantFields(prev => prev.filter(aid => aid !== baseId));
               }
 
@@ -2705,16 +2722,26 @@ const PublicContractView: React.FC<{
             {(() => {
               const contentToRender = resolveContractBodyContent(contract, template);
               if (!contentToRender) return null;
+              // #region agent log
+              const debugPublicRenderStarted = performance.now();
+              debugPublicContractSetStateDuringRender = 0;
+              const debugFinishPublicRender = () => {
+                const ms = Math.round(performance.now() - debugPublicRenderStarted);
+                if (ms > 40 || debugPublicContractSetStateDuringRender > 0) {
+                  fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H3',location:'PublicContractView.tsx:render',message:'public contract render walk',data:{ms,setStateDuringRender:debugPublicContractSetStateDuringRender,chars:JSON.stringify(contentToRender).length},timestamp:Date.now()})}).catch(()=>{});
+                }
+              };
+              // #endregion
 
               return thankYou ? (
                 <>
                   <div className="print-hide mb-5 rounded-xl bg-emerald-50 px-3.5 py-2.5 text-[13px] font-medium text-emerald-800 ring-1 ring-inset ring-emerald-600/10">
                     {headerCopy.thankYou}
                   </div>
-                  {renderTiptapContent(contentToRender, '', signaturePads, undefined, undefined, { text: 0, signature: 0, date: 0 })}
+                  {(() => { const node = renderTiptapContent(contentToRender, '', signaturePads, undefined, undefined, { text: 0, signature: 0, date: 0 }); debugFinishPublicRender(); return node; })()}
                 </>
               ) : (
-                renderTiptapContent(contentToRender, '', signaturePads, undefined, undefined, { text: 0, signature: 0, date: 0 })
+                (() => { const node = renderTiptapContent(contentToRender, '', signaturePads, undefined, undefined, { text: 0, signature: 0, date: 0 }); debugFinishPublicRender(); return node; })()
               );
             })()}
           </div>

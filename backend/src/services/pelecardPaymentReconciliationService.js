@@ -11,10 +11,11 @@ const { chargeAmountFromPayment } = require('./paymentChargeAmountService');
 const { syncUnpaidPaymentLinkToPlan } = require('../lib/paymentLinkPlanSnapshot');
 const { sendPaymentConfirmationEmail } = require('./paymentConfirmationEmailService');
 const { extractPelecardCustomerId, extractTransactionClassification } = require('../lib/pelecardTransactionFields');
+// Payper tax invoices are parked. WizCloud uses the same AUTOMATED_INVOICE switch.
 const {
-  createPayperInvoiceForPayment,
+  createWizcloudInvoiceForPayment,
   isAutomatedInvoiceEnabled,
-} = require('./payperInvoiceService');
+} = require('./wizcloudInvoiceService');
 const {
   clipParamX,
   readStoredParamX,
@@ -639,9 +640,7 @@ async function persistPaymentSuccess(payment, secureToken, callbackData, verifyR
           payment.payper_invoice_status === 'skipped_no_email' ||
           payment.payper_invoice_status === 'skipped'
             ? payment.payper_invoice_status
-            : isAutomatedInvoiceEnabled()
-              ? 'pending'
-              : 'skipped',
+            : 'skipped',
         pelecard_confirmation_key:
           callbackData.ConfirmationKey ||
           callbackData.confirmationKey ||
@@ -722,7 +721,8 @@ async function persistPaymentSuccess(payment, secureToken, callbackData, verifyR
 
         let invoiceResult = { skipped: true, reason: 'automated_invoice_disabled' };
         if (isAutomatedInvoiceEnabled()) {
-          invoiceResult = await createPayperInvoiceForPayment(paidPayment, {
+          // createPayperInvoiceForPayment(paidPayment, { callbackData, verifyPayload, automatic: true });
+          invoiceResult = await createWizcloudInvoiceForPayment(paidPayment, {
             callbackData,
             verifyPayload,
             automatic: true,
@@ -733,10 +733,12 @@ async function persistPaymentSuccess(payment, secureToken, callbackData, verifyR
         await sendPaymentConfirmationEmail(fresh || paidPayment, {
           paidAt,
           invoiceLink:
+            fresh?.wizcloud_invoice_link ||
             fresh?.payper_invoice_link ||
             invoiceResult.invoiceLink ||
             null,
           invoiceNumber:
+            fresh?.wizcloud_invoice_number ||
             fresh?.payper_invoice_number ||
             invoiceResult.invoiceNumber ||
             null,
@@ -1270,9 +1272,8 @@ async function recoverRecentProcessingPayments(options = {}) {
 async function tryCreatePayperInvoiceForPaidLink(payment) {
   if (!payment || payment.status !== 'paid') return payment;
   if (!isAutomatedInvoiceEnabled()) return payment;
-  if (payment.payper_invoice_status === 'success' && payment.payper_invoice_link) return payment;
-  if (payment.payper_invoice_status === 'failed') return payment;
-  if (payment.payper_invoice_status === 'skipped' || payment.payper_invoice_status === 'skipped_no_email') {
+  if (payment.wizcloud_invoice_status === 'success' || payment.payper_invoice_link) return payment;
+  if (payment.wizcloud_invoice_status === 'failed' || payment.wizcloud_invoice_status === 'skipped') {
     return payment;
   }
 
@@ -1281,7 +1282,8 @@ async function tryCreatePayperInvoiceForPaidLink(payment) {
 
   const callbackData = payment.pelecard_raw_response?.callback || {};
   const verifyPayload = payment.pelecard_raw_response?.pelecard || {};
-  await createPayperInvoiceForPayment(payment, {
+  // await createPayperInvoiceForPayment(payment, { callbackData, verifyPayload, automatic: true });
+  await createWizcloudInvoiceForPayment(payment, {
     callbackData,
     verifyPayload,
     automatic: true,

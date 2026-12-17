@@ -56,6 +56,23 @@ const applyThemeClass = (theme: string) => {
 };
 applyThemeClass(savedTheme);
 
+// #region agent log
+fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H1',location:'main.tsx:module',message:'app module evaluated',data:{msSinceNav:Math.round(performance.now()),path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+let debugLongTaskCount = 0;
+if (typeof PerformanceObserver !== 'undefined') {
+  try {
+    const longTaskObserver = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.duration < 150 || debugLongTaskCount >= 60) continue;
+        debugLongTaskCount += 1;
+        fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H5',location:'main.tsx:longtask',message:'main thread long task',data:{ms:Math.round(entry.duration),path:window.location.pathname,name:entry.name},timestamp:Date.now()})}).catch(()=>{});
+      }
+    });
+    longTaskObserver.observe({ type: 'longtask', buffered: true });
+  } catch { /* longtask observer unsupported */ }
+}
+// #endregion
+
 // Register Service Worker for PWA (production only to avoid dev caching issues)
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {

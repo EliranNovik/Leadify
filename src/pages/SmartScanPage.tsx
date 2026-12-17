@@ -75,6 +75,18 @@ function resolveDrawerItem(current: SmartScanItem, rows: SmartScanItem[], pin: D
 }
 
 export default function SmartScanPage() {
+  const debugSmartScanRenderStart = performance.now();
+  // #region agent log
+  const debugSmartScanSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugSmartScanRenderStart);
+    const first = debugSmartScanSlowLogs.current === 0;
+    if ((first || ms > 80) && debugSmartScanSlowLogs.current < 8) {
+      debugSmartScanSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H24',location:'SmartScanPage.tsx:render',message:'smart scan render',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const navigate = useNavigate();
   const [allItems, setAllItems] = useState<SmartScanItem[]>([]);
   const [loading, setLoading] = useState(true);

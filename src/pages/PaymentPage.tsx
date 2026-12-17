@@ -274,6 +274,18 @@ const PaymentPage: React.FC<{
   tokenOverride?: string;
   onKioskComplete?: () => void;
 }> = ({ kioskMode = false, tokenOverride, onKioskComplete }) => {
+  const debugPaymentRenderStart = performance.now();
+  // #region agent log
+  const debugPaymentSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugPaymentRenderStart);
+    const first = debugPaymentSlowLogs.current === 0;
+    if ((first || ms > 80) && debugPaymentSlowLogs.current < 8) {
+      debugPaymentSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H17',location:'PaymentPage.tsx:render',message:'payment page render',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const { token: routeToken } = useParams<{ token: string }>();
   const token = tokenOverride ?? routeToken;
   const navigate = useNavigate();

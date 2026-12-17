@@ -29,6 +29,9 @@ export interface PaymentStatusResponse {
   payper_invoice_link?: string | null;
   payper_invoice_number?: string | null;
   payper_invoice_status?: string | null;
+  wizcloud_invoice_link?: string | null;
+  wizcloud_invoice_number?: string | null;
+  wizcloud_invoice_status?: string | null;
   error?: string;
 }
 
@@ -182,6 +185,9 @@ export interface RetryPayperInvoiceResponse {
   payper_invoice_link?: string | null;
   payper_invoice_number?: string | null;
   payper_invoice_status?: string | null;
+  wizcloud_invoice_link?: string | null;
+  wizcloud_invoice_number?: string | null;
+  wizcloud_invoice_status?: string | null;
   confirmation_email_sent?: boolean;
   reason?: string;
   error?: string;

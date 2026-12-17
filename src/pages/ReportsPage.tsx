@@ -8361,6 +8361,17 @@ const reports: ReportSection[] = [
 ];
 
 export default function ReportsPage() {
+  const debugReportsRenderStart = performance.now();
+  // #region agent log
+  const debugReportsSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugReportsRenderStart);
+    if (ms > 80 && debugReportsSlowLogs.current < 12) {
+      debugReportsSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H8',location:'ReportsPage.tsx:render',message:'reports render slow',data:{ms,path:location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const navigate = useNavigate();
   const location = useLocation();
   const [selectedReport, setSelectedReport] = useState<ReportItem | null>(null);
@@ -8371,6 +8382,11 @@ export default function ReportsPage() {
   const [hasCollectionAccess, setHasCollectionAccess] = useState<boolean>(false);
   const [permissionsLoaded, setPermissionsLoaded] = useState<boolean>(false);
   const [marketingReportDocsOpen, setMarketingReportDocsOpen] = useState(false);
+  // #region agent log
+  useEffect(() => {
+    fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H8',location:'ReportsPage.tsx:mount',message:'reports mounted',data:{msSinceNav:Math.round(performance.now())},timestamp:Date.now()})}).catch(()=>{});
+  }, []);
+  // #endregion
 
   // Fetch superuser status and collection access
   useEffect(() => {

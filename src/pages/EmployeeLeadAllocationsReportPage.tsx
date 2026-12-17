@@ -1285,6 +1285,18 @@ function EffortAreaSection({
 }
 
 const EmployeeLeadAllocationsReportPage: React.FC = () => {
+  const debugAllocRenderStart = performance.now();
+  // #region agent log
+  const debugAllocSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugAllocRenderStart);
+    const first = debugAllocSlowLogs.current === 0;
+    if ((first || ms > 80) && debugAllocSlowLogs.current < 8) {
+      debugAllocSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H23',location:'EmployeeLeadAllocationsReportPage.tsx:render',message:'lead allocations render',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const navigate = useNavigate();
   const [isSuperUser, setIsSuperUser] = useState(false);
   const [permissionsLoaded, setPermissionsLoaded] = useState(false);

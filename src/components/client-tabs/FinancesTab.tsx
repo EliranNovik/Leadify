@@ -7484,8 +7484,8 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
   const canRetryTaxReceipt = (payment: PaymentPlan, info: PaymentPlanTaxReceiptInfo | null) => {
     if (!isSuperuser && !isCollection) return false;
     if (!info?.secure_token?.trim() || !isPaidViaPaymentLink(payment)) return false;
-    if (info.payper_invoice_link?.trim()) return false;
-    const status = info.payper_invoice_status;
+    if (info.wizcloud_invoice_link?.trim() || info.payper_invoice_link?.trim()) return false;
+    const status = info.wizcloud_invoice_status || info.payper_invoice_status;
     return status === 'failed' || status === 'skipped_no_email' || !status;
   };
 
@@ -7515,7 +7515,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
       }
 
       const parts: string[] = [];
-      if (result.payper_invoice_link || result.invoiceLink) {
+      if (result.wizcloud_invoice_link || result.payper_invoice_link || result.invoiceLink) {
         parts.push('Tax receipt created');
       }
       if (result.confirmation_email_sent) {
@@ -7632,26 +7632,24 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     const paidViaLink = isPaidViaPaymentLink(payment);
     const manual = paymentPlanTaxInvoiceState(payment);
 
-    if (info?.payper_invoice_link?.trim()) {
+    const receiptLink = info?.wizcloud_invoice_link?.trim() || info?.payper_invoice_link?.trim();
+    const receiptNumber = info?.wizcloud_invoice_number || info?.payper_invoice_number;
+    if (receiptLink) {
       return (
         <a
-          href={info.payper_invoice_link}
+          href={receiptLink}
           target="_blank"
           rel="noopener noreferrer"
           className={`${getExistingProformaBtnClass(!!payment.paid)} inline-flex max-w-[140px] truncate`}
-          title={
-            info.payper_invoice_number
-              ? `Tax receipt #${info.payper_invoice_number}`
-              : 'View tax receipt'
-          }
+          title={receiptNumber ? `Tax receipt #${receiptNumber}` : 'View tax receipt'}
           onClick={(e) => e.stopPropagation()}
         >
-          {info.payper_invoice_number ? `#${info.payper_invoice_number}` : 'View receipt'}
+          {receiptNumber ? `#${receiptNumber}` : 'View receipt'}
         </a>
       );
     }
 
-    const status = info?.payper_invoice_status;
+    const status = info?.wizcloud_invoice_status || info?.payper_invoice_status;
     if (status === 'success') {
       return (
         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">

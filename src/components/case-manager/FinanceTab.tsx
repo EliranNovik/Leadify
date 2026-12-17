@@ -4,6 +4,7 @@ import { supabase } from '../../lib/supabase';
 import TimelineHistoryButtons from '../client-tabs/TimelineHistoryButtons';
 import { BanknotesIcon, PencilIcon, TrashIcon, XMarkIcon, Squares2X2Icon, Bars3Icon, CurrencyDollarIcon, UserIcon, MinusIcon, CheckIcon, LinkIcon, ClipboardDocumentIcon, ArrowUturnLeftIcon, ExclamationTriangleIcon, PaperAirplaneIcon, ChevronDownIcon } from '@heroicons/react/24/outline';
 import { getOrCreatePaymentLinkToken } from '../../lib/proformaPaymentLink';
+import { loadPaymentPlanTaxReceipts, type PaymentPlanTaxReceiptInfo } from '../../lib/paymentLinkQueries';
 import { tryAdvanceHandlerStartedAfterPayment } from '../../lib/advanceHandlerStartedOnPaid';
 import toast from 'react-hot-toast';
 // HandlerTabProps interface
@@ -144,7 +145,43 @@ interface FinanceTabProps extends HandlerTabProps {
   hideTimelineHistory?: boolean; // Hide timeline and history buttons
 }
 
+function CaseWizcloudReceiptLink({
+  planId,
+  receipts,
+}: {
+  planId: number | string;
+  receipts: Map<number, PaymentPlanTaxReceiptInfo>;
+}) {
+  const info = receipts.get(Number(planId));
+  const href = info?.wizcloud_invoice_link?.trim();
+  if (!href) return null;
+  const label = info?.wizcloud_invoice_number ? `Receipt #${info.wizcloud_invoice_number}` : 'Tax receipt';
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="text-xs font-semibold text-primary hover:underline"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {label}
+    </a>
+  );
+}
+
 const FinanceTab: React.FC<FinanceTabProps> = ({ leads, onClientUpdate, onPaymentMarkedPaid, onCreateFinancePlan, hideTimelineHistory = false }) => {
+  const debugCaseFinanceRenderStart = performance.now();
+  // #region agent log
+  const debugCaseFinanceSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugCaseFinanceRenderStart);
+    const first = debugCaseFinanceSlowLogs.current === 0;
+    if ((first || ms > 80) && debugCaseFinanceSlowLogs.current < 8) {
+      debugCaseFinanceSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H15',location:'case-manager/FinanceTab.tsx:render',message:'case finance render slow',data:{ms,path:window.location.pathname,leads:Array.isArray(leads)?leads.length:0},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   // Use the first lead as the client
   const client = leads && leads.length > 0 ? leads[0] : null;
 
@@ -199,6 +236,9 @@ const FinanceTab: React.FC<FinanceTabProps> = ({ leads, onClientUpdate, onPaymen
   };
   const { instance } = useMsal();
   const [financePlan, setFinancePlan] = useState<FinancePlan | null>(null);
+  const [taxReceiptByPlanId, setTaxReceiptByPlanId] = useState<Map<number, PaymentPlanTaxReceiptInfo>>(
+    () => new Map(),
+  );
   const { blockIfUnsigned, modal: agreementNotSignedModal } = useAgreementNotSignedPrompt();
   const [isLoadingFinancePlan, setIsLoadingFinancePlan] = useState<boolean>(true);
   const [editingPaymentId, setEditingPaymentId] = useState<string | number | null>(null);
@@ -225,6 +265,30 @@ const FinanceTab: React.FC<FinanceTabProps> = ({ leads, onClientUpdate, onPaymen
       }
     }
   }, [financePlan]);
+
+  const taxReceiptPlanKey = (financePlan?.payments ?? []).map((p) => p.id).join(',');
+  useEffect(() => {
+    const leadId = client?.id;
+    if (!leadId || !taxReceiptPlanKey) {
+      setTaxReceiptByPlanId(new Map());
+      return;
+    }
+    let cancelled = false;
+    loadPaymentPlanTaxReceipts({
+      leadId,
+      leadType: client?.lead_type,
+      paymentPlanIds: taxReceiptPlanKey.split(','),
+    })
+      .then((map) => {
+        if (!cancelled) setTaxReceiptByPlanId(map);
+      })
+      .catch(() => {
+        if (!cancelled) setTaxReceiptByPlanId(new Map());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client?.id, client?.lead_type, taxReceiptPlanKey]);
 
   // Proforma drawer state
   const [showProformaDrawer, setShowProformaDrawer] = useState(false);
@@ -5339,12 +5403,15 @@ const FinanceTab: React.FC<FinanceTabProps> = ({ leads, onClientUpdate, onPaymen
                                           {p.order}
                                         </td>
                                         <td className="align-middle text-center px-4 py-3 whitespace-nowrap">
-                                          <PaymentStatusPill
-                                            paid={isPaid}
-                                            readyToPay={p.ready_to_pay}
-                                            invoiceSent={p.invoice_sent}
-                                            invoiceSentAt={p.invoice_sent_at}
-                                          />
+                                            <div className="flex items-center gap-2">
+                                              <CaseWizcloudReceiptLink planId={p.id} receipts={taxReceiptByPlanId} />
+                                              <PaymentStatusPill
+                                                paid={isPaid}
+                                                readyToPay={p.ready_to_pay}
+                                                invoiceSent={p.invoice_sent}
+                                                invoiceSentAt={p.invoice_sent_at}
+                                              />
+                                            </div>
                                         </td>
                                         <td className="align-middle text-center px-4 py-3 whitespace-nowrap">
                                           {p.isLegacy ? (
@@ -5974,13 +6041,15 @@ const FinanceTab: React.FC<FinanceTabProps> = ({ leads, onClientUpdate, onPaymen
                                         <div className="flex flex-col gap-0 divide-y divide-base-200">
                                           <div className="flex items-center justify-between py-3">
                                             <span className="text-xs font-medium text-gray-400 uppercase tracking-wider">STATUS</span>
-                                            <PaymentStatusPill
-                                              paid={isPaid}
-                                              readyToPay={p.ready_to_pay}
-                                              invoiceSent={p.invoice_sent}
-                                            invoiceSentAt={p.invoice_sent_at}
-                                              invoiceSentAt={p.invoice_sent_at}
-                                            />
+                                            <div className="flex items-center gap-2">
+                                              <CaseWizcloudReceiptLink planId={p.id} receipts={taxReceiptByPlanId} />
+                                              <PaymentStatusPill
+                                                paid={isPaid}
+                                                readyToPay={p.ready_to_pay}
+                                                invoiceSent={p.invoice_sent}
+                                                invoiceSentAt={p.invoice_sent_at}
+                                              />
+                                            </div>
                                           </div>
                                           <div className="flex items-center justify-between py-3">
                                             <span className="text-xs font-medium text-gray-400 uppercase tracking-wider">DUE DATE</span>

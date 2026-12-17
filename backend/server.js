@@ -438,6 +438,7 @@ app.use('/api/clock-in-kiosk', clockInKioskRoutes);
 app.use('/api/clock-in', clockInOvertimeApprovalRoutes);
 app.use('/api/kiosk', kioskRoutes);
 app.use('/api/wallet', walletPassRoutes);
+app.use('/api/wizcloud', require('./src/routes/wizcloudAccountRoutes'));
 app.use('/api', adminImpersonationRoutes);
 
 // Pelecard hosted checkout theme (must be publicly reachable HTTPS for CssURL)
@@ -514,13 +515,13 @@ server.listen(PORT, () => {
   }
 
   try {
-    const { isAutomatedInvoiceEnabled, isPayperFullyDisabled } = require('./src/services/payperInvoiceService');
-    if (isPayperFullyDisabled()) {
-      console.log('⏸️  Payper invoices: fully disabled (ENABLE_PAYPER_INVOICE=false)');
+    const { isAutomatedInvoiceEnabled, isWizcloudReadyToCall } = require('./src/services/wizcloudInvoiceService');
+    if (isAutomatedInvoiceEnabled() && isWizcloudReadyToCall()) {
+      console.log('✅ WizCloud automated invoices: ON (AUTOMATED_INVOICE=true)');
     } else if (isAutomatedInvoiceEnabled()) {
-      console.log('✅ Payper automated invoices: ON (AUTOMATED_INVOICE=true)');
+      console.log('⏸️  WizCloud automated invoices: switch is on, credentials are missing — no documents will be created');
     } else {
-      console.log('⏸️  Payper automated invoices: OFF — set AUTOMATED_INVOICE=true on Render when ready');
+      console.log('⏸️  WizCloud automated invoices: OFF — set AUTOMATED_INVOICE=true on Render when credentials are in place');
     }
   } catch {
     /* payper service optional at boot */

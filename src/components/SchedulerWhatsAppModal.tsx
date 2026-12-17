@@ -142,6 +142,18 @@ interface SchedulerWhatsAppModalProps {
 }
 
 const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen, onClose, client, selectedContact: propSelectedContact, onClientUpdate, hideContactSelector = false, showContactSidebar = false }) => {
+  const debugWaModalRenderStart = performance.now();
+  // #region agent log
+  const debugWaModalSlowLogs = useRef(0);
+  useEffect(() => {
+    if (!isOpen) return;
+    const ms = Math.round(performance.now() - debugWaModalRenderStart);
+    if (ms > 80 && debugWaModalSlowLogs.current < 8) {
+      debugWaModalSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H12',location:'SchedulerWhatsAppModal.tsx:render',message:'whatsapp modal render slow',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const { isSuperUser } = useAdminRole();
   const whatsAppLines = useWhatsAppBusinessLines();
   const navigate = useNavigate();

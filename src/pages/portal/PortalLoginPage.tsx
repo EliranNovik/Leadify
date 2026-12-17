@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { portalLogin } from '../../lib/portalApi';
@@ -11,6 +11,18 @@ const INPUT_CLASS =
   'h-11 w-full rounded-[10px] border border-base-300 bg-white px-4 text-sm text-base-content shadow-sm transition placeholder:text-base-content/35 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/15';
 
 const PortalLoginForm: React.FC = () => {
+  const debugPortalLoginRenderStart = performance.now();
+  // #region agent log
+  const debugPortalLoginSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugPortalLoginRenderStart);
+    const first = debugPortalLoginSlowLogs.current === 0;
+    if ((first || ms > 80) && debugPortalLoginSlowLogs.current < 6) {
+      debugPortalLoginSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H18',location:'PortalLoginPage.tsx:render',message:'portal login render',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const { leadRef = '' } = useParams<{ leadRef: string }>();
   const navigate = useNavigate();
   const { loading: sessionLoading, valid } = usePortalSession(false);

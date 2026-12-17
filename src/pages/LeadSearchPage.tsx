@@ -1916,6 +1916,12 @@ const LeadSearchPage: React.FC = () => {
   const [rolesModalLead, setRolesModalLead] = useState<Lead | null>(null);
   const [stageOptions, setStageOptions] = useState<string[]>([]);
 
+  useEffect(() => {
+    // #region agent log
+    fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H5',location:'LeadSearchPage.tsx:mount',message:'lead search mounted',data:{msSinceNav:Math.round(performance.now()),restoredResults:results.length},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
+  }, []);
+
   // Pre-fill content filter from ?q= param (e.g. from Header recent search)
   const qParamAppliedRef = useRef(false);
   useEffect(() => {

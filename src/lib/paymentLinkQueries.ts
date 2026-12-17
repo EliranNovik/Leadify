@@ -156,6 +156,9 @@ export type PaymentPlanTaxReceiptInfo = {
   payper_invoice_number: string | null;
   payper_invoice_status: string | null;
   payper_invoice_created_at: string | null;
+  wizcloud_invoice_link: string | null;
+  wizcloud_invoice_number: string | null;
+  wizcloud_invoice_status: string | null;
 };
 
 /**
@@ -180,9 +183,52 @@ type TaxReceiptLinkRow = {
   payper_invoice_number?: string | null;
   payper_invoice_status?: string | null;
   payper_invoice_created_at?: string | null;
+  wizcloud_invoice_link?: string | null;
+  wizcloud_invoice_number?: string | null;
+  wizcloud_invoice_status?: string | null;
   status?: string | null;
   paid_at?: string | null;
 };
+
+function taxReceiptHref(row: TaxReceiptLinkRow) {
+  return (row.wizcloud_invoice_link || row.payper_invoice_link || '').trim();
+}
+
+function taxReceiptReady(row: TaxReceiptLinkRow) {
+  return (
+    row.wizcloud_invoice_status === 'success' ||
+    row.payper_invoice_status === 'success' ||
+    Boolean(taxReceiptHref(row))
+  );
+}
+
+function toTaxReceiptInfo(row: TaxReceiptLinkRow): PaymentPlanTaxReceiptInfo {
+  return {
+    secure_token: row.secure_token ?? null,
+    payper_invoice_link: row.payper_invoice_link ?? null,
+    payper_invoice_number: row.payper_invoice_number ?? null,
+    payper_invoice_status: row.payper_invoice_status ?? null,
+    payper_invoice_created_at: row.payper_invoice_created_at ?? null,
+    wizcloud_invoice_link: row.wizcloud_invoice_link ?? null,
+    wizcloud_invoice_number: row.wizcloud_invoice_number ?? null,
+    wizcloud_invoice_status: row.wizcloud_invoice_status ?? null,
+  };
+}
+
+const TAX_RECEIPT_BASE_COLS =
+  'secure_token, payment_plan_id, is_legacy_payment_plan, payper_invoice_link, payper_invoice_number, payper_invoice_status, payper_invoice_created_at, status, paid_at';
+const TAX_RECEIPT_COLS = `${TAX_RECEIPT_BASE_COLS}, wizcloud_invoice_link, wizcloud_invoice_number, wizcloud_invoice_status`;
+
+async function selectTaxReceiptRows(
+  build: (cols: string) => PromiseLike<{ data: TaxReceiptLinkRow[] | null; error: { message?: string } | null }>,
+) {
+  let result = await build(TAX_RECEIPT_COLS);
+  if (result.error && /wizcloud_invoice/i.test(result.error.message || '')) {
+    result = await build(TAX_RECEIPT_BASE_COLS);
+  }
+  if (result.error) throw result.error;
+  return result.data;
+}
 
 function pickPreferredTaxReceiptRow(
   current: TaxReceiptLinkRow | undefined,
@@ -190,13 +236,13 @@ function pickPreferredTaxReceiptRow(
 ): TaxReceiptLinkRow {
   if (!current) return candidate;
 
-  const currentSuccess = current.payper_invoice_status === 'success';
-  const candidateSuccess = candidate.payper_invoice_status === 'success';
+  const currentSuccess = taxReceiptReady(current);
+  const candidateSuccess = taxReceiptReady(candidate);
   if (candidateSuccess && !currentSuccess) return candidate;
   if (currentSuccess && !candidateSuccess) return current;
 
-  const currentHasLink = Boolean(current.payper_invoice_link?.trim());
-  const candidateHasLink = Boolean(candidate.payper_invoice_link?.trim());
+  const currentHasLink = Boolean(taxReceiptHref(current));
+  const candidateHasLink = Boolean(taxReceiptHref(candidate));
   if (candidateHasLink && !currentHasLink) return candidate;
   if (currentHasLink && !candidateHasLink) return current;
 
@@ -227,9 +273,6 @@ export async function loadPaymentPlanTaxReceipts(options: {
     ),
   ];
 
-  const selectCols =
-    'secure_token, payment_plan_id, is_legacy_payment_plan, payper_invoice_link, payper_invoice_number, payper_invoice_status, payper_invoice_created_at, status, paid_at';
-
   const rowByPlanId = new Map<number, TaxReceiptLinkRow>();
 
   const ingestRows = (rows: TaxReceiptLinkRow[] | null | undefined) => {
@@ -241,69 +284,55 @@ export async function loadPaymentPlanTaxReceipts(options: {
   };
 
   if (planIds.length) {
-    let planQuery = supabase
-      .from('payment_links')
-      .select(selectCols)
-      .in('payment_plan_id', planIds)
-      .eq('status', 'paid');
-    if (options.isLegacy !== undefined) {
-      planQuery = planQuery.eq('is_legacy_payment_plan', options.isLegacy);
-    }
-    const { data, error } = await planQuery;
-    if (error) throw error;
-    ingestRows(data as TaxReceiptLinkRow[]);
+    const planRows = await selectTaxReceiptRows((cols) => {
+      let planQuery = supabase
+        .from('payment_links')
+        .select(cols)
+        .in('payment_plan_id', planIds)
+        .eq('status', 'paid');
+      if (options.isLegacy !== undefined) {
+        planQuery = planQuery.eq('is_legacy_payment_plan', options.isLegacy);
+      }
+      return planQuery;
+    });
+    ingestRows(planRows);
 
     if (options.planIdsOnly) {
       for (const [planId, row] of rowByPlanId) {
-        result.set(planId, {
-          secure_token: row.secure_token ?? null,
-          payper_invoice_link: row.payper_invoice_link ?? null,
-          payper_invoice_number: row.payper_invoice_number ?? null,
-          payper_invoice_status: row.payper_invoice_status ?? null,
-          payper_invoice_created_at: row.payper_invoice_created_at ?? null,
-        });
+        result.set(planId, toTaxReceiptInfo(row));
       }
       return result;
     }
   }
 
   const legacyId = parseLegacyLeadNumericId(options.leadId);
-  let leadQuery = supabase
-    .from('payment_links')
-    .select(selectCols)
-    .eq('status', 'paid')
-    .not('payment_plan_id', 'is', null);
 
   if (legacyId != null || isLegacyLeadRef(options.leadType, options.leadId)) {
     if (legacyId == null) {
       for (const [planId, row] of rowByPlanId) {
-        result.set(planId, {
-          secure_token: row.secure_token ?? null,
-          payper_invoice_link: row.payper_invoice_link ?? null,
-          payper_invoice_number: row.payper_invoice_number ?? null,
-          payper_invoice_status: row.payper_invoice_status ?? null,
-          payper_invoice_created_at: row.payper_invoice_created_at ?? null,
-        });
+        result.set(planId, toTaxReceiptInfo(row));
       }
       return result;
     }
-    leadQuery = leadQuery.eq('legacy_id', legacyId);
-  } else {
-    leadQuery = leadQuery.eq('client_id', String(options.leadId));
   }
 
-  const { data: leadRows, error: leadErr } = await leadQuery;
-  if (leadErr) throw leadErr;
-  ingestRows(leadRows as TaxReceiptLinkRow[]);
+  const leadRows = await selectTaxReceiptRows((cols) => {
+    let leadQuery = supabase
+      .from('payment_links')
+      .select(cols)
+      .eq('status', 'paid')
+      .not('payment_plan_id', 'is', null);
+    if (legacyId != null || isLegacyLeadRef(options.leadType, options.leadId)) {
+      leadQuery = leadQuery.eq('legacy_id', legacyId as number);
+    } else {
+      leadQuery = leadQuery.eq('client_id', String(options.leadId));
+    }
+    return leadQuery;
+  });
+  ingestRows(leadRows);
 
   for (const [planId, row] of rowByPlanId) {
-    result.set(planId, {
-      secure_token: row.secure_token ?? null,
-      payper_invoice_link: row.payper_invoice_link ?? null,
-      payper_invoice_number: row.payper_invoice_number ?? null,
-      payper_invoice_status: row.payper_invoice_status ?? null,
-      payper_invoice_created_at: row.payper_invoice_created_at ?? null,
-    });
+    result.set(planId, toTaxReceiptInfo(row));
   }
 
   return result;

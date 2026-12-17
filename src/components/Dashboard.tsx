@@ -788,6 +788,17 @@ const MyAvailabilitySection: React.FC<{
 };
 
 const Dashboard: React.FC = () => {
+  const debugDashRenderStart = performance.now();
+  // #region agent log
+  const debugDashSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugDashRenderStart);
+    if (ms > 80 && debugDashSlowLogs.current < 8) {
+      debugDashSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H9',location:'Dashboard.tsx:render',message:'dashboard render slow',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   // Get auth state from context to skip redundant checks
   const { user: authUser, isInitialized } = useAuthContext();
   const clockInGate = useOptionalClockInGate();
@@ -7076,6 +7087,15 @@ const Dashboard: React.FC = () => {
     .join('\n');
 
   const postLoginWelcomeActive = hasDashboardWelcomePending();
+
+  // #region agent log
+  if ((window as any).__dbgDashBody == null) (window as any).__dbgDashBody = 0;
+  const debugDashBodyMs = Math.round(performance.now() - debugDashRenderStart);
+  if (debugDashBodyMs > 80 && (window as any).__dbgDashBody < 8) {
+    (window as any).__dbgDashBody += 1;
+    fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H9',location:'Dashboard.tsx:body',message:'dashboard function body',data:{ms:debugDashBodyMs},timestamp:Date.now()})}).catch(()=>{});
+  }
+  // #endregion
 
   return (
     <>

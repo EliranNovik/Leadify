@@ -440,6 +440,17 @@ function getMeetingParticipantEntries(meeting: any, lead: any): MeetingParticipa
 }
 
 const CalendarPage: React.FC = () => {
+  const debugCalendarRenderStart = performance.now();
+  // #region agent log
+  const debugCalendarSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugCalendarRenderStart);
+    if (ms > 80 && debugCalendarSlowLogs.current < 12) {
+      debugCalendarSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H7',location:'CalendarPage.tsx:render',message:'calendar render slow',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   // Persist meetings state so they're preserved when navigating back
   const [meetings, setMeetings] = usePersistedState<any[]>('calendar-meetings', [], {
     storage: 'sessionStorage',
@@ -464,6 +475,11 @@ const CalendarPage: React.FC = () => {
     storage: 'sessionStorage',
   });
   const [meetingsRefreshTrigger, setMeetingsRefreshTrigger] = useState(0);
+  // #region agent log
+  useEffect(() => {
+    fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H7',location:'CalendarPage.tsx:mount',message:'calendar mounted',data:{msSinceNav:Math.round(performance.now()),restoredMeetings:meetings.length},timestamp:Date.now()})}).catch(()=>{});
+  }, []);
+  // #endregion
   const [employeesCategoriesRefreshToken, setEmployeesCategoriesRefreshToken] = useState(0);
   const [selectedStaff, setSelectedStaff] = useState('');
   const [staffSearchTerm, setStaffSearchTerm] = useState('');

@@ -62,6 +62,18 @@ const DropdownPortal: React.FC<{
 };
 
 const NewCasesPage: React.FC = () => {
+  const debugNewCasesRenderStart = performance.now();
+  // #region agent log
+  const debugNewCasesSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugNewCasesRenderStart);
+    const first = debugNewCasesSlowLogs.current === 0;
+    if ((first || ms > 80) && debugNewCasesSlowLogs.current < 8) {
+      debugNewCasesSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H20',location:'NewCasesPage.tsx:render',message:'new cases render',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const navigate = useNavigate();
   const [leads, setLeads] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);

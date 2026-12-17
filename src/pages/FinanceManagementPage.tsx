@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   BanknotesIcon,
@@ -72,6 +72,17 @@ function isCollectionFlag(value: unknown): boolean {
  * All expenses report: superuser only.
  */
 const FinanceManagementPage: React.FC = () => {
+  const debugFinanceRenderStart = performance.now();
+  // #region agent log
+  const debugFinanceSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugFinanceRenderStart);
+    if (ms > 80 && debugFinanceSlowLogs.current < 10) {
+      debugFinanceSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H10',location:'FinanceManagementPage.tsx:render',message:'finance hub render slow',data:{ms,tab:new URLSearchParams(window.location.search).get('tab')||'dashboard'},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const { isSuperUser } = useAdminRole();
   const { isExternalUser, isLoading: isLoadingExternal } = useExternalUser();
   const [searchParams, setSearchParams] = useSearchParams();

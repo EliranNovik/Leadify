@@ -45,6 +45,7 @@ import {
     RectangleStackIcon,
     LockClosedIcon,
     FolderOpenIcon,
+    BuildingOffice2Icon,
     BookmarkIcon,
     PlusIcon,
 } from '@heroicons/react/24/outline';
@@ -71,6 +72,7 @@ import {
 } from '../lib/employeePhotoUrl';
 import { isNonSelfLinkedMasterLead } from '../lib/masterLeadApi';
 import toast from 'react-hot-toast';
+import WizcloudContactSendModal from './WizcloudContactSendModal';
 import { getStageName, getStageColour, areStagesEquivalent, shouldShowAssignSchedulerField, isWaitingForMtngSumStage, allowsAdditionalLeadMeetings } from '../lib/stageUtils';
 import { HEADER_ROLE_ASSIGN_WIDTH_CLASS } from './HeaderRoleAssignField';
 import { addToHighlights, removeFromHighlights } from '../lib/highlightsUtils';
@@ -1093,6 +1095,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     const pagePadClass = navRail ? CLIENT_HEADER_PAGE_X_WITH_RAIL : CLIENT_HEADER_PAGE_X;
     const [subEfforts, setSubEfforts] = useState<Array<{ id: number; name: string; sort_order: number }>>([]);
     const [isLoadingSubEfforts, setIsLoadingSubEfforts] = useState(false);
+    const [wizcloudPickerOpen, setWizcloudPickerOpen] = useState(false);
     const [leadSubEfforts, setLeadSubEfforts] = useState<any[]>([]);
     const [isLoadingLeadSubEfforts, setIsLoadingLeadSubEfforts] = useState(false);
     const [isSubEffortsModalOpen, setIsSubEffortsModalOpen] = useState(false);
@@ -1840,6 +1843,25 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         !showsGeneralStageActions &&
         allowsAdditionalLeadMeetings((selectedClient as any)?.stage),
     );
+
+    // #region agent log
+    const debugStageBtnSig = [
+        String((selectedClient as any)?.stage ?? ''),
+        currentStageName,
+        hasScheduledMeetings ? '1' : '0',
+        showsGeneralStageActions ? 'g' : '',
+        showsSignedCaseScheduleAction ? 's' : '',
+        subEffortsStageFlags.showPickerLogAndModal ? 'p' : '',
+        subEffortsStageFlags.showFinalizeCaseWithSubEfforts ? 'f' : '',
+        showAssignSchedulerInHeader ? 'a' : '',
+    ].join('|');
+    const debugStageBtnSigRef = useRef('');
+    useEffect(() => {
+        if (!selectedClient?.id || debugStageBtnSigRef.current === debugStageBtnSig) return;
+        debugStageBtnSigRef.current = debugStageBtnSig;
+        fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H29',location:'ClientHeader.tsx:stageButtons',message:'stage button signature',data:{sig:debugStageBtnSig},timestamp:Date.now()})}).catch(()=>{});
+    }, [debugStageBtnSig, selectedClient?.id]);
+    // #endregion
 
     useEffect(() => {
         let cancelled = false;
@@ -3867,6 +3889,16 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                 },
             );
         }
+
+        items.push({
+            key: 'wizcloud',
+            label: 'WizCloud file',
+            title: 'Choose which contact details to send to WizCloud',
+            tone: 'violet',
+            disabled: !selectedClient?.id,
+            onClick: () => runHeaderAction(() => setWizcloudPickerOpen(true)),
+            children: <BuildingOffice2Icon className={HEADER_ACTION_ICON} aria-hidden />,
+        });
 
         items.push({
             key: 'documents',
@@ -6999,6 +7031,13 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                         ) : null}
                     </div>
                 </MobileBottomSheet>
+
+                <WizcloudContactSendModal
+                    open={wizcloudPickerOpen}
+                    onClose={() => setWizcloudPickerOpen(false)}
+                    leadId={selectedClient?.id}
+                    leadType={selectedClient?.lead_type}
+                />
 
                 <MobileBottomSheet
                     open={moreActionsSheetOpen}

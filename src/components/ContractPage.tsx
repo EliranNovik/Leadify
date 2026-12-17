@@ -2214,6 +2214,8 @@ const ContractPage: React.FC<{
 
   // Track last content hash to prevent unnecessary updates
   const lastContentHashRef = useRef<string>('');
+  const readonlyViewCacheRef = useRef<{ key: string; node: React.ReactNode }>({ key: '', node: null });
+  const readonlyCacheHitLogsRef = useRef(0);
   const lastEditingStateRef = useRef<boolean>(false);
 
   // Ref for contract content area (for PDF generation)
@@ -7255,11 +7257,42 @@ const ContractPage: React.FC<{
                   style={{ minHeight: '100%' }}
                 >
                   {(() => {
+                    // #region agent log
+                    const debugContractRenderStarted = performance.now();
+                    // #endregion
                     // Draft employee contracts follow live template; others prefer saved custom_content
                     let contentToRender = resolveContractBodyContent(contract, template);
+                    let readonlyKey = '';
 
                     if (contentToRender) {
                       const contentStr = JSON.stringify(contentToRender);
+                      let contentStamp = contentStr.length;
+                      for (let i = 0; i < contentStr.length; i += 48) {
+                        contentStamp = (contentStamp * 33 + contentStr.charCodeAt(i)) | 0;
+                      }
+                      readonlyKey = [
+                        contentStamp,
+                        customPricing?.final_amount,
+                        customPricing?.applicant_count,
+                        customPricing?.currency,
+                        customPricing?.discount_amount,
+                        client?.name,
+                        client?.email,
+                        client?.phone,
+                        editing,
+                        renderKey,
+                        contract?.status,
+                        JSON.stringify(clientInputs),
+                      ].join('|');
+                      if (readonlyViewCacheRef.current.key === readonlyKey && readonlyViewCacheRef.current.node) {
+                        // #region agent log
+                        if (readonlyCacheHitLogsRef.current < 6) {
+                          readonlyCacheHitLogsRef.current += 1;
+                          fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',runId:'post-fix',hypothesisId:'H2',location:'ContractPage.tsx:readonly',message:'contract readonly cache hit',data:{ms:Math.round(performance.now()-debugContractRenderStarted)},timestamp:Date.now()})}).catch(()=>{});
+                        }
+                        // #endregion
+                        return readonlyViewCacheRef.current.node;
+                      }
                       if (/\{\{text\}\}/.test(contentStr) || /\{\{signature\}\}/.test(contentStr) || contentStr.includes('text-field-placeholder') || contentStr.includes('signature-placeholder')) {
                         contentToRender = preprocessTemplatePlaceholders(contentToRender);
                       }
@@ -7267,6 +7300,7 @@ const ContractPage: React.FC<{
 
                     // Process content to fill placeholders but keep {{text}}, {{date}}, and {{signature}}
                     if (contentToRender && customPricing && client) {
+                      const debugFillStarted = performance.now();
                       const processedContent = fillPlaceholdersInTiptapContent(
                         JSON.parse(JSON.stringify(contentToRender)),
                         customPricing,
@@ -7275,9 +7309,23 @@ const ContractPage: React.FC<{
                         editing,
                         { current: 0 }
                       );
-                      return renderTiptapContent(processedContent, '', false, signaturePads, undefined, undefined, !editing, { text: 0, signature: 0 });
+                      const debugFillMs = Math.round(performance.now() - debugFillStarted);
+                      const debugWalkStarted = performance.now();
+                      const rendered = renderTiptapContent(processedContent, '', false, signaturePads, undefined, undefined, !editing, { text: 0, signature: 0 });
+                      if (readonlyKey) readonlyViewCacheRef.current = { key: readonlyKey, node: rendered };
+                      // #region agent log
+                      const debugContractRenderMs = Math.round(performance.now() - debugContractRenderStarted);
+                      if (debugContractRenderMs > 40) fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',runId:'post-fix',hypothesisId:'H2',location:'ContractPage.tsx:readonly',message:'contract readonly rebuild',data:{ms:debugContractRenderMs,fillMs:debugFillMs,walkMs:Math.round(performance.now()-debugWalkStarted),chars:JSON.stringify(contentToRender).length},timestamp:Date.now()})}).catch(()=>{});
+                      // #endregion
+                      return rendered;
                     }
-                    return renderTiptapContent(contentToRender || { type: 'doc', content: [] }, '', false, signaturePads, undefined, undefined, !editing, { text: 0, signature: 0 });
+                    const rendered = renderTiptapContent(contentToRender || { type: 'doc', content: [] }, '', false, signaturePads, undefined, undefined, !editing, { text: 0, signature: 0 });
+                    if (readonlyKey) readonlyViewCacheRef.current = { key: readonlyKey, node: rendered };
+                    // #region agent log
+                    const debugContractRenderMs = Math.round(performance.now() - debugContractRenderStarted);
+                    if (debugContractRenderMs > 40) fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H2',location:'ContractPage.tsx:readonly',message:'contract readonly rebuild',data:{ms:debugContractRenderMs,chars:(contentToRender ? JSON.stringify(contentToRender).length : 0)},timestamp:Date.now()})}).catch(()=>{});
+                    // #endregion
+                    return rendered;
                   })()}
                 </div>
               )}

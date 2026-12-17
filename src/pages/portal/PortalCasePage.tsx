@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import PortalLayout from './PortalLayout';
@@ -287,6 +287,18 @@ const PortalCaseContent: React.FC<{
 };
 
 const PortalCasePageInner: React.FC = () => {
+  const debugPortalCaseRenderStart = performance.now();
+  // #region agent log
+  const debugPortalCaseSlowLogs = useRef(0);
+  useEffect(() => {
+    const ms = Math.round(performance.now() - debugPortalCaseRenderStart);
+    const first = debugPortalCaseSlowLogs.current === 0;
+    if ((first || ms > 80) && debugPortalCaseSlowLogs.current < 8) {
+      debugPortalCaseSlowLogs.current += 1;
+      fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H19',location:'PortalCasePage.tsx:render',message:'portal case render',data:{ms,path:window.location.pathname},timestamp:Date.now()})}).catch(()=>{});
+    }
+  });
+  // #endregion
   const { loading, valid, leadSummary, contact, logout, refresh, leadRef } = usePortalSession(true);
 
   if (loading) {

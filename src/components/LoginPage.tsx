@@ -51,6 +51,12 @@ const LoginPage: React.FC = () => {
   const location = useLocation();
   const year = new Date().getFullYear();
 
+  useEffect(() => {
+    // #region agent log
+    fetch('http://127.0.0.1:7749/ingest/9c9678ba-e2f1-4674-912c-04bfd28cdf03',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'c66c1d'},body:JSON.stringify({sessionId:'c66c1d',hypothesisId:'H1',location:'LoginPage.tsx:mount',message:'login page mounted',data:{msSinceNav:Math.round(performance.now())},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
+  }, []);
+
   const resolvePostLoginDestination = (): string => {
     const params = new URLSearchParams(location.search);
     return resolvePostLoginPath({
