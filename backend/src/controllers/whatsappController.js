@@ -1154,22 +1154,17 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
       );
     }
 
-    // Determine the best sender name to use
+    // Keep the WhatsApp profile name from the webhook. A matched lead name is only a fallback.
     let senderName;
-    if (matchingLeads.length > 0) {
-      // Use the first matching lead's name
+    if (profileName) {
+      senderName = profileName;
+      console.log('✅ Using WhatsApp profile name from webhook:', profileName);
+    } else if (matchingLeads.length > 0) {
       senderName = matchingLeads[0].data.name || 'Unknown Client';
     } else {
-      // For unknown leads, try to get the WhatsApp profile name from webhook
-      if (profileName) {
-        senderName = profileName;
-        console.log('✅ Using WhatsApp profile name from webhook:', profileName);
-      } else {
-        // Fallback: use a more user-friendly format for the phone number
-        const formattedPhone = phoneNumber.replace(/^972/, '0').replace(/(\d{3})(\d{3})(\d{4})/, '$1-$2-$3');
-        senderName = `WhatsApp User (${formattedPhone})`;
-        console.log('⚠️ No profile name available, using formatted phone:', formattedPhone);
-      }
+      const formattedPhone = phoneNumber.replace(/^972/, '0').replace(/(\d{3})(\d{3})(\d{4})/, '$1-$2-$3');
+      senderName = `WhatsApp User (${formattedPhone})`;
+      console.log('⚠️ No profile name available, using formatted phone:', formattedPhone);
     }
     if (isSystemNotice) senderName = 'WhatsApp notice';
 

@@ -151,7 +151,7 @@ async function ingestHistory(value, wabaId, processIncomingMessage) {
         const fromDigits = digits(message.from);
         const outbound = Boolean(fromDigits && customerDigits && fromDigits !== customerDigits)
           || (displayPhone && fromDigits === displayPhone);
-        const saved = await processIncomingMessage(message, [], {
+        const saved = await processIncomingMessage(message, value.contacts || [], {
           businessPhoneNumberId: phoneNumberId,
           wabaId,
           customerPhone: customer,

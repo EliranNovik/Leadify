@@ -223,6 +223,10 @@ const AppContentInner: React.FC = () => {
     () => location.pathname === '/calendar' || location.pathname === '/outlook-calendar',
     [location.pathname],
   );
+  const isMyWhatsAppPage = useMemo(
+    () => location.pathname === '/my-whatsapp',
+    [location.pathname],
+  );
   const isClientsRoute = useMemo(
     () => location.pathname === '/clients' || location.pathname.startsWith('/clients/'),
     [location.pathname],
@@ -279,6 +283,7 @@ const AppContentInner: React.FC = () => {
       !isFullBleedEditorPage &&
       !isDrivePage &&
       !isLeadTimeReportPage &&
+      !isMyWhatsAppPage &&
       !(isExternalUser && !isLoadingExternal),
     [
       isAdminPage,
@@ -290,6 +295,7 @@ const AppContentInner: React.FC = () => {
       isFullBleedEditorPage,
       isDrivePage,
       isLeadTimeReportPage,
+      isMyWhatsAppPage,
       isExternalUser,
       isLoadingExternal,
     ],
@@ -1102,7 +1108,7 @@ const AppContentInner: React.FC = () => {
               {/* Always mount Sidebar so it does not reload when navigating; hide on full-width pages */}
               <div
                 className={
-                  isSignedSalesPage || isCaseManagerPage || isFullBleedEditorPage || isLeadTimeReportPage
+                  isSignedSalesPage || isCaseManagerPage || isFullBleedEditorPage || isLeadTimeReportPage || isMyWhatsAppPage
                     ? 'hidden'
                     : undefined
                 }
@@ -1186,6 +1192,8 @@ const AppContentInner: React.FC = () => {
                       ? 'overflow-hidden flex flex-col'
                       : isCalendarPage
                         ? 'max-md:overflow-x-hidden max-md:overflow-y-auto md:overflow-hidden md:flex md:flex-col'
+                        : isMyWhatsAppPage
+                          ? 'overflow-hidden flex flex-col'
                         : 'overflow-y-auto overflow-x-hidden md:overflow-x-auto'
                   } ${
                     isClientDetailRoute

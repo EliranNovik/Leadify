@@ -20,7 +20,7 @@ import {
   sortWhatsAppMessagesBySentAt,
 } from '../lib/whatsappOptimisticMessage';
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
-import { latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
+import { COMPANY_WHATSAPP_LINE, isCompanyWhatsAppBusinessNumber, latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
 import { WhatsAppSystemNoticeLine } from '../components/whatsapp/WhatsAppSystemNoticeLine';
 import {
   archiveWhatsAppLeadPhone,
@@ -206,6 +206,7 @@ async function fetchUnconnectedWhatsAppInbound(): Promise<any[]> {
       .is('legacy_id', null)
       .not('phone_number', 'is', null)
       .neq('phone_number', '')
+      .or(`business_phone_number_id.is.null,business_phone_number_id.eq.${COMPANY_WHATSAPP_LINE.phoneNumberId}`)
       .order('sent_at', { ascending: false })
       .range(from, to);
     if (error) throw error;
@@ -245,7 +246,7 @@ async function fetchWhatsAppLeadThreadByPhone(
     maxRows: LEAD_THREAD_MAX,
   });
   rows.sort((a, b) => new Date(b?.sent_at || 0).getTime() - new Date(a?.sent_at || 0).getTime());
-  return dedupeWhatsAppLeadThreadRows(rows);
+  return dedupeWhatsAppLeadThreadRows(rows).filter((row) => isCompanyWhatsAppBusinessNumber(row.business_phone_number_id));
 }
 
 function extraPhonesForWhatsAppLead(lead: Pick<WhatsAppLead, 'stored_phone_number'> | null | undefined) {
@@ -1886,14 +1887,14 @@ const WhatsAppLeadsPage: React.FC = () => {
     try {
       const messagesData = await findWhatsAppMessagesMatchingPhone(supabase, selectedLead.phone_number, {
         extraPhones: extraPhonesForWhatsAppLead(selectedLead),
-        select: 'id, phone_number, lead_id, legacy_id, contact_id',
+        select: 'id, phone_number, lead_id, legacy_id, contact_id, business_phone_number_id',
       });
 
       const clientIds = new Set<string>();
       const legacyIds = new Set<number>();
       const contactIds = new Set<number>();
 
-      (messagesData || []).forEach((message: any) => {
+      (messagesData || []).filter((message: any) => isCompanyWhatsAppBusinessNumber(message.business_phone_number_id)).forEach((message: any) => {
         if (message.lead_id) clientIds.add(message.lead_id);
         if (message.legacy_id) legacyIds.add(message.legacy_id);
         if (message.contact_id) contactIds.add(message.contact_id);
@@ -2036,7 +2037,7 @@ const WhatsAppLeadsPage: React.FC = () => {
 
       const { data: messagesData, error: messagesError } = await supabase
         .from('whatsapp_messages')
-        .select('phone_number, lead_id, legacy_id, contact_id')
+        .select('phone_number, lead_id, legacy_id, contact_id, business_phone_number_id')
         .in('phone_number', phoneNumbers)
         .or('lead_id.not.is.null,legacy_id.not.is.null,contact_id.not.is.null');
 
@@ -2047,7 +2048,9 @@ const WhatsAppLeadsPage: React.FC = () => {
 
       const newConnectionsMap = new Map<string, boolean>();
       const connectedMessages = (messagesData || []).filter(
-        (message: any) => message.lead_id || message.legacy_id || message.contact_id,
+        (message: any) =>
+          isCompanyWhatsAppBusinessNumber(message.business_phone_number_id) &&
+          (message.lead_id || message.legacy_id || message.contact_id),
       );
 
       leadsList.forEach((lead) => {

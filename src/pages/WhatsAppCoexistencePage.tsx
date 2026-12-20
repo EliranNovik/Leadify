@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
-import { MagnifyingGlassIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline';
 import { FaWhatsapp } from 'react-icons/fa';
 import toast from 'react-hot-toast';
 import { useAuthContext } from '../contexts/AuthContext';
@@ -16,6 +17,7 @@ import {
   WHATSAPP_BUBBLE_TEXT_CLASS,
   WHATSAPP_CHAT_BUBBLE_META_CLASS,
   WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS,
+  WHATSAPP_CHAT_HEADER_GLASS_CLASS,
   WHATSAPP_CHAT_THREAD_BG_CLASS,
   WHATSAPP_INCOMING_BUBBLE_CLASS,
   WHATSAPP_OUTGOING_BUBBLE_CLASS,
@@ -54,10 +56,23 @@ type ChatRow = {
 
 type PartyLabels = {
   contacts: Record<number, string>;
-  leads: Record<string, { name: string; number: string }>;
-  legacy: Record<number, { name: string; number: string }>;
+  leads: Record<string, { name: string; number: string; source: string; createdAt: string }>;
+  legacy: Record<number, { name: string; number: string; source: string; createdAt: string }>;
   leadContactIds: Record<string, number>;
   legacyContactIds: Record<number, number>;
+};
+
+type ConnectedLead = {
+  key: string;
+  name: string;
+  number: string;
+  path: string;
+};
+
+type ConnectedContact = {
+  id: number;
+  name: string;
+  path: string;
 };
 
 type SignupInfo = {
@@ -73,14 +88,9 @@ function formatWhen(value: string | null) {
   if (!value) return '';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
-  const now = new Date();
-  if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-  }
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return date.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' });
+  const day = date.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' });
+  const time = date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return `${day} ${time}`;
 }
 
 function formatBubbleTime(value: string | null) {
@@ -106,19 +116,131 @@ function formatDateSeparator(value: string | null) {
 
 function threadKey(row: ChatRow) {
   const line = row.business_phone_number_id || '';
+  const phone = String(row.phone_number || '').replace(/\D/g, '');
+  if (phone) return `${line}:p:${phone}`;
   const person = row.contact_id != null
     ? `c:${row.contact_id}`
     : row.lead_id
       ? `l:${row.lead_id}`
       : row.legacy_id != null
         ? `g:${row.legacy_id}`
-        : `p:${row.phone_number || ''}`;
-  const home = row.lead_id
-    ? `l:${row.lead_id}`
-    : row.legacy_id != null
-      ? `g:${row.legacy_id}`
-      : '';
-  return `${line}:${person}:${home}`;
+        : 'unknown';
+  return `${line}:${person}`;
+}
+
+function formatWhatsAppNumber(phone: string | null | undefined) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  return digits ? `+${digits}` : String(phone || '');
+}
+
+function formatEmployeeLineNumber(phone: string | null | undefined) {
+  const raw = String(phone || '').trim();
+  if (/[\s-]/.test(raw)) return raw;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return `+1 ${digits.slice(1, 4)}-${digits.slice(4, 7)}-${digits.slice(7)}`;
+  }
+  if (digits.length === 12 && digits.startsWith('972')) {
+    return `+972 ${digits.slice(3, 5)}-${digits.slice(5, 8)}-${digits.slice(8)}`;
+  }
+  return formatWhatsAppNumber(raw);
+}
+
+function whatsAppDisplayName(messages: ChatRow[], phone: string) {
+  const digits = phone.replace(/\D/g, '');
+  for (const row of messages) {
+    if (row.direction !== 'in') continue;
+    const name = String(row.sender_name || '').trim();
+    if (!name || name === phone || name.replace(/\D/g, '') === digits || /^\d+$/.test(name)) continue;
+    if (name.startsWith('WhatsApp User')) continue;
+    return name;
+  }
+  return 'Unknown contact';
+}
+
+function earliestSentAt(messages: ChatRow[]) {
+  return messages.reduce((earliest, row) => {
+    const sent = row.sent_at || '';
+    if (!sent) return earliest;
+    if (!earliest || sent < earliest) return sent;
+    return earliest;
+  }, '');
+}
+
+/** A new WhatsApp inquiry converted from the company WhatsApp leads page. */
+function leadEnteredAsWhatsAppLead(source: string, createdAt: string, firstMessageAt: string) {
+  if (source !== 'WhatsApp') return false;
+  if (!createdAt || !firstMessageAt) return true;
+  return new Date(createdAt).getTime() + 1000 >= new Date(firstMessageAt).getTime();
+}
+
+function threadEnteredAsWhatsAppLead(messages: ChatRow[], labels: PartyLabels) {
+  const linked = messages.filter((row) => row.lead_id || row.legacy_id != null);
+  if (!linked.length) return true;
+  const firstMessageAt = earliestSentAt(messages);
+  return linked.every((row) => {
+    if (row.lead_id) {
+      const lead = labels.leads[row.lead_id];
+      if (!lead) return false;
+      return leadEnteredAsWhatsAppLead(lead.source, lead.createdAt, firstMessageAt);
+    }
+    if (row.legacy_id != null) {
+      const lead = labels.legacy[row.legacy_id];
+      if (!lead) return false;
+      return leadEnteredAsWhatsAppLead(lead.source, lead.createdAt, firstMessageAt);
+    }
+    return false;
+  });
+}
+
+function collectConnections(messages: ChatRow[], labels: PartyLabels) {
+  const leads: ConnectedLead[] = [];
+  const contacts: ConnectedContact[] = [];
+  const seenLeads = new Set<string>();
+  const seenContacts = new Set<number>();
+
+  const addContact = (contactId: number | null | undefined) => {
+    if (contactId == null || seenContacts.has(contactId)) return;
+    seenContacts.add(contactId);
+    contacts.push({
+      id: contactId,
+      name: labels.contacts[contactId] || 'Contact',
+      path: buildContactBridgeRoute(contactId),
+    });
+  };
+
+  for (const row of messages) {
+    if (row.lead_id && !seenLeads.has(`lead:${row.lead_id}`)) {
+      seenLeads.add(`lead:${row.lead_id}`);
+      const lead = labels.leads[row.lead_id];
+      if (lead?.number) {
+        leads.push({
+          key: `lead:${row.lead_id}`,
+          name: lead.name || lead.number,
+          number: lead.number,
+          path: `/clients/${encodeURIComponent(lead.number)}`,
+        });
+      }
+      addContact(row.contact_id ?? labels.leadContactIds[row.lead_id]);
+    }
+    if (row.legacy_id != null && !seenLeads.has(`legacy:${row.legacy_id}`)) {
+      seenLeads.add(`legacy:${row.legacy_id}`);
+      const lead = labels.legacy[row.legacy_id];
+      const number = lead?.number || String(row.legacy_id);
+      leads.push({
+        key: `legacy:${row.legacy_id}`,
+        name: lead?.name || number,
+        number,
+        path: `/clients/${encodeURIComponent(String(row.legacy_id))}`,
+      });
+      addContact(row.contact_id ?? labels.legacyContactIds[row.legacy_id]);
+    }
+    addContact(row.contact_id);
+  }
+
+  leads.sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
+  contacts.sort((a, b) => a.name.localeCompare(b.name));
+  return { leads, contacts };
 }
 
 function dedupeThread(messages: ChatRow[]) {
@@ -196,11 +318,16 @@ const WhatsAppCoexistencePage: React.FC = () => {
     legacyContactIds: {},
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+  const [numbersOpen, setNumbersOpen] = useState(false);
+  const numbersButtonRef = useRef<HTMLButtonElement>(null);
+  const [numbersMenuStyle, setNumbersMenuStyle] = useState<React.CSSProperties>({});
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const connectionsButtonRef = useRef<HTMLButtonElement>(null);
+  const [connectionsMenuStyle, setConnectionsMenuStyle] = useState<React.CSSProperties>({});
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [notice, setNotice] = useState('');
-  const [backendReady, setBackendReady] = useState<boolean | null>(null);
-  const [databaseReady, setDatabaseReady] = useState<boolean | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -208,10 +335,6 @@ const WhatsAppCoexistencePage: React.FC = () => {
       const headers = await authHeader();
       const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/mine'), { headers });
       const body = await response.json().catch(() => ({}));
-      if (body.setup) {
-        setBackendReady(Boolean(body.setup.backendEnv));
-        setDatabaseReady(Boolean(body.setup.database));
-      }
       if (!response.ok) {
         setNotice(body.error || 'Could not load your WhatsApp numbers.');
         setNumbers([]);
@@ -233,11 +356,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
         .order('sent_at', { ascending: false })
         .limit(400);
       if (error) {
-        if (error.message.includes('business_phone_number_id') || error.message.includes('ingest_source')) {
-          setDatabaseReady(false);
-        } else {
-          setNotice('Could not load the chats.');
-        }
+        setNotice('Could not load the chats.');
         setRows([]);
         return;
       }
@@ -247,8 +366,8 @@ const WhatsAppCoexistencePage: React.FC = () => {
       const legacyIds = [...new Set(chatRows.map((row) => row.legacy_id).filter((id): id is number => id != null))];
       const [leadRes, legacyRes, newLinks, legacyLinks] = await Promise.all([
         leadIds.length
-          ? supabase.from('leads').select('id, name, lead_number').in('id', leadIds)
-          : Promise.resolve({ data: [] as Array<{ id: string; name: string | null; lead_number: string | null }> }),
+          ? supabase.from('leads').select('id, name, lead_number, source, created_at').in('id', leadIds)
+          : Promise.resolve({ data: [] as Array<{ id: string; name: string | null; lead_number: string | null; source: string | null; created_at: string | null }> }),
         legacyIds.length
           ? supabase.from('leads_lead').select('id, name, lead_number').in('id', legacyIds)
           : Promise.resolve({ data: [] as Array<{ id: number; name: string | null; lead_number: string | null }> }),
@@ -287,12 +406,16 @@ const WhatsAppCoexistencePage: React.FC = () => {
         nextLabels.leads[String(lead.id)] = {
           name: lead.name || '',
           number: lead.lead_number || '',
+          source: lead.source || '',
+          createdAt: lead.created_at || '',
         };
       }
       for (const lead of legacyRes.data || []) {
         nextLabels.legacy[Number(lead.id)] = {
           name: lead.name || '',
           number: lead.lead_number || String(lead.id),
+          source: '',
+          createdAt: '',
         };
       }
       setLabels(nextLabels);
@@ -320,30 +443,28 @@ const WhatsAppCoexistencePage: React.FC = () => {
       map.set(key, list);
     }
     return Array.from(map.entries())
+      .filter(([, bundled]) => !threadEnteredAsWhatsAppLead(bundled, labels))
       .map(([key, bundled]) => {
         const messages = dedupeThread(bundled);
-        const sample = messages.find((row) => row.contact_id != null) || messages[0];
+        const connections = collectConnections(bundled, labels);
+        const primaryLead = connections.leads[0];
+        const sample = messages.find((row) => row.lead_id || row.legacy_id != null) || messages.find((row) => row.contact_id != null) || messages[0];
         const contactId = sample?.contact_id
           ?? (sample?.lead_id ? labels.leadContactIds[sample.lead_id] : null)
           ?? (sample?.legacy_id != null ? labels.legacyContactIds[sample.legacy_id] : null)
+          ?? connections.contacts[0]?.id
           ?? null;
-        const lead = sample?.lead_id ? labels.leads[sample.lead_id] : undefined;
-        const legacy = sample?.legacy_id != null ? labels.legacy[sample.legacy_id] : undefined;
-        const contactName = contactId != null ? labels.contacts[contactId] : '';
-        const title = contactName || lead?.name || legacy?.name || sample?.sender_name || sample?.phone_number || 'Unknown';
-        const leadNumber = lead?.number || legacy?.number || '';
-        const leadPath = sample?.lead_id && lead?.number
-          ? `/clients/${encodeURIComponent(lead.number)}`
-          : sample?.legacy_id != null
-            ? `/clients/${encodeURIComponent(String(sample.legacy_id))}`
-            : null;
+        const phone = sample?.phone_number || '';
+        const title = whatsAppDisplayName(messages, phone);
         return {
           key,
           title,
-          detail: sample?.phone_number || '',
-          leadNumber,
-          leadPath,
+          detail: formatWhatsAppNumber(phone),
+          leadNumber: primaryLead?.number || '',
+          leadPath: primaryLead?.path || null,
           contactId,
+          connectedLeads: connections.leads,
+          connectedContacts: connections.contacts,
           lineId: sample?.business_phone_number_id || '',
           latest: messages[0],
           messages: [...messages].reverse(),
@@ -352,20 +473,45 @@ const WhatsAppCoexistencePage: React.FC = () => {
       .sort((a, b) => String(b.latest?.sent_at || '').localeCompare(String(a.latest?.sent_at || '')));
   }, [labels, rows]);
 
+  useEffect(() => {
+    if (!numbers.length) {
+      setSelectedLineId(null);
+      return;
+    }
+    setSelectedLineId((current) => (
+      current && numbers.some((item) => item.phone_number_id === current)
+        ? current
+        : numbers[0].phone_number_id
+    ));
+  }, [numbers]);
+
+  const lineThreads = useMemo(() => {
+    if (!selectedLineId) return threads;
+    return threads.filter((thread) => thread.lineId === selectedLineId);
+  }, [selectedLineId, threads]);
+
   const visibleThreads = useMemo(() => {
     const query = contactQuery.trim().toLowerCase();
-    if (!query) return threads;
+    if (!query) return lineThreads;
     const queryDigits = query.replace(/\D/g, '');
-    return threads.filter((thread) => {
-      const text = `${thread.title} ${thread.detail} ${thread.leadNumber}`.toLowerCase();
+    return lineThreads.filter((thread) => {
+      const leadText = thread.connectedLeads.map((lead) => `${lead.name} ${lead.number}`).join(' ');
+      const contactText = thread.connectedContacts.map((contact) => contact.name).join(' ');
+      const text = `${thread.title} ${thread.detail} ${thread.leadNumber} ${leadText} ${contactText}`.toLowerCase();
       if (text.includes(query)) return true;
       if (!queryDigits) return false;
-      const digits = `${thread.detail} ${thread.leadNumber}`.replace(/\D/g, '');
+      const digits = `${thread.detail} ${thread.leadNumber} ${thread.connectedLeads.map((lead) => lead.number).join(' ')}`.replace(/\D/g, '');
       return digits.includes(queryDigits);
     });
-  }, [contactQuery, threads]);
+  }, [contactQuery, lineThreads]);
 
-  const selected = threads.find((thread) => thread.key === selectedKey) || threads[0] || null;
+  const selected = lineThreads.find((thread) => thread.key === selectedKey) || lineThreads[0] || null;
+  const selectedNumber = numbers.find((item) => item.phone_number_id === selectedLineId) || numbers[0] || null;
+
+  useEffect(() => {
+    setConnectionsOpen(false);
+    setNumbersOpen(false);
+  }, [selected?.key, selectedLineId]);
   const returnHandled = useRef(false);
 
   const finishConnect = useCallback(async (code: string, signup: SignupInfo, redirectUri = '') => {
@@ -470,32 +616,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
     }
   };
 
-  const setup = [
-    {
-      label: 'VITE_META_APP_ID and VITE_META_WHATSAPP_CONFIG_ID',
-      done: Boolean(META_APP_ID && META_CONFIG_ID),
-      hide: false,
-    },
-    {
-      label: 'META_APP_ID and META_APP_SECRET',
-      done: backendReady === true,
-      hide: false,
-    },
-    {
-      label: 'sql/2026-12-16_whatsapp_coexistence.sql',
-      done: databaseReady === true,
-      hide: false,
-    },
-    {
-      label: `${pageRedirectUri()} as a Meta redirect URI`,
-      done: numbers.length > 0,
-      hide: window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1',
-    },
-  ].filter((item) => !item.hide);
-  const openSteps = setup.filter((item) => !item.done);
-  const doneSteps = setup.filter((item) => item.done);
-
-  if (!sessionCheckComplete || authLoading || !isAdmin) {
+  if (!sessionCheckComplete || authLoading || !isAdmin || (loading && numbers.length === 0)) {
     return (
       <div className="flex min-h-[calc(100vh-5rem)] items-center justify-center">
         <span className="loading loading-spinner loading-md" />
@@ -503,42 +624,20 @@ const WhatsAppCoexistencePage: React.FC = () => {
     );
   }
 
-  if (!threads.length) {
+  if (numbers.length === 0) {
     return (
       <div className="flex min-h-[calc(100vh-5rem)] items-center justify-center px-4">
-        <div className="w-full max-w-md rounded-3xl border border-base-200 bg-white px-8 py-8 shadow-[0_20px_50px_-24px_rgba(15,23,42,0.35)]">
-          <div className="mb-5 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#25D366] text-white">
+        <div className="w-full max-w-sm rounded-3xl border border-base-200 bg-white px-8 py-8 text-center shadow-[0_20px_50px_-24px_rgba(15,23,42,0.35)]">
+          <div className="mx-auto mb-5 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#25D366] text-white">
             <svg viewBox="0 0 24 24" className="h-6 w-6" fill="currentColor" aria-hidden="true">
               <path d="M12.04 2C6.58 2 2.15 6.4 2.15 11.83c0 1.74.46 3.44 1.34 4.94L2 22l5.39-1.41a10 10 0 0 0 4.65 1.12h.01c5.46 0 9.89-4.4 9.89-9.83C21.94 6.4 17.5 2 12.04 2zm5.76 14.05c-.24.68-1.4 1.25-1.94 1.33-.5.07-1.12.1-1.81-.11-.41-.13-.95-.31-1.64-.6-2.88-1.25-4.76-4.15-4.9-4.35-.14-.19-1.17-1.55-1.17-2.96s.74-2.1 1-2.39c.26-.28.57-.35.76-.35h.55c.17 0 .41-.07.64.49.24.58.82 2 .89 2.15.07.14.12.31.02.5-.1.19-.14.31-.28.48-.14.17-.3.37-.42.5-.14.14-.28.29-.12.56.16.26.7 1.15 1.5 1.86 1.03.92 1.9 1.2 2.17 1.34.26.14.42.12.57-.07.16-.19.66-.77.84-1.03.17-.26.35-.22.58-.13.24.1 1.5.71 1.76.84.26.12.43.19.49.29.07.1.07.61-.17 1.29z" />
             </svg>
           </div>
           <h1 className="text-xl font-semibold tracking-tight">My WhatsApp</h1>
-          <p className="mt-1 text-sm text-base-content/60">
-            {openSteps.length ? `${openSteps.length} still to set up` : 'Ready to connect'}
-          </p>
-          <ul className="mt-6 space-y-2">
-            {[...openSteps, ...doneSteps].map((item) => (
-              <li key={item.label} className="flex items-start gap-3 text-sm">
-                <span
-                  className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${item.done ? 'border-emerald-500 bg-emerald-500 text-white' : 'border-base-300 bg-white'}`}
-                  aria-hidden="true"
-                >
-                  {item.done ? '✓' : ''}
-                </span>
-                <span className={item.done ? 'text-base-content/40 line-through' : 'text-base-content'}>{item.label}</span>
-              </li>
-            ))}
-          </ul>
-          {numbers.length > 0 && (
-            <p className="mt-5 text-sm text-base-content/70">
-              {numbers.map((number) => number.display_phone_number || number.phone_number_id).join(', ')}
-              {' · '}
-              {numbers[0]?.history_sync_status || 'pending'}
-            </p>
-          )}
+          <p className="mt-1 text-sm text-base-content/60">Connect your WhatsApp number to see the chats.</p>
           {notice && <p className="mt-4 text-sm text-rose-600">{notice}</p>}
           <button type="button" className="btn btn-primary mt-6 w-full" onClick={() => void connect()} disabled={connecting}>
-            {connecting ? 'Connecting…' : 'Connect my WhatsApp'}
+            {connecting ? 'Connecting…' : 'Connect your number'}
           </button>
         </div>
       </div>
@@ -549,7 +648,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
 
   return (
     <div
-      className={`flex h-[calc(100dvh-3.5rem)] min-h-0 flex-col overflow-hidden md:flex-row ${WHATSAPP_CHAT_THREAD_BG_CLASS} ${whatsAppTheme.rootClass}`}
+      className={`flex h-full min-h-0 flex-col overflow-hidden md:flex-row ${WHATSAPP_CHAT_THREAD_BG_CLASS} ${whatsAppTheme.rootClass}`}
       data-theme={whatsAppTheme.isDark ? 'dark' : 'light'}
     >
       <WhatsAppThemeStyles />
@@ -557,20 +656,93 @@ const WhatsAppCoexistencePage: React.FC = () => {
         .wa-chat-sheet .wa-bubble-in { background-color: #f3f4f6; }
         .wa-dark .wa-chat-sheet .wa-bubble-in { background-color: #202c33; color: #e9edef; }
       `}</style>
-      <div className={`flex max-h-[38vh] w-full shrink-0 flex-col border-b border-gray-200 bg-gray-100 md:h-full md:max-h-none md:w-96 md:shrink-0 md:border-b-0 md:border-r 2xl:md:w-[28rem] ${WHATSAPP_PANEL_EDGE_CLASS}`}>
+      <div className={`flex h-[38vh] min-h-0 w-full shrink-0 flex-col overflow-hidden border-b border-gray-200 bg-gray-100 md:h-full md:w-96 md:shrink-0 md:border-b-0 md:border-r 2xl:md:w-[28rem] ${WHATSAPP_PANEL_EDGE_CLASS}`}>
         <div className="flex-none px-4 pb-3 pt-4">
           <div className="flex items-center gap-3">
             <FaWhatsapp className="h-7 w-7 flex-shrink-0 text-green-600" />
             <h1 className="text-xl font-semibold tracking-tight text-gray-900">Contacts</h1>
-            <button
-              type="button"
-              className="btn btn-ghost btn-xs ml-auto"
-              onClick={() => void connect()}
-              disabled={connecting}
-            >
-              {connecting ? 'Connecting…' : 'Connect'}
-            </button>
+            <div className="ml-auto flex items-center gap-1">
+              {numbers.length > 1 && (
+                <button
+                  ref={numbersButtonRef}
+                  type="button"
+                  className="inline-flex h-8 max-w-[12.5rem] items-center gap-1 rounded-full border-0 bg-gray-100 px-3 text-xs font-medium text-gray-600 hover:bg-gray-200"
+                  aria-expanded={numbersOpen}
+                  aria-haspopup="menu"
+                  aria-label="Switch WhatsApp number"
+                  onClick={() => {
+                    const rect = numbersButtonRef.current?.getBoundingClientRect();
+                    if (rect) {
+                      const width = 240;
+                      const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+                      const top = rect.bottom + 8;
+                      setNumbersMenuStyle({
+                        position: 'fixed',
+                        top,
+                        left,
+                        width,
+                        maxHeight: Math.min(280, Math.max(120, window.innerHeight - top - 8)),
+                        zIndex: 60,
+                      });
+                    }
+                    setNumbersOpen((open) => !open);
+                    setConnectionsOpen(false);
+                  }}
+                >
+                  <span className="truncate">{formatEmployeeLineNumber(selectedNumber?.display_phone_number) || 'Number'}</span>
+                  <ChevronDownIcon className="h-3.5 w-3.5 flex-shrink-0" />
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-circle btn-ghost btn-sm"
+                onClick={() => void connect()}
+                disabled={connecting}
+                aria-label="Add a number"
+                title="Add a number"
+              >
+                {connecting ? <span className="loading loading-spinner loading-xs" /> : <PlusIcon className="h-5 w-5" />}
+              </button>
+            </div>
           </div>
+          {numbersOpen && numbers.length > 1 && createPortal(
+            <>
+              <button
+                type="button"
+                className="fixed inset-0 z-50 cursor-default"
+                aria-label="Close number list"
+                onClick={() => setNumbersOpen(false)}
+              />
+              <div
+                role="menu"
+                style={numbersMenuStyle}
+                className="overflow-y-auto rounded-xl border border-gray-200 bg-white py-2 shadow-lg"
+              >
+                {numbers.map((item) => {
+                  const active = item.phone_number_id === selectedLineId;
+                  const label = formatEmployeeLineNumber(item.display_phone_number) || item.phone_number_id;
+                  return (
+                    <button
+                      key={item.phone_number_id}
+                      type="button"
+                      role="menuitem"
+                      className={`flex w-full items-center px-3 py-2 text-left text-sm ${
+                        active ? 'bg-green-50 font-medium text-gray-900' : 'text-gray-700 hover:bg-gray-50'
+                      }`}
+                      onClick={() => {
+                        setSelectedLineId(item.phone_number_id);
+                        setSelectedKey(null);
+                        setNumbersOpen(false);
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>,
+            document.body
+          )}
           <div className="relative mt-3">
             <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-gray-400" />
             <input
@@ -584,20 +756,14 @@ const WhatsAppCoexistencePage: React.FC = () => {
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">
           {visibleThreads.length === 0 ? (
-            <div className="px-4 py-8 text-center text-sm text-gray-500">No contacts match</div>
+            <div className="px-4 py-8 text-center text-sm text-gray-500">
+              {contactQuery.trim() ? 'No contacts match' : 'No contacts yet'}
+            </div>
           ) : null}
-          {visibleThreads.map((thread, index) => {
-            const previous = visibleThreads[index - 1];
-            const showLine = index === 0 || previous?.lineId !== thread.lineId;
-            const line = whatsAppLines.find((item) => item.phoneNumberId === thread.lineId);
+          {visibleThreads.map((thread) => {
             const active = selected?.key === thread.key;
             return (
               <div key={thread.key} className="border-b border-gray-200">
-                {showLine && (
-                  <div className="sticky top-0 bg-gray-100 px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-                    {line?.display || thread.lineId || 'WhatsApp'}
-                  </div>
-                )}
                 <div
                   role="button"
                   tabIndex={0}
@@ -612,20 +778,14 @@ const WhatsAppCoexistencePage: React.FC = () => {
                     active ? 'border-green-500 bg-green-50' : 'border-transparent hover:bg-gray-50'
                   }`}
                 >
-                  <WhatsAppAvatar name={thread.title} colorSeed={String(thread.contactId || thread.key)} size="md" />
+                  <WhatsAppAvatar name={thread.title === 'Unknown contact' ? '?' : thread.title} colorSeed={thread.detail || thread.key} size="md" />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="truncate font-medium text-gray-900">{thread.title}</span>
-                      <span className="ml-auto flex-none text-xs text-gray-400">{formatWhen(thread.latest?.sent_at || null)}</span>
+                      <span className="ml-auto flex-none whitespace-nowrap text-xs text-gray-400">{formatWhen(thread.latest?.sent_at || null)}</span>
                     </div>
-                    {thread.leadPath && thread.leadNumber ? (
-                      <Link
-                        to={thread.leadPath}
-                        onClick={(event) => event.stopPropagation()}
-                        className="block truncate font-mono text-[11px] leading-4 text-primary hover:underline"
-                      >
-                        {thread.leadNumber}
-                      </Link>
+                    {thread.detail ? (
+                      <div className="truncate text-[11px] leading-4 text-gray-500">{thread.detail}</div>
                     ) : null}
                     <div className="line-clamp-2 text-xs text-gray-500">
                       {thread.latest?.message || thread.latest?.message_type || 'No messages yet'}
@@ -637,9 +797,9 @@ const WhatsAppCoexistencePage: React.FC = () => {
           })}
         </div>
       </div>
-      <div className={`flex h-full min-w-0 flex-1 flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} p-3 xl:p-4`}>
+      <div className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${WHATSAPP_CHAT_THREAD_BG_CLASS} p-3 xl:p-4`}>
         <div className="wa-chat-sheet relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
-          <div className="absolute inset-x-0 top-0 z-40 flex items-center justify-between bg-white/70 px-3 py-1.5 backdrop-blur-xl supports-[backdrop-filter]:bg-white/55">
+          <div className={`absolute inset-x-0 top-0 z-40 flex items-center justify-between overflow-visible rounded-t-2xl px-3 py-1.5 ${WHATSAPP_CHAT_HEADER_GLASS_CLASS}`}>
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <FaWhatsapp className="h-5 w-5 flex-shrink-0 text-green-600" />
               {selected && (
@@ -650,15 +810,86 @@ const WhatsAppCoexistencePage: React.FC = () => {
                   </span>
                 </div>
               )}
-              {selected?.leadPath && selected.leadNumber && (
-                <Link to={selected.leadPath} className="btn btn-ghost btn-xs ml-2 shrink-0 font-mono">
-                  {selected.leadNumber}
-                </Link>
-              )}
-              {selected?.contactId != null && (
-                <Link to={buildContactBridgeRoute(selected.contactId)} className="btn btn-ghost btn-xs shrink-0">
-                  Contact board
-                </Link>
+              {selected && (selected.connectedLeads.length > 0 || selected.connectedContacts.length > 0) && (
+                <div className="relative ml-2 shrink-0">
+                  <button
+                    ref={connectionsButtonRef}
+                    type="button"
+                    className="inline-flex h-7 items-center gap-1 rounded-full border-0 bg-gray-100 px-3 text-xs font-medium text-gray-600 hover:bg-gray-200"
+                    aria-expanded={connectionsOpen}
+                    aria-haspopup="menu"
+                    onClick={() => {
+                      const rect = connectionsButtonRef.current?.getBoundingClientRect();
+                      if (rect) {
+                        const width = 288;
+                        const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+                        const top = rect.bottom + 8;
+                        setConnectionsMenuStyle({
+                          position: 'fixed',
+                          top,
+                          left,
+                          width,
+                          maxHeight: Math.min(320, Math.max(120, window.innerHeight - top - 8)),
+                          zIndex: 60,
+                        });
+                      }
+                      setConnectionsOpen((open) => !open);
+                    }}
+                  >
+                    Connected
+                    <ChevronDownIcon className="h-3.5 w-3.5" />
+                  </button>
+                  {connectionsOpen && createPortal(
+                    <>
+                      <button
+                        type="button"
+                        className="fixed inset-0 z-50 cursor-default"
+                        aria-label="Close connected leads"
+                        onClick={() => setConnectionsOpen(false)}
+                      />
+                      <div
+                        role="menu"
+                        style={connectionsMenuStyle}
+                        className="overflow-y-auto rounded-xl border border-gray-200 bg-white py-2 shadow-lg"
+                      >
+                        {selected.connectedLeads.length > 0 && (
+                          <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+                            Leads
+                          </div>
+                        )}
+                        {selected.connectedLeads.map((lead) => (
+                          <Link
+                            key={lead.key}
+                            to={lead.path}
+                            role="menuitem"
+                            className="flex flex-col px-3 py-2 hover:bg-gray-50"
+                            onClick={() => setConnectionsOpen(false)}
+                          >
+                            <span className="truncate text-sm font-medium text-gray-900">{lead.name}</span>
+                            <span className="truncate font-mono text-xs text-gray-500">{lead.number}</span>
+                          </Link>
+                        ))}
+                        {selected.connectedContacts.length > 0 && (
+                          <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+                            Contacts
+                          </div>
+                        )}
+                        {selected.connectedContacts.map((contact) => (
+                          <Link
+                            key={contact.id}
+                            to={contact.path}
+                            role="menuitem"
+                            className="block truncate px-3 py-2 text-sm text-gray-900 hover:bg-gray-50"
+                            onClick={() => setConnectionsOpen(false)}
+                          >
+                            {contact.name}
+                          </Link>
+                        ))}
+                      </div>
+                    </>,
+                    document.body
+                  )}
+                </div>
               )}
             </div>
             <WhatsAppThemeToggle
@@ -668,7 +899,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
             />
           </div>
           <div
-            className="scrollbar-hide min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 pb-4"
+            className="scrollbar-hide min-h-0 flex-1 space-y-6 overflow-x-hidden overflow-y-auto overscroll-contain px-4 pb-4"
             style={{ paddingTop: 52 }}
           >
             {(selected?.messages || []).map((message, index, list) => {
