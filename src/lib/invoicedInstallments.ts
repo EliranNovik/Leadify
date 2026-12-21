@@ -15,6 +15,7 @@
 import { supabase } from './supabase';
 import {
   createBoiDateRateConverter,
+  loadAccountingCurrenciesMap,
   resolvePaymentPlanBoiAsOfInput,
   toDateOnlyKey,
   type BoiDateRateConverter,
@@ -97,7 +98,11 @@ export function resolveLegacyPaymentCurrency(payment: any): string {
   }
 }
 
-/** Allocate a lead's subcontractor fee onto one installment (prefer due_percent, else amount share). */
+/**
+ * Allocate a lead's subcontractor fee onto one installment by that installment's share of the
+ * lead's full contract total. `due_percent` is per payment plan, so a 33% first payment on one
+ * plan is not 33% of a lead that also has another plan.
+ */
 export function allocateInvoicedSubcontractorFeeNis(params: {
   feeTotalNis: number;
   rowAmountNis: number;
@@ -106,8 +111,8 @@ export function allocateInvoicedSubcontractorFeeNis(params: {
 }): number {
   const fee = params.feeTotalNis || 0;
   if (fee <= 0) return 0;
-  if (params.duePercent > 0) return fee * (params.duePercent / 100);
   if (params.leadPlanTotalNis > 0) return fee * (params.rowAmountNis / params.leadPlanTotalNis);
+  if (params.duePercent > 0) return fee * (params.duePercent / 100);
   return 0;
 }
 
@@ -147,6 +152,30 @@ export async function fetchByIdChunks<T>(
     if (error) throw error;
     return data || [];
   });
+  return pages.flat();
+}
+
+/**
+ * Same id-chunking as `fetchByIdChunks`, then page each chunk. A chunk of leads can own more
+ * than one PostgREST page of payment rows, and an unpaged select silently drops the rest.
+ */
+export async function fetchPagedByIdChunks<T>(
+  ids: Array<string | number>,
+  chunkSize: number,
+  fetchPage: (
+    chunk: Array<string | number>,
+    from: number,
+    to: number,
+  ) => PromiseLike<{ data: T[] | null; error: any }>,
+): Promise<T[]> {
+  if (ids.length === 0) return [];
+  const chunks: Array<Array<string | number>> = [];
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    chunks.push(ids.slice(i, i + chunkSize));
+  }
+  const pages = await mapWithConcurrency(chunks, INVOICED_FETCH_CONCURRENCY, async (chunk) =>
+    fetchAllPagedRows<T>((from, to) => fetchPage(chunk, from, to)),
+  );
   return pages.flat();
 }
 
@@ -287,6 +316,7 @@ const NEW_PAYMENT_SELECT = `
   value,
   value_vat,
   currency,
+  currency_id,
   due_date,
   due_percent,
   cancel_date,
@@ -333,11 +363,11 @@ export function isExpenseInstallmentRow(payment: any, source: 'new' | 'legacy'):
 }
 
 const NEW_LEAD_SELECT = `
-  id, lead_number, name, handler, closer, category_id, category, subcontractor_fee
+  id, lead_number, name, handler, closer, category_id, category, subcontractor_fee, currency_id
 `;
 
 const LEGACY_LEAD_SELECT = `
-  id, lead_number, name, case_handler_id, closer_id, category_id, category, subcontractor_fee,
+  id, lead_number, name, case_handler_id, closer_id, category_id, category, subcontractor_fee, currency_id,
   handler_employee:tenants_employee!fk_leads_lead_case_handler_id(id, display_name)
 `;
 
@@ -657,6 +687,51 @@ export async function fetchInvoicedInstallments(
   )
     .map((id) => Number(id))
     .filter((id) => !Number.isNaN(id));
+
+  const [newPlanRowsForFeeBase, legacyPlanRowsForFeeBase, newFeeRows, legacyFeeRows] = await Promise.all([
+    fetchPagedByIdChunks(newLeadIds as Array<string | number>, 200, (chunk, from, to) =>
+      supabase
+        .from('payment_plans')
+        .select('id, lead_id, value, currency, currency_id, payment_order, paid, paid_at, due_date, cancel_date')
+        .in('lead_id', chunk as string[])
+        .is('cancel_date', null)
+        .order('id', { ascending: true })
+        .range(from, to),
+    ).catch((err) => {
+      console.warn('[invoiced] full new plan rows for fee base failed:', err);
+      return [] as any[];
+    }),
+    fetchPagedByIdChunks(legacyLeadIds, 200, (chunk, from, to) =>
+      supabase
+        .from('finances_paymentplanrow')
+        .select('id, lead_id, value, value_base, currency_id, order, actual_date, due_date, date, cancel_date')
+        .in('lead_id', chunk as number[])
+        .is('cancel_date', null)
+        .order('id', { ascending: true })
+        .range(from, to),
+    ).catch((err) => {
+      console.warn('[invoiced] full legacy plan rows for fee base failed:', err);
+      return [] as any[];
+    }),
+    fetchByIdChunks(newLeadIds as Array<string | number>, 500, (chunk) =>
+      supabase
+        .from('lead_subcontractor_fees')
+        .select('new_lead_id, amount, currency_id')
+        .in('new_lead_id', chunk as string[]),
+    ).catch((err) => {
+      console.warn('[invoiced] new fee rows failed:', err);
+      return [] as any[];
+    }),
+    fetchByIdChunks(legacyLeadIds, 500, (chunk) =>
+      supabase
+        .from('lead_subcontractor_fees')
+        .select('legacy_lead_id, amount, currency_id')
+        .in('legacy_lead_id', chunk as number[]),
+    ).catch((err) => {
+      console.warn('[invoiced] legacy fee rows failed:', err);
+      return [] as any[];
+    }),
+  ]);
   const legacyContactIds = Array.from(
     new Set(
       legacyPayments
@@ -773,6 +848,63 @@ export async function fetchInvoicedInstallments(
   });
 
   const boiConverter = await boiPromise;
+  await loadAccountingCurrenciesMap();
+
+  const leadPlanTotalNis = new Map<string, number>();
+  const leadFeeNis = new Map<string, number>();
+
+  for (const row of newPlanRowsForFeeBase) {
+    if (row?.cancel_date || isExpenseInstallmentRow(row, 'new')) continue;
+    const leadKey = String(row.lead_id || '');
+    if (!leadKey) continue;
+    const currency = row.currency
+      ? normalizeInvoicedCurrency(row.currency)
+      : row.currency_id != null && row.currency_id !== ''
+        ? Number(row.currency_id)
+        : 'NIS';
+    const rateAsOf = toDateOnlyKey(
+      resolvePaymentPlanBoiAsOfInput({
+        paid: row.paid,
+        paid_at: row.paid_at,
+        due_date: row.due_date,
+      }),
+    );
+    const amountNis = await boiConverter.toNis(Number(row.value || 0), currency, rateAsOf);
+    leadPlanTotalNis.set(leadKey, (leadPlanTotalNis.get(leadKey) || 0) + amountNis);
+  }
+
+  for (const row of legacyPlanRowsForFeeBase) {
+    if (row?.cancel_date || isExpenseInstallmentRow(row, 'legacy')) continue;
+    const leadKey = String(row.lead_id || '');
+    if (!leadKey) continue;
+    const rateAsOf = toDateOnlyKey(
+      resolvePaymentPlanBoiAsOfInput({
+        actual_date: row.actual_date,
+        due_date: row.due_date ?? row.date,
+      }),
+    );
+    const amountNis = await boiConverter.toNis(
+      Number(row.value || row.value_base || 0),
+      resolveLegacyPaymentCurrency(row),
+      rateAsOf,
+    );
+    leadPlanTotalNis.set(leadKey, (leadPlanTotalNis.get(leadKey) || 0) + amountNis);
+  }
+
+  const feeRowsByLead = new Map<string, Array<{ amount: number; currency_id: number | null }>>();
+  const addFeeRow = (leadKey: string, amount: unknown, currencyId: unknown) => {
+    if (!leadKey) return;
+    const n = Number(amount ?? 0);
+    if (!Number.isFinite(n) || n === 0) return;
+    const list = feeRowsByLead.get(leadKey) || [];
+    list.push({
+      amount: n,
+      currency_id: currencyId != null && currencyId !== '' ? Number(currencyId) : null,
+    });
+    feeRowsByLead.set(leadKey, list);
+  };
+  for (const fee of newFeeRows) addFeeRow(String(fee.new_lead_id || ''), fee.amount, fee.currency_id);
+  for (const fee of legacyFeeRows) addFeeRow(String(fee.legacy_lead_id || ''), fee.amount, fee.currency_id);
 
   const leadDisplayNumber = (lead: any, isNewLead: boolean): string => {
     if (!lead) return '';
@@ -786,8 +918,6 @@ export async function fetchInvoicedInstallments(
   const seen = new Set<string>();
   const installments: InvoicedInstallment[] = [];
   const excludedExpenses: InvoicedInstallment[] = [];
-  const leadPlanTotalNis = new Map<string, number>();
-  const leadFeeNis = new Map<string, number>();
 
   const prepare = async (
     payment: any,
@@ -840,16 +970,23 @@ export async function fetchInvoicedInstallments(
 
     const leadKey = String(payment.lead_id || lead.id);
     /*
-     * Excluded rows stay out of the fee base so the subcontractor fee spreads over contract value
-     * only. They are still valued and returned, so a caller can report what the exclusion removed.
+     * The fee is converted in the fee's own currency. Using the installment currency turned a
+     * shekel fee into dollars whenever the invoiced row was foreign.
      */
-    if (!excluded) {
-      leadPlanTotalNis.set(leadKey, (leadPlanTotalNis.get(leadKey) || 0) + amountNisGross);
-      if (!leadFeeNis.has(leadKey)) {
+    if (!excluded && !leadFeeNis.has(leadKey)) {
+      const feeRows = feeRowsByLead.get(leadKey) || [];
+      if (feeRows.length > 0) {
+        let feeNis = 0;
+        for (const fee of feeRows) {
+          feeNis += await boiConverter.toNis(fee.amount, fee.currency_id ?? 1, rateAsOf);
+        }
+        leadFeeNis.set(leadKey, feeNis);
+      } else {
         const feeRaw = resolveLeadSubcontractorFeeAmount(lead, feeMaps, source);
+        const feeCurrency = lead?.currency_id ?? 1;
         leadFeeNis.set(
           leadKey,
-          feeRaw > 0 ? await boiConverter.toNis(feeRaw, currency, rateAsOf) : 0,
+          feeRaw > 0 ? await boiConverter.toNis(feeRaw, feeCurrency, rateAsOf) : 0,
         );
       }
     }

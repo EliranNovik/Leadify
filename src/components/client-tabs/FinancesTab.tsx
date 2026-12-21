@@ -114,7 +114,7 @@ const AnchorDropdownPortal: React.FC<{
   );
 };
 
-import { generateProformaName } from '../../lib/proforma';
+import { generateProformaName, resolveProformaNameForSave, rewriteSavedProformaAmounts } from '../../lib/proforma';
 import {
   currencyFieldsForPaymentSave,
   currencyIdFromSymbol,
@@ -127,7 +127,7 @@ import {
   resolveCurrencyIdForSave,
 } from '../../lib/paymentPlanCurrency';
 import { calculatePaymentPlanVatAmount, readPaymentPlanVatFromRow } from '../../lib/paymentPlanVat';
-import { sumUnpaidBaseAndVatByCurrencyFromPayments } from '../../lib/financeUnpaidTotal';
+import { isNewPlanRowPaid, sumUnpaidBaseAndVatByCurrencyFromPayments } from '../../lib/financeUnpaidTotal';
 import { isExpenseNoVatPayment } from '../../lib/proformaVat';
 import {
   formatExpenseNoVatNisDisplay,
@@ -4622,6 +4622,27 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
           })
           .eq('id', paymentDataToUse.id);
         error = newError;
+
+        if (!error) {
+          const { data: savedPayment } = await supabase
+            .from('payment_plans')
+            .select('proforma, paid')
+            .eq('id', paymentDataToUse.id)
+            .maybeSingle();
+          const rewrittenProforma = rewriteSavedProformaAmounts(savedPayment?.proforma, {
+            value: Number(paymentDataToUse.value) || 0,
+            valueVat: vatValue,
+            currency: savedEditCurrency,
+            order: paymentDataToUse.order,
+          });
+          if (rewrittenProforma && savedPayment?.proforma && !isNewPlanRowPaid(savedPayment as Record<string, unknown>)) {
+            const { error: proformaError } = await supabase
+              .from('payment_plans')
+              .update({ proforma: rewrittenProforma })
+              .eq('id', paymentDataToUse.id);
+            if (proformaError) throw proformaError;
+          }
+        }
       }
       if (error) throw error;
 
@@ -4962,9 +4983,9 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     const total = data.rows.reduce((sum: number, r: any) => sum + Number(r.total), 0);
     const totalWithVat = data.addVat ? Math.round(total * 1.18 * 100) / 100 : total;
 
-    const proformaName =
-      (typeof data.proformaName === 'string' && data.proformaName.trim()) ||
-      (await generateProformaName());
+    const proformaName = await resolveProformaNameForSave(
+      typeof data.proformaName === 'string' ? data.proformaName : '',
+    );
 
     return JSON.stringify({
       client: data.client,

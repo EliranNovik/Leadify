@@ -75,6 +75,7 @@ async function maxSerialFromPagedColumn(
       .from(table)
       .select(column)
       .not(column, 'is', null)
+      .order('id', { ascending: true })
       .range(from, from + PROFORMA_PAGE_SIZE - 1);
     if (error) throw error;
     const rows = data || [];
@@ -103,20 +104,123 @@ async function maxExistingProformaSerial(year: number): Promise<number> {
   return Math.max(fromPlans, fromLegacy);
 }
 
+/** True when `name` is a later serial than every invoice already stored for `year`. */
+export function proformaNameAdvancesPastMax(
+  name: string | null | undefined,
+  year: number,
+  maxExisting: number,
+): boolean {
+  const serial = extractProformaSerial(name, year);
+  return serial != null && serial > maxExisting;
+}
+
 /**
  * Next globally unique proforma name for the current year: `YYYY-N Proforma`.
- * Prefers the database allocator (no 1000-row cap, no races). Falls back to a paged scan.
+ * Prefers the database allocator (no 1000-row cap, no races). A returned name is
+ * kept only when its serial is higher than every stored invoice, so a truncated
+ * allocator result such as `2026-51` cannot be reused after `2026-4692`.
  */
 export async function generateProformaName(): Promise<string> {
   const year = currentProformaYear();
+  const maxNumber = await maxExistingProformaSerial(year);
   const { data, error } = await supabase.rpc('allocate_next_proforma_name', { p_year: year });
-  if (!error && typeof data === 'string' && data.trim()) {
+  if (!error && typeof data === 'string' && proformaNameAdvancesPastMax(data.trim(), year, maxNumber)) {
     return data.trim();
   }
   if (error && !isMissingRpc(error)) {
     console.warn('[proforma] allocate_next_proforma_name:', error.message || error);
+  } else if (!error && typeof data === 'string' && data.trim()) {
+    console.warn('[proforma] allocate_next_proforma_name returned a serial that is already used:', data.trim());
   }
 
-  const maxNumber = await maxExistingProformaSerial(year);
-  return formatProformaName(year, maxNumber + 1);
+  // Rescan after the allocator call so a payment-plan batch sees the invoice saved just before this one.
+  const latestMax = await maxExistingProformaSerial(year);
+  return formatProformaName(year, Math.max(maxNumber, latestMax) + 1);
+}
+
+export type SavedProformaPaymentAmounts = {
+  value: number;
+  valueVat: number;
+  currency?: string | null;
+  order?: string | null;
+};
+
+/**
+ * Rewrite the amounts on an existing saved proforma after the payment row is edited.
+ * Keeps the proforma name, bank details, and other document fields.
+ */
+export function rewriteSavedProformaAmounts(
+  proformaRaw: unknown,
+  payment: SavedProformaPaymentAmounts,
+): string | null {
+  if (proformaRaw == null) return null;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed =
+      typeof proformaRaw === 'string'
+        ? (JSON.parse(proformaRaw) as Record<string, unknown>)
+        : (proformaRaw as Record<string, unknown>);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+  const value = Number(payment.value);
+  const valueVat = Number(payment.valueVat);
+  if (!Number.isFinite(value) || value < 0) return null;
+  const vat = Number.isFinite(valueVat) && valueVat > 0 ? valueVat : 0;
+  const totalWithVat = Math.round((value + vat) * 100) / 100;
+  const currency =
+    typeof payment.currency === 'string' && payment.currency.trim()
+      ? payment.currency.trim()
+      : typeof parsed.currency === 'string'
+        ? parsed.currency
+        : '₪';
+
+  const existingRows = Array.isArray(parsed.rows) ? parsed.rows : [];
+  const rows =
+    existingRows.length === 1 && existingRows[0] && typeof existingRows[0] === 'object'
+      ? [
+          {
+            ...(existingRows[0] as Record<string, unknown>),
+            description:
+              typeof payment.order === 'string' && payment.order.trim()
+                ? payment.order
+                : (existingRows[0] as { description?: unknown }).description,
+            qty: 1,
+            rate: value,
+            total: value,
+          },
+        ]
+      : existingRows.length > 0
+        ? existingRows
+        : [{ description: payment.order || 'Payment', qty: 1, rate: value, total: value }];
+
+  return JSON.stringify({
+    ...parsed,
+    payment: totalWithVat,
+    base: value,
+    vat,
+    rows,
+    total: value,
+    totalWithVat,
+    addVat: vat > 0,
+    currency,
+  });
+}
+
+/**
+ * Keep a name reserved when the drawer opened, unless that serial is already stored.
+ * Used on save so a stale `2026-51 Proforma` is replaced before the invoice is written.
+ */
+export async function resolveProformaNameForSave(preferred?: string | null): Promise<string> {
+  const year = currentProformaYear();
+  const preferredName = typeof preferred === 'string' ? preferred.trim() : '';
+  if (preferredName) {
+    const maxNumber = await maxExistingProformaSerial(year);
+    if (proformaNameAdvancesPastMax(preferredName, year, maxNumber)) {
+      return preferredName;
+    }
+  }
+  return generateProformaName();
 }

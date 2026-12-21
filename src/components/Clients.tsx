@@ -49,6 +49,7 @@ import {
   writeClientsTabCache,
 } from '../lib/clientsTabCache';
 import { isExpenseNoVatPayment } from '../lib/proformaVat';
+import { summarizePaymentPlanRows } from '../lib/paymentPlanTotals';
 import { usePersistedState } from '../hooks/usePersistedState';
 import { useRealtimeRefresh, type RealtimeTableSubscription } from '../hooks/useRealtimeRefresh';
 import {
@@ -175,7 +176,7 @@ import toast from 'react-hot-toast';
 import { convertToNIS } from '../lib/currencyConversion';
 import { getVatRateForLegacyLead } from '../lib/financeUnpaidTotal';
 import LeadSummaryDrawer from './LeadSummaryDrawer';
-import { generateProformaName } from '../lib/proforma';
+import { generateProformaName, resolveProformaNameForSave } from '../lib/proforma';
 import WheelTimePicker from './WheelTimePicker';
 import MeetingDurationField, {
   DEFAULT_MEETING_DURATION_MINUTES,
@@ -10403,95 +10404,29 @@ const Clients: React.FC<ClientsProps> = ({
           .is('cancel_date', null);
         if (error) throw error;
         const rows = data || [];
-        console.log('[paymentPlanTotal][legacy] rows fetched', {
-          legacyId,
-          count: rows.length,
-          sample: (rows as any[]).slice(0, 10).map(r => ({
-            currency_id: r?.currency_id,
-            value: r?.value,
-            vat_value: r?.vat_value,
-          })),
-        });
-
-        const baseByCurrencyId = new Map<number, number>();
-        const vatByCurrencyId = new Map<number, number>();
-        const expenseByCurrencyId = new Map<number, number>();
-        let grossNis = 0;
-        const currencyIdsSeen = new Set<number>();
-        for (const r of rows as any[]) {
-          const order = r?.order;
-          const base = Number(r?.value ?? 0);
-          const vat = Number(r?.vat_value ?? 0);
-          const rowBase = Number.isFinite(base) ? base : 0;
-          const rowVat = Number.isFinite(vat) ? vat : 0;
-          const rowGross = rowBase + rowVat;
-          const rowCurrencyIdRaw = r?.currency_id ?? leadCurrencyId;
-          let rowCurrencyId = typeof rowCurrencyIdRaw === 'string' ? parseInt(rowCurrencyIdRaw, 10) : Number(rowCurrencyIdRaw);
-          if (!Number.isFinite(rowCurrencyId) || rowCurrencyId <= 0) rowCurrencyId = leadCurrencyId;
-
-          if (isExpenseNoVatPayment(order)) {
-            // Client-paid (or unset) only — firm-paid reduce Net separately and must not inflate Exp.
-            if (String(r?.expense_paid_by || '').toLowerCase() === 'firm') continue;
-            expenseByCurrencyId.set(
-              rowCurrencyId,
-              (expenseByCurrencyId.get(rowCurrencyId) || 0) + rowGross,
-            );
-            continue;
-          }
-
-          currencyIdsSeen.add(rowCurrencyId);
-
-          baseByCurrencyId.set(rowCurrencyId, (baseByCurrencyId.get(rowCurrencyId) || 0) + rowBase);
-          vatByCurrencyId.set(rowCurrencyId, (vatByCurrencyId.get(rowCurrencyId) || 0) + rowVat);
-          grossNis += convertToNIS(rowGross, rowCurrencyId);
-        }
-
-        const hasContractPayments = rows.some((r: any) => !isExpenseNoVatPayment(r?.order));
-        // Any active plan rows (including expenses) lock Total editing.
-        const hasPlan = rows.length > 0;
-        const planCurrencyId =
-          hasContractPayments && currencyIdsSeen.size === 1 ? Array.from(currencyIdsSeen)[0] : leadCurrencyId;
-        const baseTotal = baseByCurrencyId.get(leadCurrencyId) ?? Array.from(baseByCurrencyId.values()).reduce((a, b) => a + b, 0);
-        const vatTotal = vatByCurrencyId.get(leadCurrencyId) ?? Array.from(vatByCurrencyId.values()).reduce((a, b) => a + b, 0);
-        const expenseTotal =
-          expenseByCurrencyId.get(leadCurrencyId)
-          ?? Array.from(expenseByCurrencyId.values()).reduce((a, b) => a + b, 0);
-        const grossTotal = baseTotal + vatTotal;
-        console.log('[paymentPlanTotal][legacy] totals computed', {
-          legacyId,
-          leadCurrencyId,
-          baseByCurrencyId: Array.from(baseByCurrencyId.entries()),
-          vatByCurrencyId: Array.from(vatByCurrencyId.values()),
-          baseTotal,
-          vatTotal,
-          grossTotal,
-          grossNis,
-          hasPlan,
-          hasContractPayments,
-        });
+        const totals = await summarizePaymentPlanRows(rows, leadCurrencyId);
         applyTotals({
-          hasPlan,
-          // Only override displayed Total from plan when contract (non-expense) payments exist.
-          base: hasContractPayments ? baseTotal : null,
-          vat: hasContractPayments ? vatTotal : null,
-          gross: hasContractPayments ? grossTotal : null,
-          expenseNoVat: expenseTotal > 0 ? expenseTotal : null,
-          currencyId: hasContractPayments ? planCurrencyId : null,
+          hasPlan: totals.hasPlan,
+          base: totals.base,
+          vat: totals.vat,
+          gross: totals.gross,
+          expenseNoVat: totals.expenseNoVat,
+          currencyId: totals.currencyId,
         });
         return {
-          hasPlan,
-          base: hasContractPayments ? baseTotal : null,
-          vat: hasContractPayments ? vatTotal : null,
-          gross: hasContractPayments ? grossTotal : null,
-          grossNis: hasContractPayments ? grossNis : null,
-          currencyId: hasContractPayments ? planCurrencyId : null,
-          expenseNoVat: expenseTotal > 0 ? expenseTotal : null,
+          hasPlan: totals.hasPlan,
+          base: totals.base,
+          vat: totals.vat,
+          gross: totals.gross,
+          grossNis: totals.mixedCurrency ? totals.gross : null,
+          currencyId: totals.currencyId,
+          expenseNoVat: totals.expenseNoVat,
         };
       } else {
         // Match next-due fetch: some plan rows are keyed on lead_ids instead of lead_id.
         const { data, error } = await supabase
           .from('payment_plans')
-          .select('id, value, value_vat, currency, payment_order, expense_paid_by, lead_id, lead_ids')
+          .select('id, value, value_vat, currency, currency_id, payment_order, expense_paid_by, lead_id, lead_ids')
           .or(`lead_id.eq.${clientId},lead_ids.eq.${clientId}`)
           .is('cancel_date', null);
         if (error) throw error;
@@ -10503,70 +10438,24 @@ const Clients: React.FC<ClientsProps> = ({
           seen.add(key);
           return true;
         });
-        const baseTotal = rows.reduce((sum, r: any) => {
-          if (isExpenseNoVatPayment(r?.payment_order)) return sum;
-          const base = Number(r?.value ?? 0);
-          return sum + (Number.isFinite(base) ? base : 0);
-        }, 0);
-        const vatTotal = rows.reduce((sum, r: any) => {
-          if (isExpenseNoVatPayment(r?.payment_order)) return sum;
-          const vat = Number(r?.value_vat ?? 0);
-          return sum + (Number.isFinite(vat) ? vat : 0);
-        }, 0);
-        const expenseTotal = rows.reduce((sum, r: any) => {
-          if (!isExpenseNoVatPayment(r?.payment_order)) return sum;
-          // Client-paid (or unset) only — firm-paid reduce Net separately
-          if (String(r?.expense_paid_by || '').toLowerCase() === 'firm') return sum;
-          const base = Number(r?.value ?? 0);
-          const vat = Number(r?.value_vat ?? 0);
-          const gross = (Number.isFinite(base) ? base : 0) + (Number.isFinite(vat) ? vat : 0);
-          return sum + gross;
-        }, 0);
-        const grossTotal = baseTotal + vatTotal;
-        const hasContractPayments = rows.some((r: any) => !isExpenseNoVatPayment(r?.payment_order));
-        // Any active plan rows (including expenses) lock Total editing.
-        const hasPlan = rows.length > 0;
-        const currencyIdsSeen = new Set<number>();
-        for (const r of rows as any[]) {
-          if (isExpenseNoVatPayment(r?.payment_order)) continue;
-          const c = (r?.currency ?? '').toString().trim();
-          let id = 1;
-          switch (c) {
-            case '₪':
-            case 'ILS':
-            case 'NIS':
-              id = 1; break;
-            case '€':
-            case 'EUR':
-              id = 2; break;
-            case '$':
-            case 'USD':
-              id = 3; break;
-            case '£':
-            case 'GBP':
-              id = 4; break;
-            default:
-              id = 1; break;
-          }
-          currencyIdsSeen.add(id);
-        }
-        const planCurrencyId = hasContractPayments && currencyIdsSeen.size === 1 ? Array.from(currencyIdsSeen)[0] : ((selectedClient as any)?.currency_id ?? 1);
+        const fallbackCurrencyId = Number((selectedClient as any)?.currency_id) || 1;
+        const totals = await summarizePaymentPlanRows(rows, fallbackCurrencyId);
         applyTotals({
-          hasPlan,
-          base: hasContractPayments ? baseTotal : null,
-          vat: hasContractPayments ? vatTotal : null,
-          gross: hasContractPayments ? grossTotal : null,
-          expenseNoVat: expenseTotal > 0 ? expenseTotal : null,
-          currencyId: hasContractPayments ? Number(planCurrencyId) : null,
+          hasPlan: totals.hasPlan,
+          base: totals.base,
+          vat: totals.vat,
+          gross: totals.gross,
+          expenseNoVat: totals.expenseNoVat,
+          currencyId: totals.currencyId,
         });
         return {
-          hasPlan,
-          base: hasContractPayments ? baseTotal : null,
-          vat: hasContractPayments ? vatTotal : null,
-          gross: hasContractPayments ? grossTotal : null,
-          grossNis: null,
-          currencyId: hasContractPayments ? Number(planCurrencyId) : null,
-          expenseNoVat: expenseTotal > 0 ? expenseTotal : null,
+          hasPlan: totals.hasPlan,
+          base: totals.base,
+          vat: totals.vat,
+          gross: totals.gross,
+          grossNis: totals.mixedCurrency ? totals.gross : null,
+          currencyId: totals.currencyId,
+          expenseNoVat: totals.expenseNoVat,
         };
       }
     } catch (e) {
@@ -10683,7 +10572,36 @@ const Clients: React.FC<ClientsProps> = ({
     setPaymentPlanExpenseNoVatTotal(entry.expenseNoVat);
     setPaymentPlanGrossTotal(entry.gross);
     setPaymentPlanCurrencyId(entry.currencyId);
-  }, [fetchPaymentPlanTotal, fetchNextDuePayment]);
+
+    if (
+      entry.hasPlan &&
+      entry.base != null &&
+      Number.isFinite(Number(entry.base)) &&
+      selectedClient?.id &&
+      String(selectedClient.id) === clientId &&
+      !String(clientId).startsWith('legacy_')
+    ) {
+      const storedBase = Number((selectedClient as any)?.balance ?? (selectedClient as any)?.proposal_total ?? NaN);
+      const storedCurrency = Number((selectedClient as any)?.currency_id ?? NaN);
+      const nextCurrency = entry.currencyId ?? storedCurrency;
+      const baseChanged = !Number.isFinite(storedBase) || Math.abs(storedBase - Number(entry.base)) > 0.009;
+      const currencyChanged = Number.isFinite(nextCurrency) && nextCurrency > 0 && storedCurrency !== nextCurrency;
+      if (baseChanged || currencyChanged) {
+        const { error } = await supabase
+          .from('leads')
+          .update({
+            proposal_total: Number(entry.base),
+            balance: Number(entry.base),
+            vat_value: entry.vat ?? 0,
+            vat: entry.vat != null && Number(entry.vat) > 0 ? 'true' : 'false',
+            currency_id: nextCurrency,
+          })
+          .eq('id', selectedClient.id);
+        if (error) console.error('Failed to sync lead totals from payment plan:', error);
+        else if (typeof refreshClientData === 'function') await refreshClientData(selectedClient.id);
+      }
+    }
+  }, [fetchPaymentPlanTotal, fetchNextDuePayment, selectedClient, refreshClientData]);
 
   useLayoutEffect(() => {
     const clientId = selectedClient?.id ? String(selectedClient.id) : null;
@@ -11033,9 +10951,9 @@ const Clients: React.FC<ClientsProps> = ({
     const total = data.rows.reduce((sum: number, r: any) => sum + Number(r.total), 0);
     const totalWithVat = data.addVat ? Math.round(total * 1.18 * 100) / 100 : total;
 
-    const proformaName =
-      (typeof data.proformaName === 'string' && data.proformaName.trim()) ||
-      (await generateProformaName());
+    const proformaName = await resolveProformaNameForSave(
+      typeof data.proformaName === 'string' ? data.proformaName : '',
+    );
 
     return JSON.stringify({
       client: data.client,
@@ -14196,6 +14114,7 @@ const Clients: React.FC<ClientsProps> = ({
             paymentPlanBaseTotal={paymentPlanDisplay.base}
             paymentPlanVatTotal={paymentPlanDisplay.vat}
             paymentPlanExpenseNoVatTotal={paymentPlanDisplay.expenseNoVat}
+            paymentPlanCurrencyId={paymentPlanDisplay.currencyId}
             currentStageName={currentStageName}
             handleStartCase={handleStartCase}
             updateLeadStage={updateLeadStage}

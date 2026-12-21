@@ -118,6 +118,7 @@ import {
   fetchSubcontractorFeeTotalsByLeadIds,
   resolveLeadSubcontractorFeeAmount,
 } from '../lib/leadSubcontractorFees';
+import { isExpenseNoVatPayment } from '../lib/proformaVat';
 
 function getDashboardScoreboardCacheTtlMs(): number {
   return getMobileAwareCacheTtlMs(10 * 60 * 1000, 2 * 60 * 1000);
@@ -3711,8 +3712,12 @@ const Dashboard: React.FC = () => {
         byNewLeadId: new Map<string, number>(),
         byLegacyLeadId: new Map<number, number>(),
       };
+      const newPlanRowsByLead = new Map<string, Array<{ value?: unknown; currency?: unknown; currency_id?: unknown; payment_order?: unknown }>>();
+      const legacyPlanRowsByLead = new Map<number, Array<{ value?: unknown; currency_id?: unknown; order?: unknown }>>();
+      const newFeeRowsByLead = new Map<string, Array<{ amount?: unknown; currency_id?: unknown }>>();
+      const legacyFeeRowsByLead = new Map<number, Array<{ amount?: unknown; currency_id?: unknown }>>();
       try {
-        const [newRows, legacyRows, feeMaps] = await Promise.all([
+        const [newRows, legacyRows, feeMaps, newPlanRows, legacyPlanRows, newFeeRows, legacyFeeRows] = await Promise.all([
           fetchByIdChunks(newLeadIds, 500, (chunk) =>
             supabase.from('leads').select(AGREEMENT_NEW_LEAD_SELECT).in('id', chunk as string[]),
           ),
@@ -3729,10 +3734,76 @@ const Dashboard: React.FC = () => {
             console.warn('[Dashboard] agreement fee-table totals:', feeErr);
             return { byNewLeadId: new Map<string, number>(), byLegacyLeadId: new Map<number, number>() };
           }),
+          fetchByIdChunks(newLeadIds, 200, (chunk) =>
+            supabase
+              .from('payment_plans')
+              .select('lead_id, value, currency, currency_id, payment_order')
+              .in('lead_id', chunk as string[])
+              .is('cancel_date', null),
+          ).catch((planErr) => {
+            console.warn('[Dashboard] agreement payment plans:', planErr);
+            return [];
+          }),
+          fetchByIdChunks(legacyLeadIds, 200, (chunk) =>
+            supabase
+              .from('finances_paymentplanrow')
+              .select('lead_id, value, currency_id, order')
+              .in('lead_id', chunk as number[])
+              .is('cancel_date', null),
+          ).catch((planErr) => {
+            console.warn('[Dashboard] agreement legacy payment plans:', planErr);
+            return [];
+          }),
+          fetchByIdChunks(newLeadIds, 200, (chunk) =>
+            supabase
+              .from('lead_subcontractor_fees')
+              .select('new_lead_id, amount, currency_id')
+              .in('new_lead_id', chunk as string[]),
+          ).catch((feeErr) => {
+            console.warn('[Dashboard] agreement fee rows:', feeErr);
+            return [];
+          }),
+          fetchByIdChunks(legacyLeadIds, 200, (chunk) =>
+            supabase
+              .from('lead_subcontractor_fees')
+              .select('legacy_lead_id, amount, currency_id')
+              .in('legacy_lead_id', chunk as number[]),
+          ).catch((feeErr) => {
+            console.warn('[Dashboard] agreement legacy fee rows:', feeErr);
+            return [];
+          }),
         ]);
         newLeadsData = newRows;
         leadsData = legacyRows;
         agreementFeeMaps = feeMaps;
+        for (const row of newPlanRows as any[]) {
+          const key = String(row.lead_id ?? '');
+          if (!key) continue;
+          const list = newPlanRowsByLead.get(key) || [];
+          list.push(row);
+          newPlanRowsByLead.set(key, list);
+        }
+        for (const row of legacyPlanRows as any[]) {
+          const key = Number(row.lead_id);
+          if (!Number.isFinite(key)) continue;
+          const list = legacyPlanRowsByLead.get(key) || [];
+          list.push(row);
+          legacyPlanRowsByLead.set(key, list);
+        }
+        for (const row of newFeeRows as any[]) {
+          const key = String(row.new_lead_id ?? '');
+          if (!key) continue;
+          const list = newFeeRowsByLead.get(key) || [];
+          list.push(row);
+          newFeeRowsByLead.set(key, list);
+        }
+        for (const row of legacyFeeRows as any[]) {
+          const key = Number(row.legacy_lead_id);
+          if (!Number.isFinite(key)) continue;
+          const list = legacyFeeRowsByLead.get(key) || [];
+          list.push(row);
+          legacyFeeRowsByLead.set(key, list);
+        }
       } catch (leadErr) {
         console.error('[Dashboard Agreement Signed] lead metadata fetch failed:', leadErr);
       }
@@ -3904,10 +3975,38 @@ const Dashboard: React.FC = () => {
           const currencyMeta = record.isNewLead
             ? buildAgreementCurrencyMeta(lead.currency_id, lead.proposal_currency, lead.balance_currency)
             : buildAgreementCurrencyMeta(lead.currency_id, lead.meeting_total_currency_id, lead.accounting_currencies);
-          const amountInNIS = await toNis(amount, currencyMeta.conversionValue, recordDateOnly);
+          let amountInNIS = await toNis(amount, currencyMeta.conversionValue, recordDateOnly);
+          const planRows = record.isNewLead
+            ? newPlanRowsByLead.get(String(lead.id))
+            : legacyPlanRowsByLead.get(Number(lead.id));
+          if (planRows && planRows.length > 0) {
+            let planBaseNis = 0;
+            let hasContract = false;
+            for (const row of planRows) {
+              const order = (row as any).payment_order ?? (row as any).order;
+              if (isExpenseNoVatPayment(order)) continue;
+              hasContract = true;
+              const base = parseNumericAmount((row as any).value);
+              const currency = (row as any).currency_id ?? (row as any).currency ?? currencyMeta.conversionValue;
+              planBaseNis += await toNis(base, currency, recordDateOnly);
+            }
+            if (hasContract) amountInNIS = planBaseNis;
+          }
 
-          const subcontractorFee = parseNumericAmount(lead.subcontractor_fee) || 0;
-          const subcontractorFeeNIS = await toNis(subcontractorFee, currencyMeta.conversionValue, recordDateOnly);
+          const feeRows = record.isNewLead
+            ? newFeeRowsByLead.get(String(lead.id))
+            : legacyFeeRowsByLead.get(Number(lead.id));
+          let subcontractorFeeNIS = 0;
+          if (feeRows && feeRows.length > 0) {
+            for (const fee of feeRows) {
+              const feeAmount = parseNumericAmount(fee.amount);
+              const feeCurrency = fee.currency_id ?? currencyMeta.conversionValue;
+              subcontractorFeeNIS += await toNis(feeAmount, feeCurrency, recordDateOnly);
+            }
+          } else {
+            const subcontractorFee = parseNumericAmount(lead.subcontractor_fee) || 0;
+            subcontractorFeeNIS = await toNis(subcontractorFee, currencyMeta.conversionValue, recordDateOnly);
+          }
           const amountAfterFee = amountInNIS - subcontractorFeeNIS;
 
           const { departmentId, mainCategoryId, mainCategoryName } = resolveLeadDepartment(lead);
@@ -4005,10 +4104,38 @@ const Dashboard: React.FC = () => {
           const currencyMeta = record.isNewLead
             ? buildAgreementCurrencyMeta(lead.currency_id, lead.proposal_currency, lead.balance_currency)
             : buildAgreementCurrencyMeta(lead.currency_id, lead.meeting_total_currency_id, lead.accounting_currencies);
-          const amountInNIS = await toNis(amount, currencyMeta.conversionValue, recordDateOnly);
+          let amountInNIS = await toNis(amount, currencyMeta.conversionValue, recordDateOnly);
+          const planRows = record.isNewLead
+            ? newPlanRowsByLead.get(String(lead.id))
+            : legacyPlanRowsByLead.get(Number(lead.id));
+          if (planRows && planRows.length > 0) {
+            let planBaseNis = 0;
+            let hasContract = false;
+            for (const row of planRows) {
+              const order = (row as any).payment_order ?? (row as any).order;
+              if (isExpenseNoVatPayment(order)) continue;
+              hasContract = true;
+              const base = parseNumericAmount((row as any).value);
+              const currency = (row as any).currency_id ?? (row as any).currency ?? currencyMeta.conversionValue;
+              planBaseNis += await toNis(base, currency, recordDateOnly);
+            }
+            if (hasContract) amountInNIS = planBaseNis;
+          }
 
-          const subcontractorFee = parseNumericAmount(lead.subcontractor_fee) || 0;
-          const subcontractorFeeNIS = await toNis(subcontractorFee, currencyMeta.conversionValue, recordDateOnly);
+          const feeRows = record.isNewLead
+            ? newFeeRowsByLead.get(String(lead.id))
+            : legacyFeeRowsByLead.get(Number(lead.id));
+          let subcontractorFeeNIS = 0;
+          if (feeRows && feeRows.length > 0) {
+            for (const fee of feeRows) {
+              const feeAmount = parseNumericAmount(fee.amount);
+              const feeCurrency = fee.currency_id ?? currencyMeta.conversionValue;
+              subcontractorFeeNIS += await toNis(feeAmount, feeCurrency, recordDateOnly);
+            }
+          } else {
+            const subcontractorFee = parseNumericAmount(lead.subcontractor_fee) || 0;
+            subcontractorFeeNIS = await toNis(subcontractorFee, currencyMeta.conversionValue, recordDateOnly);
+          }
           const amountAfterFee = amountInNIS - subcontractorFeeNIS;
 
           const { departmentId, mainCategoryId, mainCategoryName } = resolveLeadDepartment(lead);

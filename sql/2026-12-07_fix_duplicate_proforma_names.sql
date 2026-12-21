@@ -158,7 +158,10 @@ BEGIN
             ORDER BY created_at ASC, source ASC, row_id ASC
         LOOP
             v_next := v_next + 1;
-            v_new_name := v_year::text || '-' || lpad(v_next::text, 2, '0') || ' Proforma';
+            v_new_name := v_year::text || '-' || CASE
+                WHEN v_next < 10 THEN '0' || v_next::text
+                ELSE v_next::text
+            END || ' Proforma';
             UPDATE _proforma_dupes
             SET new_name = v_new_name
             WHERE source = item.source

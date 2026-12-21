@@ -862,7 +862,11 @@ const FinancesExpensesFeesPage: React.FC<FinancesExpensesFeesPageProps> = ({
   };
 
   const formatFeeAmount = (fee: LeadSubcontractorFeeRow) => {
+    const currencyId = fee.currency_id != null ? Number(fee.currency_id) : NaN;
+    const symbolFromId =
+      currencyId === 1 ? '₪' : currencyId === 2 ? '€' : currencyId === 3 ? '$' : currencyId === 4 ? '£' : '';
     const symbol =
+      symbolFromId ||
       fee.accounting_currencies?.name ||
       fee.accounting_currencies?.iso_code ||
       '';

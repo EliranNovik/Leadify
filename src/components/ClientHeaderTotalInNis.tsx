@@ -6,7 +6,7 @@ import { fetchLeadGrossTotalInNis } from '../lib/leadTotalInNis';
 type Props = {
   clientId: string | number | undefined;
   leadType?: string | null;
-  /** Unused — NIS is derived from saved proformas only */
+  /** Unused — NIS is derived from the current payment plan */
   currencyInput?: CurrencyInput;
   subtotal?: number;
   vat?: number;
@@ -16,6 +16,18 @@ type Props = {
 const ClientHeaderTotalInNis: React.FC<Props> = ({ clientId, leadType, className = '' }) => {
   const [display, setDisplay] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  useEffect(() => {
+    const onPlanChanged = (event: Event) => {
+      const leadId = (event as CustomEvent<{ leadId?: string }>).detail?.leadId;
+      if (leadId == null || clientId == null) return;
+      if (String(leadId) !== String(clientId)) return;
+      setRefreshNonce((value) => value + 1);
+    };
+    window.addEventListener('paymentPlan:changed', onPlanChanged as EventListener);
+    return () => window.removeEventListener('paymentPlan:changed', onPlanChanged as EventListener);
+  }, [clientId]);
 
   useEffect(() => {
     if (clientId == null || clientId === '') {
@@ -46,7 +58,7 @@ const ClientHeaderTotalInNis: React.FC<Props> = ({ clientId, leadType, className
     return () => {
       cancelled = true;
     };
-  }, [clientId, leadType]);
+  }, [clientId, leadType, refreshNonce]);
 
   if (loading || !display) return null;
 

@@ -153,7 +153,12 @@ BEGIN
         updated_at = now()
     WHERE year = v_year;
 
-    RETURN v_year::text || '-' || lpad(v_next::text, 2, '0') || ' Proforma';
+    -- Pad to at least 2 digits. PostgreSQL lpad() truncates when the serial is
+    -- already longer than the requested width, which turned 4693 into 46.
+    RETURN v_year::text || '-' || CASE
+        WHEN v_next < 10 THEN '0' || v_next::text
+        ELSE v_next::text
+    END || ' Proforma';
 END;
 $$;
 

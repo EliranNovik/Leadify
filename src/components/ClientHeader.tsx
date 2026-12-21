@@ -90,7 +90,8 @@ import {
 import type { ContactInfo } from '../lib/contactHelpers';
 import type { WhatsAppPageSelectedContact } from '../pages/WhatsAppPage';
 import { FaFileWord, FaWhatsapp } from 'react-icons/fa';
-import { fetchUnpaidTotalsByCurrency, getVatRateForLegacyLead, pickUnpaidBaseAndVatForCurrency, pickUnpaidExpenseForCurrency, type UnpaidByCurrencyMap, type UnpaidExpenseByCurrencyMap } from '../lib/financeUnpaidTotal';
+import { fetchUnpaidTotalsByCurrency, getVatRateForLegacyLead, sumUnpaidExpenseInCurrency, sumUnpaidPairInCurrency, type UnpaidByCurrencyMap, type UnpaidExpenseByCurrencyMap } from '../lib/financeUnpaidTotal';
+import { ensureBoiRatesReady, type BoiRatesSnapshot } from '../lib/boiCurrencyConversion';
 import { useAuthContext } from '../contexts/AuthContext';
 import { createLeadShare, resolveAuthEmployeeId } from '../lib/leadShares';
 import { buildCalendarClientRoute } from '../lib/calendarClientRoute';
@@ -131,6 +132,8 @@ import { caseProbabilityFromFactors, type ProbabilitySlidersValues } from './cli
 import DocumentModal from './DocumentModal';
 import { CLIENT_HEADER_ONEDRIVE_SUBFOLDER } from '../lib/leadOneDrivePaths';
 import { parseLeadCurrencyId, resolveLeadCurrencyName } from '../lib/leadCurrencyDisplay';
+import { fetchLeadSubcontractorFees } from '../lib/leadSubcontractorFees';
+import { feeAmountInCurrency } from '../lib/paymentPlanTotals';
 import {
     ensureLeadCategories,
     ensureLeadLanguages,
@@ -993,6 +996,8 @@ interface ClientHeaderProps {
     paymentPlanVatTotal?: number | null;
     /** Sum of expense (no VAT) payment rows (lead currency) when locked. */
     paymentPlanExpenseNoVatTotal?: number | null;
+    /** Currency of the payment-plan totals. Mixed-currency plans are converted to NIS. */
+    paymentPlanCurrencyId?: number | null;
     /** When true, category is display-only and does not open the category modal on click (e.g. external user modal) */
     disableCategoryModal?: boolean;
     /** Opens the Combine leads modal (this lead as master, link another lead to it) */
@@ -1076,6 +1081,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     paymentPlanBaseTotal = null,
     paymentPlanVatTotal = null,
     paymentPlanExpenseNoVatTotal = null,
+    paymentPlanCurrencyId = null,
     disableCategoryModal = false,
     onCombineLeads,
     onOpenWhatsAppForContact,
@@ -1158,6 +1164,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     /** Unpaid finance plan totals by currency (from payment_plans / finances_paymentplanrow, excludes paid rows). */
     const [unpaidByCurrency, setUnpaidByCurrency] = useState<UnpaidByCurrencyMap | null>(null);
     const [unpaidExpenseByCurrency, setUnpaidExpenseByCurrency] = useState<UnpaidExpenseByCurrencyMap | null>(null);
+    const [unpaidConversionRates, setUnpaidConversionRates] = useState<BoiRatesSnapshot | null>(null);
     const togglingActiveHandlerRef = useRef(false);
     /** Always latest lead row — `updateActiveHandlerType` must not close over stale `active_handler_type` (stable useCallback deps). */
     const selectedClientRef = useRef(selectedClient);
@@ -1196,6 +1203,9 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         const key = clientsTabCacheLeadKey(selectedClient);
         return readClientsTabCache<ClientHeaderCostCacheSlice>(key, 'header')?.firmPaidExpenseTotal ?? 0;
     });
+    /** Fee converted into the header display currency. Null until fee rows load. */
+    const [feeAmountInPlanCurrency, setFeeAmountInPlanCurrency] = useState<number | null>(null);
+    const [feeBadgeLabel, setFeeBadgeLabel] = useState<string | null>(null);
     const [leadEmployeeCostModalOpen, setLeadEmployeeCostModalOpen] = useState(false);
     const [leadEmployeeCostModalMode, setLeadEmployeeCostModalMode] = useState<
         'overview' | 'warning'
@@ -1216,6 +1226,74 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         setBudgetExtensionRequestOpen(false);
         overBudgetGateShownForLeadRef.current = null;
     }, [selectedClient?.id]);
+
+    useEffect(() => {
+        if (!selectedClient?.id) {
+            setFeeAmountInPlanCurrency(null);
+            setFeeBadgeLabel(null);
+            return;
+        }
+        let cancelled = false;
+        const identity = resolveLeadFeeIdentity(selectedClient);
+        const displayCurrencyId =
+            hasPaymentPlan === true && paymentPlanCurrencyId != null && Number(paymentPlanCurrencyId) > 0
+                ? Number(paymentPlanCurrencyId)
+                : parseLeadCurrencyId((selectedClient as any)?.currency_id) ?? 1;
+        if (!identity) {
+            setFeeAmountInPlanCurrency(null);
+            setFeeBadgeLabel(null);
+            return;
+        }
+        void (async () => {
+            try {
+                const [fees, rates] = await Promise.all([
+                    fetchLeadSubcontractorFees(identity),
+                    ensureBoiRatesReady(),
+                ]);
+                if (cancelled) return;
+                if (fees.length === 0) {
+                    setFeeAmountInPlanCurrency(null);
+                    setFeeBadgeLabel(null);
+                    return;
+                }
+                let converted = 0;
+                const currencyIds = new Set<number>();
+                for (const fee of fees) {
+                    const amount = Number(fee.amount) || 0;
+                    const feeCurrencyId = fee.currency_id != null && Number(fee.currency_id) > 0
+                        ? Number(fee.currency_id)
+                        : displayCurrencyId;
+                    currencyIds.add(feeCurrencyId);
+                    converted += feeAmountInCurrency(amount, feeCurrencyId, displayCurrencyId, rates);
+                }
+                setFeeAmountInPlanCurrency(Math.round(converted * 100) / 100);
+                if (currencyIds.size === 1) {
+                    const onlyId = Array.from(currencyIds)[0];
+                    const symbol = onlyId === 2 ? '€' : onlyId === 3 ? '$' : onlyId === 4 ? '£' : '₪';
+                    const raw = fees.reduce((sum, fee) => sum + (Number(fee.amount) || 0), 0);
+                    setFeeBadgeLabel(`Fee ${symbol}${Number(raw.toFixed(2)).toLocaleString()}`);
+                } else {
+                    const nis = fees.reduce((sum, fee) => {
+                        const amount = Number(fee.amount) || 0;
+                        const feeCurrencyId = fee.currency_id != null && Number(fee.currency_id) > 0
+                            ? Number(fee.currency_id)
+                            : displayCurrencyId;
+                        return sum + feeAmountInCurrency(amount, feeCurrencyId, 1, rates);
+                    }, 0);
+                    setFeeBadgeLabel(`Fee ₪${Number(nis.toFixed(2)).toLocaleString()}`);
+                }
+            } catch (err) {
+                console.error('[ClientHeader] fee currency fetch failed:', err);
+                if (!cancelled) {
+                    setFeeAmountInPlanCurrency(null);
+                    setFeeBadgeLabel(null);
+                }
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [selectedClient?.id, selectedClient?.subcontractor_fee, hasPaymentPlan, paymentPlanCurrencyId]);
 
     useEffect(() => {
         if (!selectedClient?.id) {
@@ -1483,10 +1561,14 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         }
         (async () => {
             try {
-                const { contract, expense } = await fetchUnpaidTotalsByCurrency(id, selectedClient?.lead_type);
+                const [{ contract, expense }, rates] = await Promise.all([
+                    fetchUnpaidTotalsByCurrency(id, selectedClient?.lead_type),
+                    ensureBoiRatesReady(),
+                ]);
                 if (!cancelled) {
                     setUnpaidByCurrency(contract);
                     setUnpaidExpenseByCurrency(expense);
+                    setUnpaidConversionRates(rates);
                 }
             } catch {
                 if (!cancelled) {
@@ -1512,10 +1594,14 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
             if (String(selectedClient.id) !== String(leadId)) return;
             void (async () => {
                 try {
-                    const { contract, expense } = await fetchUnpaidTotalsByCurrency(selectedClient.id, selectedClient?.lead_type);
+                    const [{ contract, expense }, rates] = await Promise.all([
+                        fetchUnpaidTotalsByCurrency(selectedClient.id, selectedClient?.lead_type),
+                        ensureBoiRatesReady(),
+                    ]);
                     if (cancelled) return;
                     setUnpaidByCurrency(contract);
                     setUnpaidExpenseByCurrency(expense);
+                    setUnpaidConversionRates(rates);
                 } catch {
                     if (cancelled) return;
                     setUnpaidByCurrency(null);
@@ -3144,10 +3230,14 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
 
     const headerTotalBadge = useMemo(() => {
         const isLegacyLead = selectedClient?.id?.toString().startsWith('legacy_');
-        const numericCurrencyId = parseLeadCurrencyId((selectedClient as any)?.currency_id) ?? 1;
+        const planCurrencyId =
+            hasPaymentPlan === true && paymentPlanCurrencyId != null && Number(paymentPlanCurrencyId) > 0
+                ? Number(paymentPlanCurrencyId)
+                : null;
+        const numericCurrencyId = planCurrencyId ?? parseLeadCurrencyId((selectedClient as any)?.currency_id) ?? 1;
         const currency = getCurrencyName(
             numericCurrencyId,
-            (selectedClient as any)?.accounting_currencies,
+            planCurrencyId == null ? (selectedClient as any)?.accounting_currencies : null,
         );
         const leadKey = clientsTabCacheLeadKey(selectedClient);
         const held = readClientsTabCache<ClientHeaderCostCacheSlice>(leadKey, 'header');
@@ -3163,9 +3253,11 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         }
 
         const subcontractorFee = Number(selectedClient?.subcontractor_fee ?? 0);
+        const feeInDisplayCurrency =
+            feeAmountInPlanCurrency != null ? feeAmountInPlanCurrency : subcontractorFee;
         const firmExpense = Math.max(0, Number(firmPaidExpenseTotal) || 0);
         const totalReductions =
-            (subcontractorFee > 0 ? subcontractorFee : 0) + firmExpense;
+            (feeInDisplayCurrency > 0 ? feeInDisplayCurrency : 0) + firmExpense;
 
         const potentialAmount = isLegacyLead
             ? Number((selectedClient as any)?.potential_total ?? 0) || 0
@@ -3185,12 +3277,16 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         const unpaidOutstandingPair =
             unpaidByCurrency === null
                 ? null
-                : pickUnpaidBaseAndVatForCurrency(unpaidByCurrency, currency);
+                : sumUnpaidPairInCurrency(unpaidByCurrency, currency, unpaidConversionRates ?? undefined);
         const unpaidGross =
             unpaidOutstandingPair != null
                 ? unpaidOutstandingPair.base + unpaidOutstandingPair.vat
                 : 0;
-        const unpaidExpenseAmount = pickUnpaidExpenseForCurrency(unpaidExpenseByCurrency, currency);
+        const unpaidExpenseAmount = sumUnpaidExpenseInCurrency(
+            unpaidExpenseByCurrency,
+            currency,
+            unpaidConversionRates ?? undefined,
+        );
 
         const computeVat = (baseAmount: number) => {
             let vatAmount = 0;
@@ -3333,9 +3429,12 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         paymentPlanBaseTotal,
         paymentPlanVatTotal,
         paymentPlanExpenseNoVatTotal,
+        paymentPlanCurrencyId,
+        feeAmountInPlanCurrency,
         firmPaidExpenseTotal,
         unpaidByCurrency,
         unpaidExpenseByCurrency,
+        unpaidConversionRates,
         allCurrencies,
     ]);
 
@@ -5293,7 +5392,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                                                     openFinancesExpensesFeesTab();
                                                 }}
                                             >
-                                                Fee {money(subcontractorFee)}
+                                                {feeBadgeLabel || `Fee ${money(subcontractorFee)}`}
                                             </button>
                                         ) : null}
                                     </div>
@@ -5482,8 +5581,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                                                     title="View fees in Finances"
                                                     onClick={() => openFinancesExpensesFeesTab()}
                                                 >
-                                                    Fee {currency}
-                                                    {Number(subcontractorFee.toFixed(2)).toLocaleString()}
+                                                    {feeBadgeLabel || `Fee ${currency}${Number(subcontractorFee.toFixed(2)).toLocaleString()}`}
                                                 </button>
                                             ) : null}
                                         </div>

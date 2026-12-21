@@ -7,6 +7,8 @@
  */
 import { supabase } from './supabase';
 import { isExpenseNoVatPayment } from './proformaVat';
+import { type BoiRatesSnapshot } from './boiCurrencyConversion';
+import { feeAmountInCurrency, paymentPlanCurrencyId } from './paymentPlanTotals';
 
 function planRowOrderField(plan: Record<string, unknown>): string | number | null | undefined {
   const row = plan as { payment_order?: string | number | null; order?: string | number | null };
@@ -113,14 +115,31 @@ export function sumUnpaidBaseAndVatByCurrencyFromPayments(
   }, {});
 }
 
+function currencyKeyFromCurrencyId(currencyId: number): string {
+  if (currencyId === 2) return '€';
+  if (currencyId === 3) return '$';
+  if (currencyId === 4) return '£';
+  return '₪';
+}
+
 function currencyKeyFromLegacyPlan(plan: Record<string, unknown>): string {
   const ac = plan.accounting_currencies as { name?: string } | undefined;
   if (ac?.name && String(ac.name).trim()) return String(ac.name).trim();
-  const id = Number(plan.currency_id ?? 0);
-  if (id === 2) return '€';
-  if (id === 3) return '$';
-  if (id === 4) return '£';
-  return '₪';
+  return currencyKeyFromCurrencyId(Number(plan.currency_id ?? 0));
+}
+
+function currencyKeyFromNewPlan(plan: Record<string, unknown>): string {
+  const currencyId = paymentPlanCurrencyId(plan, 0);
+  if (currencyId > 0) return currencyKeyFromCurrencyId(currencyId);
+  const symbol = String(plan.currency ?? '').trim();
+  return symbol || '₪';
+}
+
+function planBelongsToLead(plan: Record<string, unknown>, clientId: string | number): boolean {
+  const leadId = String(clientId);
+  const primary = plan.lead_id != null ? String(plan.lead_id) : '';
+  const extra = plan.lead_ids != null ? String(plan.lead_ids) : '';
+  return primary === leadId || extra === leadId;
 }
 
 export type UnpaidByCurrencyMap = Record<string, { base: number; vat: number }>;
@@ -191,19 +210,23 @@ export async function fetchUnpaidTotalsByCurrency(
     return { contract, expense };
   }
 
+  const leadId = String(clientId);
   const { data, error } = await supabase
     .from('payment_plans')
     .select('*')
-    .eq('lead_id', clientId)
+    .or(`lead_id.eq.${leadId},lead_ids.eq.${leadId}`)
     .is('cancel_date', null);
 
   if (error || !data?.length) return { contract, expense };
 
+  const seen = new Set<string>();
   for (const plan of data) {
-    const pid = plan.lead_id != null ? String(plan.lead_id) : '';
-    if (pid !== String(clientId)) continue;
+    const rowId = plan.id != null ? String(plan.id) : JSON.stringify(plan);
+    if (seen.has(rowId)) continue;
+    seen.add(rowId);
+    if (!planBelongsToLead(plan as Record<string, unknown>, clientId)) continue;
     if (isNewPlanRowPaid(plan as Record<string, unknown>)) continue;
-    const key = ((plan.currency as string) || '₪').trim() || '₪';
+    const key = currencyKeyFromNewPlan(plan as Record<string, unknown>);
     if (isExpenseNoVatPlanRow(plan as Record<string, unknown>)) {
       addExpense(key, newPlanGross(plan as Record<string, unknown>));
       continue;
@@ -225,6 +248,58 @@ function normCurrencyKey(s: string): string {
     .replace('GBP', '£');
 }
 
+function unpaidMapNeedsConversion(
+  keys: string[],
+  targetCurrencyId: number,
+): boolean {
+  return keys.some((key) => paymentPlanCurrencyId({ currency: key }, 1) !== targetCurrencyId);
+}
+
+function roundMoney(amount: number): number {
+  return Math.round(amount * 100) / 100;
+}
+
+/** Convert every unpaid currency bucket into the header display currency. */
+export function sumUnpaidPairInCurrency(
+  byCurrency: UnpaidByCurrencyMap | null,
+  currencyLabel: string,
+  snapshot?: BoiRatesSnapshot,
+): { base: number; vat: number } | null {
+  if (!byCurrency || Object.keys(byCurrency).length === 0) return null;
+  const targetCurrencyId = paymentPlanCurrencyId({ currency: currencyLabel }, 1);
+  if (unpaidMapNeedsConversion(Object.keys(byCurrency), targetCurrencyId) && !snapshot) {
+    return null;
+  }
+
+  let base = 0;
+  let vat = 0;
+  for (const [key, pair] of Object.entries(byCurrency)) {
+    const fromCurrencyId = paymentPlanCurrencyId({ currency: key }, 1);
+    base += feeAmountInCurrency(pair.base, fromCurrencyId, targetCurrencyId, snapshot);
+    vat += feeAmountInCurrency(pair.vat, fromCurrencyId, targetCurrencyId, snapshot);
+  }
+  return { base: roundMoney(base), vat: roundMoney(vat) };
+}
+
+export function sumUnpaidExpenseInCurrency(
+  byCurrency: UnpaidExpenseByCurrencyMap | null,
+  currencyLabel: string,
+  snapshot?: BoiRatesSnapshot,
+): number {
+  if (!byCurrency || Object.keys(byCurrency).length === 0) return 0;
+  const targetCurrencyId = paymentPlanCurrencyId({ currency: currencyLabel }, 1);
+  if (unpaidMapNeedsConversion(Object.keys(byCurrency), targetCurrencyId) && !snapshot) {
+    return 0;
+  }
+
+  let total = 0;
+  for (const [key, amount] of Object.entries(byCurrency)) {
+    const fromCurrencyId = paymentPlanCurrencyId({ currency: key }, 1);
+    total += feeAmountInCurrency(amount, fromCurrencyId, targetCurrencyId, snapshot);
+  }
+  return roundMoney(total);
+}
+
 /** Resolve unpaid base + VAT for the header using the same currency label as Total Value. */
 export function pickUnpaidBaseAndVatForCurrency(
   byCurrency: UnpaidByCurrencyMap | null,
@@ -236,13 +311,7 @@ export function pickUnpaidBaseAndVatForCurrency(
   for (const [k, v] of Object.entries(byCurrency)) {
     if (normCurrencyKey(k) === target) return { ...v };
   }
-  let base = 0;
-  let vat = 0;
-  for (const v of Object.values(byCurrency)) {
-    base += v.base;
-    vat += v.vat;
-  }
-  return { base, vat };
+  return sumUnpaidPairInCurrency(byCurrency, currencyLabel);
 }
 
 /** Gross unpaid for matched currency (base + vat). */
@@ -328,7 +397,7 @@ export async function fetchUnpaidTotalsBatchByLeadKey(
   if (uniqNew.length > 0) {
     const { data, error } = await supabase
       .from('payment_plans')
-      .select('lead_id, value, value_vat, paid, currency, cancel_date, payment_order')
+      .select('lead_id, lead_ids, value, value_vat, paid, currency, currency_id, cancel_date, payment_order')
       .in('lead_id', uniqNew)
       .is('cancel_date', null);
 
@@ -338,7 +407,7 @@ export async function fetchUnpaidTotalsBatchByLeadKey(
         if (!pid) continue;
         if (!isContractTotalPlanRow(plan as Record<string, unknown>)) continue;
         if (isNewPlanRowPaid(plan as Record<string, unknown>)) continue;
-        const ckey = ((plan.currency as string) || '₪').trim() || '₪';
+        const ckey = currencyKeyFromNewPlan(plan as Record<string, unknown>);
         const { base, vat } = newPlanBaseAndVat(plan as Record<string, unknown>);
         merge(`new:${pid}`, ckey, base, vat);
       }

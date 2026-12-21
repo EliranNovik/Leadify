@@ -3,7 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import toast from 'react-hot-toast';
 import { DocumentTextIcon, Cog6ToothIcon, ChartPieIcon, ChatBubbleLeftRightIcon, XMarkIcon, CheckIcon, PrinterIcon, EnvelopeIcon, ArrowDownTrayIcon } from '@heroicons/react/24/outline';
-import { generateProformaName } from '../lib/proforma';
+import { resolveProformaNameForSave } from '../lib/proforma';
 import { formatNewLeadDisplayNumber } from '../lib/proformaLeadNumber';
 import { computeProformaVatFromPayment } from '../lib/proformaVat';
 import ProformaExchangeRateFooter from '../components/proforma/ProformaExchangeRateFooter';
@@ -344,7 +344,7 @@ const ProformaCreatePage: React.FC = () => {
     try {
       const proformaName = isEditMode && proformaData.proformaName
         ? proformaData.proformaName
-        : await generateProformaName();
+        : await resolveProformaNameForSave(proformaData.proformaName);
       // Calculate totals
       const total = proformaData.rows.reduce((sum: number, r: any) => sum + Number(r.total), 0);
       const currencyId = resolveCurrencyIdForSave({

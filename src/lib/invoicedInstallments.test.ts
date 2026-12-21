@@ -6,6 +6,7 @@ import {
   INVOICED_SELECTS_FOR_TEST,
   installmentDedupKey,
   isExpenseInstallmentRow,
+  allocateInvoicedSubcontractorFeeNis,
   sumContributionIncomeNisInRange,
   sumInvoicedNisInRange,
   type InvoicedInstallment,
@@ -252,6 +253,19 @@ test('dedup key is unchanged for the due-based measures', () => {
  * so nothing errors, but every row comes back with no invoice flags, and from the cutover on income is
  * exactly zero. That failure has happened, which is why it is pinned here.
  */
+test('fee allocation uses the installment share of the full lead plan, not a per-plan due percent', () => {
+  const feeShare = allocateInvoicedSubcontractorFeeNis({
+    feeTotalNis: 87500,
+    rowAmountNis: 9963,
+    leadPlanTotalNis: 175000,
+    duePercent: 33.33,
+  });
+  assert.equal(Math.round(feeShare * 100) / 100, Math.round((87500 * 9963) / 175000 * 100) / 100);
+  assert.ok(feeShare < 9963);
+  assert.notEqual(Math.round(feeShare), Math.round(87500 * 0.3333));
+  assert.notEqual(Math.round(feeShare), Math.round((87500 * 9963) / 145111));
+});
+
 test('both payment selects carry the invoice_sent columns', () => {
   for (const [name, select] of Object.entries(INVOICED_SELECTS_FOR_TEST)) {
     for (const column of ['invoice_sent', 'invoice_sent_at', 'invoice_send_automation_sent_at']) {

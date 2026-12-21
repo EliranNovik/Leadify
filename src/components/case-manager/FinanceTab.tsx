@@ -98,7 +98,7 @@ const AdminDropdownPortal: React.FC<{
 import { PaymentStatusPill } from '../client-tabs/paymentPlanUi';
 import { paymentPlanInvoiceSentState } from '../../lib/markPaymentPlanInvoiceSent';
 import { sentToFinanceStamp } from '../../lib/sentToFinanceStamp';
-import { generateProformaName } from '../../lib/proforma';
+import { generateProformaName, resolveProformaNameForSave } from '../../lib/proforma';
 import {
   ensureProformasForAutomationPayments,
   type EnsureProformaPaymentInput,
@@ -3424,9 +3424,9 @@ const FinanceTab: React.FC<FinanceTabProps> = ({ leads, onClientUpdate, onPaymen
     const total = data.rows.reduce((sum: number, r: any) => sum + Number(r.total), 0);
     const totalWithVat = data.addVat ? Math.round(total * 1.18 * 100) / 100 : total;
 
-    const proformaName =
-      (typeof data.proformaName === 'string' && data.proformaName.trim()) ||
-      (await generateProformaName());
+    const proformaName = await resolveProformaNameForSave(
+      typeof data.proformaName === 'string' ? data.proformaName : '',
+    );
 
     return JSON.stringify({
       client: data.client,
