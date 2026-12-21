@@ -41,6 +41,8 @@ const { startNineHourAutoClockOutScheduler } = require('./src/services/nineHourA
 const { startHandlerNewCasesDigestScheduler } = require('./src/services/handlerNewCasesDigestScheduler');
 const { startFbLeadsImportScheduler } = require('./src/services/fbLeadsImportScheduler');
 const { startWhatsAppDeliveryHealthScheduler } = require('./src/services/whatsappDeliveryHealthScheduler');
+const { startWhatsAppIntakeScheduler } = require('./src/services/whatsappIntakeScheduler');
+const whatsappIntakeRoutes = require('./src/routes/whatsappIntakeRoutes');
 const handlerNewCasesDigestRoutes = require('./src/routes/handlerNewCasesDigestRoutes');
 const aiTranscribeRoutes = require('./src/routes/aiTranscribeRoutes');
 const accessLogger = require('./src/middleware/accessLogger');
@@ -420,6 +422,7 @@ app.use('/api/teams/bot', teamsBotRoutes);
 app.use('/api', webhookRoutes);
 app.use('/api', require('./src/routes/linkPreviewRoutes'));
 app.use('/api/whatsapp', whatsappRoutes);
+app.use('/api/whatsapp-intake', whatsappIntakeRoutes);
 app.use('/api/onecom', onecomRoutes);
 app.use('/api', authRoutes);
 app.use('/api', emailRoutes);
@@ -539,6 +542,7 @@ server.listen(PORT, () => {
   startHandlerNewCasesDigestScheduler();
   startFbLeadsImportScheduler();
   startWhatsAppDeliveryHealthScheduler();
+  startWhatsAppIntakeScheduler();
   startOvertimeApprovalReplyReconciler();
 });
 

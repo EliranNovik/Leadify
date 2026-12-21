@@ -4,6 +4,7 @@ import { UserIcon as UserSolidIcon } from '@heroicons/react/24/solid';
 import { supabase } from '../lib/supabase';
 import { fetchAiMessageSuggestion } from '../lib/aiMessageSuggestion';
 import WhatsAppAiAssistant, { WhatsAppAiOpenButton, whatsAppPageAiLead } from '../components/whatsapp/WhatsAppAiAssistant';
+import WhatsAppIntakeChrome from '../components/whatsapp/WhatsAppIntakeChrome';
 import { toast } from 'react-hot-toast';
 import { usePersistedState } from '../hooks/usePersistedState';
 import { buildApiUrl } from '../lib/api';
@@ -6498,6 +6499,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         </button>
                       </div>
                     </div>
+                    <WhatsAppIntakeChrome
+                      phone={selectedClient.phone || selectedClient.mobile || selectedClient.displayPhone}
+                      className="bg-transparent px-3 py-1.5 text-sm"
+                    />
                   </div>
                 )}
 
@@ -6603,6 +6608,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         </button>
                       </div>
                     </div>
+                    <WhatsAppIntakeChrome
+                      phone={selectedClient.phone || selectedClient.mobile || selectedClient.displayPhone}
+                      className="bg-transparent px-3 py-1.5 text-sm"
+                    />
                   </div>
                 )}
 

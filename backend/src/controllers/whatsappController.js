@@ -17,6 +17,8 @@ const {
 } = require('../lib/whatsappInboundSourceCode');
 const { scheduleVoiceTranscripts, transcribeVoiceMessagesById } = require('../services/whatsappVoiceTranscriptService');
 const { handleCoexistenceChange, accessTokenForPhoneNumber } = require('../services/whatsappCoexistenceService');
+const { enqueueInboundIntake, handleManualStaffSend } = require('../services/whatsappIntakeWorker');
+const { requestTickSoon } = require('../services/whatsappIntakeScheduler');
 
 // Initialize Supabase client
 const supabase = createClient(
@@ -1704,6 +1706,24 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
 
     scheduleVoiceTranscripts(insertedRows);
 
+    if (!quietSync) {
+      const firstInserted = insertedRows[0] || {};
+      setImmediate(() => {
+        enqueueInboundIntake({
+          phone: phoneNumber,
+          whatsappMessageId,
+          leadId: firstInserted.lead_id || null,
+          legacyId: firstInserted.legacy_id || null,
+          contactId: firstInserted.contact_id || null,
+          businessPhoneNumberId: firstInserted.business_phone_number_id || baseMessageData.business_phone_number_id || null,
+        }).then((job) => {
+          if (job) requestTickSoon(1200);
+        }).catch((error) => {
+          console.warn('WhatsApp intake enqueue failed:', error.message || error);
+        });
+      });
+    }
+
     inboundSaved = true;
     if (insertError) {
       console.error('Inbound WhatsApp saved only partially; returning failure so Meta retries:', insertError);
@@ -2703,6 +2723,12 @@ const sendMessage = async (req, res) => {
       await pexCrmChatWebhookService.notifyWhatsAppRow(insertedData[0].id);
     }
 
+    if (!req.body?.intakeAssisted) {
+      handleManualStaffSend(req.body.phoneNumber).catch((error) => {
+        console.warn('WhatsApp intake takeover after staff send failed:', error.message || error);
+      });
+    }
+
     console.log('✅ Message sent successfully:', responseData);
     return respondWhatsAppSent(res, responseData, insertResult);
 
@@ -2905,6 +2931,12 @@ const sendMedia = async (req, res) => {
     if (routeViaPex && insertedMedia?.[0]?.id) {
       responseData.rowId = insertedMedia[0].id;
       await pexCrmChatWebhookService.notifyWhatsAppRow(insertedMedia[0].id);
+    }
+
+    if (!req.body?.intakeAssisted) {
+      handleManualStaffSend(req.body.phoneNumber).catch((error) => {
+        console.warn('WhatsApp intake takeover after media send failed:', error.message || error);
+      });
     }
 
     return respondWhatsAppSent(res, responseData, insertResult);

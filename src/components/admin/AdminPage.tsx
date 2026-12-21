@@ -57,6 +57,7 @@ import EmailTemplatesPlacementManager from './EmailTemplatesPlacementManager';
 import EmailTemplatesAutomationManager from './EmailTemplatesAutomationManager';
 import PublicMessagesManager from './PublicMessagesManager';
 import RmqAiControlPage from '../../pages/RmqAiControlPage';
+import WhatsAppIntakeManager from './WhatsAppIntakeManager';
 import WebhookSettingsManager from './WebhookSettingsManager';
 import SourceMediaExpensesManager from './SourceMediaExpensesManager';
 import EmployeeSalariesManager from './EmployeeSalariesManager';
@@ -146,6 +147,7 @@ const ADMIN_TABS: AdminTab[] = [
       'POA Templates',
       'Public messages',
       'RMQ AI',
+      'WhatsApp Intake',
       'Sub efforts',
       'sub categories',
       'whatsapp template olds',
@@ -1894,6 +1896,9 @@ const AdminPage: React.FC<AdminPageProps> = ({
                 ) : selectedTab?.label === 'Misc' &&
                   selectedTab?.subcategories[selected.sub] === 'RMQ AI' ? (
                   <div className="w-full"><RmqAiControlPage /></div>
+                ) : selectedTab?.label === 'Misc' &&
+                  selectedTab?.subcategories[selected.sub] === 'WhatsApp Intake' ? (
+                  <div className="w-full"><WhatsAppIntakeManager /></div>
                 ) : selectedTab?.label === 'Misc' &&
                   selectedTab?.subcategories[selected.sub] === 'Main Categories' ? (
                   <div className="w-full"><MainCategoriesManager /></div>

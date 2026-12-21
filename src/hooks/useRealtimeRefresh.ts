@@ -98,7 +98,13 @@ export function useRealtimeRefresh({
       }, debounceMs);
     };
 
-    let channel = supabase.channel(channelName);
+    const topic = `${channelName}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    for (const existing of supabase.getChannels()) {
+      if (existing.topic === `realtime:${channelName}` || existing.topic.startsWith(`realtime:${channelName}:`)) {
+        void supabase.removeChannel(existing);
+      }
+    }
+    let channel = supabase.channel(topic);
     shape.forEach((t, index) => {
       channel = channel.on(
         'postgres_changes',

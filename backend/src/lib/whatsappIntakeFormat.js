@@ -1,0 +1,265 @@
+const GREETING_RE = /^(hello|hi|good (morning|afternoon|evening)|shalom|שלום|היי|הי)\b/i;
+const BARE_GREETING_RE = /^(hello|hi|good (morning|afternoon|evening)|shalom|שלום|היי|הי)[\s,!.]*$/i;
+const INTRO_RE = /(virtual intake assistant|intake assistant|i am the (virtual |ai )?intake|i'm the (virtual |ai )?intake|this is the (virtual |ai )?intake|עוזר(ת)?( ה)?קליטה|אני העוזר)/i;
+const LEGAL_REVIEW_RE = /(legal team will (need to )?review|our (legal )?team will review|team will review (your|the|this)|for review by (our )?(legal )?team|הצוות המשפטי|הצוות שלנו יבחן|נעביר.{0,20}לצוות)/i;
+const HANDOVER_CLOSE_RE = /(get back to you|move this inquiry to|pass this inquiry to|moved? (your |this |the )?inquiry to|i will now (pass|move|transfer)|our team will (review|contact|get back)|יחזרו אלי|אעביר.{0,40}(פנייה|פניה|לצוות)|הצוות יחזור)/i;
+const MAX_INTAKE_QUESTIONS = 5;
+
+function messageText(row) {
+  return String(row?.message || row?.text || row?.caption || '');
+}
+
+function isIntakeAssistantOutbound(row) {
+  if (String(row?.direction || '') !== 'out') return false;
+  const sender = String(row?.sender_name || row?.sender || '').trim().toLowerCase();
+  if (sender === 'intake assistant') return true;
+  return INTRO_RE.test(messageText(row));
+}
+
+function conversationAlreadyIntroduced(messages) {
+  return (messages || []).some((row) => {
+    if (String(row?.direction || '') !== 'out') return false;
+    const sender = String(row.sender_name || row.sender || '').trim().toLowerCase();
+    if (sender === 'intake assistant') return true;
+    return INTRO_RE.test(messageText(row));
+  });
+}
+
+function conversationAlreadyMentionedLegalReview(messages) {
+  return (messages || []).some((row) => {
+    if (String(row?.direction || '') !== 'out') return false;
+    return LEGAL_REVIEW_RE.test(messageText(row));
+  });
+}
+
+function countIntakeQuestionsAsked(messages) {
+  let count = 0;
+  for (const row of messages || []) {
+    if (!isIntakeAssistantOutbound(row)) continue;
+    count += (messageText(row).match(/[?؟]/g) || []).length;
+  }
+  return count;
+}
+
+function lastIntakeAssistantText(messages) {
+  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
+    if (isIntakeAssistantOutbound(messages[index])) return messageText(messages[index]);
+  }
+  return '';
+}
+
+function conversationAlreadyHandedOver(messages, session) {
+  const lastText = lastIntakeAssistantText(messages);
+  if (!lastText || /[?؟]/.test(lastText)) return false;
+  if (HANDOVER_CLOSE_RE.test(lastText)) return true;
+  return String(session?.lifecycle || '') === 'ready_for_review';
+}
+
+function conversationLanguage(messages, session) {
+  const stored = String(session?.language || '').trim().toLowerCase();
+  if (stored.startsWith('he') || stored.includes('hebrew')) return 'he';
+  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
+    if (String(messages[index]?.direction || '') !== 'in') continue;
+    if (/[\u0590-\u05FF]/.test(messageText(messages[index]))) return 'he';
+    break;
+  }
+  return 'en';
+}
+
+function intakeQuestionState(messages, session) {
+  const questionsAsked = countIntakeQuestionsAsked(messages);
+  const handoverSent = conversationAlreadyHandedOver(messages, session);
+  const readyForHandover = handoverSent
+    || questionsAsked >= MAX_INTAKE_QUESTIONS
+    || String(session?.lifecycle || '') === 'ready_for_review';
+  const phase = handoverSent ? 'answering' : readyForHandover ? 'handover' : 'collecting';
+  return {
+    questionsAsked,
+    maxQuestions: MAX_INTAKE_QUESTIONS,
+    remainingQuestions: Math.max(0, MAX_INTAKE_QUESTIONS - questionsAsked),
+    handoverSent,
+    phase,
+    language: conversationLanguage(messages, session),
+    alreadyIntroduced: conversationAlreadyIntroduced(messages),
+    alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
+  };
+}
+
+function handoverFallback(language) {
+  if (language === 'he') {
+    return 'תודה. אעביר כעת את הפנייה ל*צוות*, והם יחזרו אליכם.\n\nאם יש לכם שאלות בינתיים, אני כאן כדי לעזור.';
+  }
+  return 'Thank you. I will now move this inquiry to our *team*, and they will get back to you.\n\nIf you have any questions in the meantime, I am here to help.';
+}
+
+function availabilityFallback(language) {
+  if (language === 'he') {
+    return 'אני כאן אם יש לכם שאלות נוספות.';
+  }
+  return 'I am here if you have any further questions.';
+}
+
+function stripRepeatedLegalReview(text) {
+  const paragraphs = String(text || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  const kept = [];
+  for (const paragraph of paragraphs) {
+    if (!LEGAL_REVIEW_RE.test(paragraph) && !HANDOVER_CLOSE_RE.test(paragraph)) {
+      kept.push(paragraph);
+      continue;
+    }
+    const sentences = paragraph.match(/[^.!?؟]+[.!?؟]+|[^.!?؟]+$/g) || [paragraph];
+    const remaining = sentences
+      .map((sentence) => sentence.trim())
+      .filter((sentence) => sentence && !LEGAL_REVIEW_RE.test(sentence) && !HANDOVER_CLOSE_RE.test(sentence));
+    if (remaining.length) kept.push(remaining.join(' '));
+  }
+  return kept.join('\n\n').trim();
+}
+
+function limitFollowUpQuestions(text, maxQuestions = 2) {
+  const paragraphs = String(text || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  let questions = 0;
+  const kept = [];
+  for (const paragraph of paragraphs) {
+    const sentences = paragraph.match(/[^.!?؟]+[.!?؟]+|[^.!?؟]+$/g) || [paragraph];
+    const remaining = [];
+    for (const sentence of sentences.map((item) => item.trim()).filter(Boolean)) {
+      if (/[?؟]$/.test(sentence)) {
+        questions += 1;
+        if (questions > maxQuestions) continue;
+      }
+      remaining.push(sentence);
+    }
+    if (remaining.length) kept.push(remaining.join(' '));
+  }
+  const result = kept.join('\n\n').trim();
+  if (result) return result;
+  return maxQuestions <= 0 ? '' : String(text || '').trim();
+}
+
+function stripIntakeQuestions(text) {
+  return limitFollowUpQuestions(text, 0);
+}
+
+function stripRepeatedIntroduction(text) {
+  const paragraphs = String(text || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  if (paragraphs.length === 0) return '';
+
+  let start = 0;
+  while (start < paragraphs.length - 1) {
+    const paragraph = paragraphs[start];
+    if (INTRO_RE.test(paragraph) || BARE_GREETING_RE.test(paragraph)) {
+      start += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (start === 0 && paragraphs.length === 1 && INTRO_RE.test(paragraphs[0])) {
+    const sentences = paragraphs[0].match(/[^.!?؟]+[.!?؟]+|[^.!?؟]+$/g) || [paragraphs[0]];
+    const kept = sentences.map((sentence) => sentence.trim()).filter((sentence) => sentence && !INTRO_RE.test(sentence) && !BARE_GREETING_RE.test(sentence));
+    return kept.join(' ').trim() || paragraphs[0];
+  }
+
+  return paragraphs.slice(start).join('\n\n').trim();
+}
+
+function normalizeWhatsAppMarkup(text) {
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\u2028|\u2029/g, '\n')
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/\*\*([^*\n]+)\*\*/g, '*$1*')
+    .replace(/^#{1,3}\s+(.+)$/gm, '*$1*')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function insertProfessionalBreaks(text) {
+  const sentences = text.match(/[^.!?؟]+[.!?؟]+|[^.!?؟]+$/g) || [text];
+  const cleaned = sentences.map((sentence) => sentence.trim()).filter(Boolean);
+  if (cleaned.length <= 1) return text;
+
+  const blocks = [];
+  let buffer = [];
+  const flush = () => {
+    if (!buffer.length) return;
+    blocks.push(buffer.join(' '));
+    buffer = [];
+  };
+
+  cleaned.forEach((sentence, index) => {
+    const isQuestion = /[?؟]$/.test(sentence);
+    const isGreeting = index === 0 && GREETING_RE.test(sentence);
+    if (isGreeting || isQuestion) {
+      flush();
+      blocks.push(sentence);
+      return;
+    }
+    buffer.push(sentence);
+    if (buffer.length >= 2) flush();
+  });
+  flush();
+  return blocks.join('\n\n');
+}
+
+function formatIntakeWhatsAppReply(text, {
+  alreadyIntroduced = false,
+  alreadyMentionedLegalReview = false,
+  phase = 'collecting',
+  remainingQuestions = 2,
+  language = 'en',
+} = {}) {
+  const normalized = normalizeWhatsAppMarkup(text);
+  if (!normalized) return '';
+  let formatted = normalized.includes('\n') || normalized.length <= 140
+    ? normalized
+    : insertProfessionalBreaks(normalized);
+  if (alreadyIntroduced) formatted = stripRepeatedIntroduction(formatted);
+
+  if (phase === 'answering') {
+    formatted = stripIntakeQuestions(formatted);
+    formatted = stripRepeatedLegalReview(formatted);
+    return formatted || availabilityFallback(language);
+  }
+
+  if (phase === 'handover') {
+    formatted = stripIntakeQuestions(formatted);
+    if (!HANDOVER_CLOSE_RE.test(formatted) && !LEGAL_REVIEW_RE.test(formatted)) {
+      formatted = [formatted, handoverFallback(language)].filter(Boolean).join('\n\n');
+    }
+    return formatted || handoverFallback(language);
+  }
+
+  if (alreadyMentionedLegalReview) formatted = stripRepeatedLegalReview(formatted);
+  const perMessageLimit = alreadyIntroduced ? 1 : 2;
+  formatted = limitFollowUpQuestions(formatted, Math.max(0, Math.min(perMessageLimit, remainingQuestions)));
+  return formatted;
+}
+
+module.exports = {
+  MAX_INTAKE_QUESTIONS,
+  conversationAlreadyIntroduced,
+  conversationAlreadyMentionedLegalReview,
+  conversationAlreadyHandedOver,
+  countIntakeQuestionsAsked,
+  intakeQuestionState,
+  formatIntakeWhatsAppReply,
+  limitFollowUpQuestions,
+  normalizeWhatsAppMarkup,
+  stripRepeatedIntroduction,
+  stripRepeatedLegalReview,
+};
