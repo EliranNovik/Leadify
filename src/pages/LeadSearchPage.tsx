@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { supabase, type Lead } from '../lib/supabase';
+import CaseFactsDisplay from '../components/CaseFactsDisplay';
 import {
   ArrowDownTrayIcon,
   Squares2X2Icon,
@@ -6937,12 +6938,10 @@ const LeadSearchPage: React.FC = () => {
                   <div className="flex justify-center py-8">
                     <span className="loading loading-spinner loading-md text-primary" />
                   </div>
+                ) : stripHtmlForDisplay(factsModalText) ? (
+                  <CaseFactsDisplay text={stripHtmlForDisplay(factsModalText)} />
                 ) : (
-                  <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-gray-700" dir="auto">
-                    {stripHtmlForDisplay(factsModalText) || (
-                      <span className="italic text-gray-400">No facts provided</span>
-                    )}
-                  </p>
+                  <p className="text-sm italic text-gray-400">No facts provided</p>
                 )}
               </div>
 

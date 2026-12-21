@@ -38,6 +38,43 @@ export type WhatsAppIntakeSuggestion = {
   status: string;
 };
 
+export type WhatsAppIntakeCategory = {
+  id: number;
+  name: string;
+  misc_maincategory?: { name?: string | null } | Array<{ name?: string | null }> | null;
+};
+
+export function formatWhatsAppIntakeCategoryLabel(category?: WhatsAppIntakeCategory | null): string {
+  const sub = String(category?.name || '').trim();
+  const parent = Array.isArray(category?.misc_maincategory)
+    ? category?.misc_maincategory[0]
+    : category?.misc_maincategory;
+  const main = String(parent?.name || '').trim();
+  if (main && sub && main.toLowerCase() !== sub.toLowerCase()) return `${main} · ${sub}`;
+  return sub || main || '';
+}
+
+export function proposedWhatsAppIntakeCategoryId(
+  session: Pick<WhatsAppIntakeSession, 'category_id' | 'category_override_id'> | null | undefined,
+): number | null {
+  const overrideId = Number(session?.category_override_id);
+  if (Number.isFinite(overrideId) && overrideId > 0) return overrideId;
+  const categoryId = Number(session?.category_id);
+  if (Number.isFinite(categoryId) && categoryId > 0) return categoryId;
+  return null;
+}
+
+export function filterWhatsAppIntakeCategories(
+  categories: WhatsAppIntakeCategory[],
+  query: string,
+): WhatsAppIntakeCategory[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return categories;
+  return categories.filter((category) =>
+    formatWhatsAppIntakeCategoryLabel(category).toLowerCase().includes(needle),
+  );
+}
+
 async function authHeaders(): Promise<HeadersInit> {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
@@ -142,7 +179,7 @@ export function formatWhatsAppIntakeCaseFacts(session: WhatsAppIntakeSession | n
   const dates = dateLines(session.important_dates);
   if (dates.length) sections.push(`Important dates:\n${dates.map((line) => `- ${line}`).join('\n')}`);
   if (session.handover_reason?.trim()) sections.push(`Handover: ${session.handover_reason.trim()}`);
-  return sections.join('\n\n');
+  return sections.join('\n');
 }
 
 export function intakeTestPhones(runtime: WhatsAppIntakeRuntime | null) {

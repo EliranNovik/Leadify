@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatWhatsAppIntakeCaseFacts, isWhatsAppIntakeTestPhone } from './whatsappIntakeApi';
+import {
+  filterWhatsAppIntakeCategories,
+  formatWhatsAppIntakeCaseFacts,
+  formatWhatsAppIntakeCategoryLabel,
+  isWhatsAppIntakeTestPhone,
+  proposedWhatsAppIntakeCategoryId,
+} from './whatsappIntakeApi';
 
 test('test phone matching uses canonical normalization', () => {
   const runtime = {
@@ -40,4 +46,22 @@ test('intake case facts include the full collected summary', () => {
   assert.match(facts, /Grandmother left Germany/);
   assert.match(facts, /Year of departure/);
   assert.match(facts, /Germany/);
+});
+
+test('proposed intake category prefers a staff override', () => {
+  assert.equal(proposedWhatsAppIntakeCategoryId({ category_id: 12, category_override_id: 44 }), 44);
+  assert.equal(proposedWhatsAppIntakeCategoryId({ category_id: 12, category_override_id: null }), 12);
+  assert.equal(proposedWhatsAppIntakeCategoryId({ category_id: null, category_override_id: null }), null);
+});
+
+test('intake category labels include the main category and search matches both names', () => {
+  const categories = [
+    { id: 1, name: 'Citizenship', misc_maincategory: { name: 'Germany' } },
+    { id: 2, name: 'Work visa', misc_maincategory: { name: 'Israel' } },
+  ];
+  assert.equal(formatWhatsAppIntakeCategoryLabel(categories[0]), 'Germany · Citizenship');
+  assert.deepEqual(
+    filterWhatsAppIntakeCategories(categories, 'israel').map((category) => category.id),
+    [2],
+  );
 });

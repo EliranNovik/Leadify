@@ -33,6 +33,7 @@ import {
   whatsAppBubbleShapeClass,
   WHATSAPP_INCOMING_BUBBLE_CLASS,
   WHATSAPP_CONTACT_PANEL_WIDTH_CLASS,
+  WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS,
   WHATSAPP_PANEL_EDGE_CLASS,
   whatsAppTimestampClass,
   WHATSAPP_READ_RECEIPT_ICON_CLASS,
@@ -90,12 +91,15 @@ import { useWhatsAppTheme } from '../lib/whatsappTheme';
 import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
 import WhatsAppThemeToggle from '../components/WhatsAppThemeToggle';
 import WhatsAppIntakeChrome from '../components/whatsapp/WhatsAppIntakeChrome';
+import WhatsAppConvertLeadCategoryModal from '../components/whatsapp/WhatsAppConvertLeadCategoryModal';
 import {
   fetchWhatsAppIntakeRuntime,
   fetchWhatsAppIntakeSession,
   fetchWhatsAppIntakeTestConversations,
   formatWhatsAppIntakeCaseFacts,
   isWhatsAppIntakeTestPhone,
+  proposedWhatsAppIntakeCategoryId,
+  type WhatsAppIntakeCategory,
   type WhatsAppIntakeRuntime,
 } from '../lib/whatsappIntakeApi';
 import {
@@ -334,6 +338,12 @@ const leadHasSidebarDisplayName = (lead: WhatsAppLead): boolean => {
 const getLeadSidebarTitle = (lead: WhatsAppLead): string =>
   leadHasSidebarDisplayName(lead) ? (lead.sender_name || '').trim() : 'Unknown contact';
 
+const getLeadHeaderPhone = (lead: WhatsAppLead): string => {
+  const digits = canonicalWhatsAppPhone(lead.phone_number || lead.stored_phone_number);
+  if (digits) return `+${digits}`;
+  return String(lead.phone_number || lead.stored_phone_number || '').trim();
+};
+
 const WhatsAppLeadsPage: React.FC = () => {
   const debugWaLeadsRenderStart = performance.now();
   // #region agent log
@@ -408,6 +418,7 @@ const WhatsAppLeadsPage: React.FC = () => {
   const leadsFetchGenRef = useRef(0);
   const pageMountedRef = useRef(true);
   const cachedMessagesPhoneRef = useRef<string | null>(cachedPage.messagesPhone);
+  const suppressedMessageKeysRef = useRef<Set<string>>(new Set());
   const hadCachedListRef = useRef(cachedPage.hasList);
   const hadCachedArchivedRef = useRef(cachedPage.hasArchived);
 
@@ -490,6 +501,10 @@ const WhatsAppLeadsPage: React.FC = () => {
   const [leadSearchResults, setLeadSearchResults] = useState<any[]>([]);
   const [isSearchingLeads, setIsSearchingLeads] = useState(false);
   const [actionType, setActionType] = useState<'sublead' | 'contact' | null>(null);
+  const [convertLeadTarget, setConvertLeadTarget] = useState<WhatsAppLead | null>(null);
+  const [convertCategoryLoading, setConvertCategoryLoading] = useState(false);
+  const [convertCategories, setConvertCategories] = useState<WhatsAppIntakeCategory[]>([]);
+  const [convertProposedCategoryId, setConvertProposedCategoryId] = useState<number | null>(null);
 
 
   // Helper function to fetch user name by ID
@@ -1049,7 +1064,16 @@ const WhatsAppLeadsPage: React.FC = () => {
             (uniqueMessages || []).map(processTemplateMessage),
           );
           setMessages((prev) => {
-            const next = applyWhatsAppFetchedMessages(processedMessages, prev, true);
+            const merged = applyWhatsAppFetchedMessages(processedMessages, prev, true);
+            const next = merged.filter((message) => {
+              if (typeof message.id === 'number' && suppressedMessageKeysRef.current.has(`id:${message.id}`)) {
+                return false;
+              }
+              if (message.whatsapp_message_id && suppressedMessageKeysRef.current.has(`wa:${message.whatsapp_message_id}`)) {
+                return false;
+              }
+              return true;
+            });
             writeWhatsAppLeadsPageCache({ messages: next, messagesPhone: phone });
             cachedMessagesPhoneRef.current = phone;
             return next;
@@ -1172,12 +1196,27 @@ const WhatsAppLeadsPage: React.FC = () => {
           (data || []).map(processTemplateMessage),
         );
         if (cancelled) return;
-        setMessages(processedMessages);
-        cachedMessagesPhoneRef.current = selectedLead.phone_number || null;
-        writeWhatsAppLeadsPageCache({
-          messages: processedMessages,
-          messagesPhone: selectedLead.phone_number || null,
-          selectedLead,
+        const replaceThread = showSwitching && !cachedThreadMatches;
+        setMessages((prev) => {
+          const merged = replaceThread
+            ? processedMessages
+            : applyWhatsAppFetchedMessages(processedMessages, prev, true);
+          const next = merged.filter((message) => {
+            if (typeof message.id === 'number' && suppressedMessageKeysRef.current.has(`id:${message.id}`)) {
+              return false;
+            }
+            if (message.whatsapp_message_id && suppressedMessageKeysRef.current.has(`wa:${message.whatsapp_message_id}`)) {
+              return false;
+            }
+            return true;
+          });
+          cachedMessagesPhoneRef.current = selectedLead.phone_number || null;
+          writeWhatsAppLeadsPageCache({
+            messages: next,
+            messagesPhone: selectedLead.phone_number || null,
+            selectedLead,
+          });
+          return next;
         });
         if (showSwitching) setIsSwitchingChat(false);
 
@@ -1549,6 +1588,10 @@ const WhatsAppLeadsPage: React.FC = () => {
       }
 
       if (deleteForEveryone) {
+        suppressedMessageKeysRef.current.add(`id:${messageId}`);
+        if (message.whatsapp_message_id) {
+          suppressedMessageKeysRef.current.add(`wa:${message.whatsapp_message_id}`);
+        }
         // Remove message from local state
         setMessages(prev => prev.filter(m => m.id !== messageId));
         toast.success('Message deleted for everyone!');
@@ -1960,8 +2003,51 @@ const WhatsAppLeadsPage: React.FC = () => {
     }
   };
 
+  const loadConvertLeadCategories = async (phone: string) => {
+    try {
+      const intake = await fetchWhatsAppIntakeSession(phone);
+      return {
+        categories: Array.isArray(intake.categories) ? intake.categories as WhatsAppIntakeCategory[] : [],
+        proposedCategoryId: proposedWhatsAppIntakeCategoryId(intake.session),
+      };
+    } catch (error) {
+      console.error('Failed to load intake category for convert:', error);
+      const { data } = await supabase
+        .from('misc_category')
+        .select('id, name, parent_id, active, misc_maincategory!parent_id ( id, name, active )')
+        .order('name');
+      return {
+        categories: ((data || []) as WhatsAppIntakeCategory[]).filter((row: any) => row.active !== false),
+        proposedCategoryId: null,
+      };
+    }
+  };
+
+  const openConvertLeadCategoryModal = async (lead: WhatsAppLead) => {
+    setShowActionDropdown(false);
+    setConvertLeadTarget(lead);
+    setConvertCategories([]);
+    setConvertProposedCategoryId(null);
+    setConvertCategoryLoading(true);
+    try {
+      const loaded = await loadConvertLeadCategories(lead.phone_number || '');
+      setConvertCategories(loaded.categories);
+      setConvertProposedCategoryId(loaded.proposedCategoryId);
+    } finally {
+      setConvertCategoryLoading(false);
+    }
+  };
+
+  const closeConvertLeadCategoryModal = () => {
+    if (loading) return;
+    setConvertLeadTarget(null);
+    setConvertCategories([]);
+    setConvertProposedCategoryId(null);
+    setConvertCategoryLoading(false);
+  };
+
   // Convert lead to client
-  const handleConvertToLead = async (lead: WhatsAppLead) => {
+  const handleConvertToLead = async (lead: WhatsAppLead, categoryId: number | null = null) => {
     try {
       setLoading(true);
       console.log('🔄 Converting WhatsApp lead to new lead:', lead);
@@ -2053,6 +2139,16 @@ const WhatsAppLeadsPage: React.FC = () => {
         toast.error('Could not create lead');
         return;
       }
+      if (categoryId) {
+        const { error: categoryError } = await supabase
+          .from('leads')
+          .update({ category_id: categoryId, category: null })
+          .eq('id', newLead.id);
+        if (categoryError) {
+          console.error('Failed to save lead category:', categoryError);
+          toast.error(`Lead ${newLead.lead_number} created, but the category could not be saved`);
+        }
+      }
 
       try {
         const intake = await fetchWhatsAppIntakeSession(lead.phone_number || '');
@@ -2102,6 +2198,7 @@ const WhatsAppLeadsPage: React.FC = () => {
 
       toast.success(`Lead ${newLead.lead_number} created successfully!`);
 
+      setConvertLeadTarget(null);
       // Refresh the leads list to remove the converted lead
       setLeads(prevLeads => prevLeads.filter(l => l.id !== lead.id));
       setSelectedLead(null);
@@ -3188,11 +3285,20 @@ const WhatsAppLeadsPage: React.FC = () => {
           if (processed.direction !== 'out') return true;
           return String(message.message || '') !== String(processed.message || '');
         });
-        const next = applyWhatsAppFetchedMessages(
+        const merged = applyWhatsAppFetchedMessages(
           sortWhatsAppMessagesBySentAt([...withoutOptimistic, processed]),
           withoutOptimistic,
           true,
         );
+        const next = merged.filter((message) => {
+          if (typeof message.id === 'number' && suppressedMessageKeysRef.current.has(`id:${message.id}`)) {
+            return false;
+          }
+          if (message.whatsapp_message_id && suppressedMessageKeysRef.current.has(`wa:${message.whatsapp_message_id}`)) {
+            return false;
+          }
+          return true;
+        });
         writeWhatsAppLeadsPageCache({
           messages: next,
           messagesPhone: selectedPhone,
@@ -3418,7 +3524,7 @@ const WhatsAppLeadsPage: React.FC = () => {
           type="button"
           onClick={() => {
             setShowActionDropdown(false);
-            handleConvertToLead(selectedLead!);
+            void openConvertLeadCategoryModal(selectedLead!);
           }}
           className="flex items-center gap-2 w-full text-left"
         >
@@ -3499,8 +3605,14 @@ const WhatsAppLeadsPage: React.FC = () => {
       `}</style>
       <div className={`h-full flex flex-col overflow-hidden ${waAiOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: 'calc(100vh - var(--win-taskbar, 0px))', maxHeight: 'calc(100vh - var(--win-taskbar, 0px))' }}>
         {/* Page header — on desktop, active chat contact + actions live here (not in chat panel) */}
-        <div className="relative z-30 flex items-center gap-3 md:gap-4 p-4 md:px-6 md:py-3 min-h-0 bg-gray-100">
-          <div className={`flex items-center gap-2 md:gap-3 min-w-0 flex-shrink-0 ${!isMobile && selectedLead ? 'md:border-r md:border-gray-200 md:pr-4' : ''}`}>
+        <div className={`relative z-30 flex items-center min-h-0 bg-gray-100 ${
+          isMobile ? 'gap-3 p-4' : 'py-3 pr-6'
+        }`}>
+          <div className={`flex items-center gap-2 md:gap-3 min-w-0 flex-shrink-0 ${
+            isMobile ? '' : 'pl-6'
+          } ${
+            !isMobile && selectedLead ? `${WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS} overflow-hidden` : ''
+          }`}>
             <FaWhatsapp className="w-6 h-6 md:w-7 md:h-7 text-green-600 flex-shrink-0" />
             <h2 className="text-lg md:text-xl font-bold text-gray-900 flex-shrink-0">WhatsApp Leads</h2>
             <span className="bg-green-100 text-green-800 text-xs font-medium px-2.5 py-0.5 rounded-full whitespace-nowrap">
@@ -3540,12 +3652,15 @@ const WhatsAppLeadsPage: React.FC = () => {
                     {getLeadSidebarTitle(selectedLead)}
                   </h3>
                   <p className="text-xs text-gray-500 truncate">
+                    {getLeadHeaderPhone(selectedLead)
+                      ? `${getLeadHeaderPhone(selectedLead)} · `
+                      : ''}
                     {selectedLead.message_count} messages · Last {formatTime(selectedLead.last_message_at)}
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 flex-shrink-0">
+              <div className="flex items-center gap-2 flex-shrink-0 ml-3">
                 {timeLeft && (
                   <div
                     className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap ${
@@ -3607,7 +3722,9 @@ const WhatsAppLeadsPage: React.FC = () => {
           )}
 
           {!isMobile && selectedLead && (
-            <WhatsAppAiOpenButton onClick={() => setWaAiOpen(true)} />
+            <div className="ml-3 flex-shrink-0">
+              <WhatsAppAiOpenButton onClick={() => setWaAiOpen(true)} />
+            </div>
           )}
           <button
             type="button"
@@ -3619,7 +3736,9 @@ const WhatsAppLeadsPage: React.FC = () => {
               }
               navigate('/', { replace: true });
             }}
-            className="btn btn-ghost btn-circle flex-shrink-0 ml-auto"
+            className={`btn btn-ghost btn-circle flex-shrink-0 ${
+              !isMobile && selectedLead ? 'ml-3' : 'ml-auto'
+            }`}
           >
             <svg className="w-5 h-5 md:w-6 md:h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
@@ -3899,6 +4018,9 @@ const WhatsAppLeadsPage: React.FC = () => {
                           {getLeadSidebarTitle(selectedLead)}
                         </h3>
                         <p className="text-xs text-gray-500 truncate">
+                          {getLeadHeaderPhone(selectedLead)
+                            ? `${getLeadHeaderPhone(selectedLead)} · `
+                            : ''}
                           {selectedLead.message_count} messages
                         </p>
                       </div>
@@ -3947,7 +4069,7 @@ const WhatsAppLeadsPage: React.FC = () => {
 
                 {/* Messages */}
                 <div
-                  className="flex-1 overflow-y-auto bg-white px-4 pb-4 space-y-4 min-h-0 overscroll-contain"
+                  className="scrollbar-hide flex-1 overflow-y-auto bg-white px-4 pb-4 space-y-4 min-h-0 overscroll-contain"
                   style={isMobile
                     ? {
                         flex: '1 1 auto',
@@ -4796,6 +4918,22 @@ const WhatsAppLeadsPage: React.FC = () => {
             )}
           </div>
         </div>
+      )}
+
+      {convertLeadTarget && (
+        <WhatsAppConvertLeadCategoryModal
+          loading={convertCategoryLoading}
+          converting={loading}
+          categories={convertCategories}
+          proposedCategoryId={convertProposedCategoryId}
+          onCancel={closeConvertLeadCategoryModal}
+          onSaveCategory={(categoryId) => {
+            void handleConvertToLead(convertLeadTarget, categoryId);
+          }}
+          onSkip={() => {
+            void handleConvertToLead(convertLeadTarget, null);
+          }}
+        />
       )}
 
       {/* Lead Search Modal */}

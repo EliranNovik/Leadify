@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { ClientTabProps } from '../../types/client';
 import { InformationCircleIcon } from '@heroicons/react/24/outline';
 import { ClientTabPageHeader } from './ClientTabPageHeader';
+import CaseFactsDisplay from '../CaseFactsDisplay';
 import { supabase } from '../../lib/supabase';
 
 // Helper function to decode HTML entities
@@ -401,8 +402,8 @@ const InfoTabViewOnly: React.FC<ClientTabProps> = ({ client }) => {
                 <p className={overviewKickerClass}>Facts of case</p>
                 {factsOfCase.length > 0 ? (
                   <>
-                    <p className={`text-sm text-gray-700 whitespace-pre-wrap break-words ${getTextAlignment(factsOfCase.map((fact) => fact.value).join('\n'))}`}>
-                      {factsOfCase
+                    <CaseFactsDisplay
+                      text={factsOfCase
                         .map((fact) => {
                           const displayValue =
                             typeof fact.value === 'string' ? fact.value.replace(/n\//g, '\n') : String(fact.value || '');
@@ -413,7 +414,7 @@ const InfoTabViewOnly: React.FC<ClientTabProps> = ({ client }) => {
                           return displayValue;
                         })
                         .join('\n')}
-                    </p>
+                    />
                     <NoteCreatedMeta
                       createdBy={getFieldValue(client, isLegacy ? 'description_created_by' : 'facts_created_by')}
                       createdAt={getFieldValue(client, isLegacy ? 'description_created_at' : 'facts_created_at')}

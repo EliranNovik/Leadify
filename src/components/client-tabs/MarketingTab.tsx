@@ -3,6 +3,7 @@ import { ClientTabProps } from '../../types/client';
 import { MegaphoneIcon, PencilSquareIcon, CheckIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { supabase } from '../../lib/supabase';
 import { ClientTabPageHeader } from './ClientTabPageHeader';
+import CaseFactsDisplay from '../CaseFactsDisplay';
 import {
   clientsTabCacheLeadKey,
   readClientsTabCache,
@@ -292,7 +293,7 @@ const MarketingTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) => {
         <div className="text-xs font-semibold uppercase tracking-wide text-base-content/60">Facts</div>
         <div className="text-base font-semibold text-base-content">Facts of case</div>
         {client.facts && client.facts.trim() !== '' ? (
-          <p className="text-base-content whitespace-pre-line leading-relaxed">{client.facts}</p>
+          <CaseFactsDisplay text={client.facts} />
         ) : (
           <div className="text-sm text-base-content/60">No case facts specified</div>
         )}

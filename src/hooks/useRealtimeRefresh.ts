@@ -122,7 +122,11 @@ export function useRealtimeRefresh({
         },
       );
     });
-    channel.subscribe();
+    channel.subscribe((status) => {
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        triggerReload();
+      }
+    });
 
     const handleFocus = () => triggerReload();
     const handleVisibility = () => {

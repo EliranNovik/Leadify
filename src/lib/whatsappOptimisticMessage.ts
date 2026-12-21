@@ -67,6 +67,7 @@ export function createOptimisticOutgoingWhatsAppMessage(
 }
 
 const NEAR_DUPLICATE_MS = 15_000;
+const KEEP_UNCONFIRMED_MS = 120_000;
 
 type DedupeableWhatsAppMessage = {
   id?: number;
@@ -137,54 +138,76 @@ export function sortWhatsAppMessagesBySentAt<T extends { sent_at: string }>(mess
   );
 }
 
+function fetchedContainsMessage<T extends {
+  id?: number;
+  sent_at: string;
+  whatsapp_message_id?: string | null;
+  direction?: string;
+  message?: string;
+  message_type?: string;
+  media_id?: string | null;
+}>(fetched: T[], message: T): boolean {
+  if (message.whatsapp_message_id && fetched.some((row) => row.whatsapp_message_id === message.whatsapp_message_id)) {
+    return true;
+  }
+  if (typeof message.id === 'number' && message.id > 0 && fetched.some((row) => row.id === message.id)) {
+    return true;
+  }
+  if (fetched.some((row) => isNearDuplicateMessage(row, message))) return true;
+  if (message.direction !== 'out') return false;
+  return fetched.some((row) => {
+    if (row.direction !== 'out') return false;
+    const left = nearDuplicateSignature(row);
+    const right = nearDuplicateSignature(message);
+    if (!left || left !== right) return false;
+    const delta = Math.abs(new Date(row.sent_at).getTime() - new Date(message.sent_at).getTime());
+    return Number.isFinite(delta) && delta <= KEEP_UNCONFIRMED_MS;
+  });
+}
+
+function shouldKeepUnconfirmedMessage<T extends {
+  id?: number;
+  direction?: string;
+  sent_at: string;
+  whatsapp_message_id?: string | null;
+}>(message: T): boolean {
+  if (isOptimisticWhatsAppMessage(message)) return true;
+  const ageMs = Date.now() - new Date(message.sent_at).getTime();
+  return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < KEEP_UNCONFIRMED_MS;
+}
+
 export function mergeWhatsAppMessagesWithPendingOutgoing<T extends {
   id?: number;
   direction?: string;
   sent_at: string;
   whatsapp_message_id?: string | null;
   message?: string;
+  message_type?: string;
+  media_id?: string | null;
 }>(fetched: T[], previous: T[]): T[] {
-  const fetchedWaIds = new Set(
-    fetched
-      .map((m) => m.whatsapp_message_id)
-      .filter((id): id is string => Boolean(id)),
-  );
+  const merged = [...fetched];
+  for (const message of previous) {
+    if (fetchedContainsMessage(merged, message)) continue;
+    if (!shouldKeepUnconfirmedMessage(message)) continue;
+    merged.push(message);
+  }
 
-  const pendingFromPrevious = previous.filter((m) => {
-    if (m.direction !== 'out') return false;
-
-    if (isOptimisticWhatsAppMessage(m)) return true;
-
-    if (m.whatsapp_message_id && !fetchedWaIds.has(m.whatsapp_message_id)) {
-      const ageMs = Date.now() - new Date(m.sent_at).getTime();
-      return ageMs < 120_000;
-    }
-
-    return false;
-  });
-
-  const merged = [...fetched, ...pendingFromPrevious];
   const deduped: T[] = [];
   const seenWaIds = new Set<string>();
   const seenLocalIds = new Set<number>();
-
-  for (let i = merged.length - 1; i >= 0; i -= 1) {
-    const msg = merged[i];
+  for (const msg of merged) {
     const waId = msg.whatsapp_message_id;
-
     if (waId) {
       if (seenWaIds.has(waId)) continue;
       seenWaIds.add(waId);
-      deduped.unshift(msg);
+      deduped.push(msg);
       continue;
     }
-
     if (typeof msg.id === 'number') {
       if (seenLocalIds.has(msg.id)) continue;
       seenLocalIds.add(msg.id);
     }
-
-    deduped.unshift(msg);
+    deduped.push(msg);
   }
 
   return sortWhatsAppMessagesBySentAt(deduped);

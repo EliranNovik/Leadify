@@ -23,6 +23,8 @@ import { useRealtimeRefresh, type RealtimeChangePayload } from '../../hooks/useR
 import { toast } from 'react-hot-toast';
 import { useAuthContext } from '../../contexts/AuthContext';
 import { ClientTabPageHeader } from './ClientTabPageHeader';
+import CaseFactsDisplay from '../CaseFactsDisplay';
+import { caseFactsHasHebrew, caseFactsTextDirection } from '../../lib/caseFactsDisplay';
 import {
   fetchPublicUserId,
   fetchLeadFieldFlagsForLead,
@@ -2357,33 +2359,26 @@ const InfoTab: React.FC<ClientTabProps> = ({
                 </div>
                 {isEditingFacts && !useMobileEditModal ? (
                   <textarea
-                    dir="auto"
-                    className="textarea textarea-bordered w-full min-h-[10rem] text-start bg-transparent border-base-200"
+                    dir={caseFactsTextDirection(editedFacts)}
+                    className={`textarea textarea-bordered w-full min-h-[10rem] bg-transparent border-base-200 ${
+                      caseFactsHasHebrew(editedFacts) ? 'text-right' : 'text-start'
+                    }`}
                     value={editedFacts}
                     onChange={(e) => setEditedFacts(e.target.value)}
                     placeholder="Add case facts here..."
                   />
                 ) : factsOfCase.length > 0 ? (
                   <>
-                    {(() => {
-                      const processedFacts = factsOfCase
+                    <CaseFactsDisplay
+                      text={factsOfCase
                         .map((fact) => {
                           let displayValue =
                             typeof fact.value === 'string' ? fact.value.replace(/n\//g, '\n') : String(fact.value || '');
                           displayValue = decodeUrlInText(displayValue);
                           return displayValue;
                         })
-                        .join('\n');
-                      return processedFacts.split('\n').map((line, idx) => (
-                        <p
-                          key={idx}
-                          dir="auto"
-                          className="m-0 min-h-[1.4em] break-words text-start text-sm leading-relaxed text-gray-700 dark:text-base-content/80"
-                        >
-                          {line.length === 0 ? '\u00a0' : line}
-                        </p>
-                      ));
-                    })()}
+                        .join('\n')}
+                    />
                     <NoteCreatedMeta
                       createdBy={getFieldValue(client, isLegacy ? 'description_created_by' : 'facts_created_by')}
                       createdAt={getFieldValue(client, isLegacy ? 'description_created_at' : 'facts_created_at')}
@@ -2734,8 +2729,10 @@ const InfoTab: React.FC<ClientTabProps> = ({
             onSave={saveFactsEdits}
           >
             <textarea
-              dir="auto"
-              className="textarea textarea-bordered w-full min-h-[240px] text-start"
+              dir={caseFactsTextDirection(editedFacts)}
+              className={`textarea textarea-bordered w-full min-h-[240px] ${
+                caseFactsHasHebrew(editedFacts) ? 'text-right' : 'text-start'
+              }`}
               rows={10}
               value={editedFacts}
               onChange={(e) => setEditedFacts(e.target.value)}

@@ -28,6 +28,10 @@ function badgeClass(kind: string) {
   return 'bg-gray-100 text-gray-700';
 }
 
+function hasHebrewText(value: string | null | undefined): boolean {
+  return /[\u0590-\u05FF]/.test(String(value || ''));
+}
+
 function categoryBadgeLabel(category?: IntakeCategory | null) {
   const sub = String(category?.name || '').trim();
   const parent = Array.isArray(category?.misc_maincategory)
@@ -177,7 +181,20 @@ const WhatsAppIntakeChrome: React.FC<Props> = ({
             <p className="text-xs text-gray-500">Production automation remains disabled.</p>
           )}
           {(session?.inquiry_summary || (Array.isArray(session?.missing_information) && session.missing_information.length > 0)) && (
-            <div className="rounded-xl bg-gray-100 px-3 py-2 space-y-1.5">
+            <div
+              className={`rounded-xl bg-gray-100 px-3 py-2 space-y-1.5 ${
+                hasHebrewText(session?.inquiry_summary) ||
+                hasHebrewText((session?.missing_information || []).join(' '))
+                  ? 'text-right'
+                  : ''
+              }`}
+              dir={
+                hasHebrewText(session?.inquiry_summary) ||
+                hasHebrewText((session?.missing_information || []).join(' '))
+                  ? 'rtl'
+                  : 'ltr'
+              }
+            >
               {session?.inquiry_summary && (
                 <p className="text-xs text-gray-600 whitespace-pre-wrap">{session.inquiry_summary}</p>
               )}

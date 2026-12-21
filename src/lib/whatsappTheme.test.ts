@@ -6,6 +6,7 @@ import WHATSAPP_THEME_CSS from './whatsappThemeCss';
 import {
   WHATSAPP_CHAT_BUBBLE_META_CLASS,
   WHATSAPP_CONTACT_PANEL_WIDTH_CLASS,
+  WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS,
   WHATSAPP_PANEL_EDGE_CLASS,
   WHATSAPP_TIMESTAMP_CLASS,
   whatsAppTimestampClass,
@@ -122,6 +123,12 @@ test('the bubble colours keep a light fallback, so light mode needs no styleshee
 
 test('the contacts panel width is a single shared value across the surfaces', () => {
   assert.match(WHATSAPP_CONTACT_PANEL_WIDTH_CLASS, /^w-/);
+});
+
+test('the leads chat header offset matches the chat sheet left edge', () => {
+  assert.match(WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS, /4\.5rem/);
+  assert.match(WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS, /24rem/);
+  assert.match(WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS, /28rem/);
 });
 
 /*

@@ -52,6 +52,13 @@ export const WHATSAPP_CHAT_THREAD_BG_CLASS = 'bg-gray-100';
 export const WHATSAPP_CONTACT_PANEL_WIDTH_CLASS = 'w-96 2xl:w-[28rem]';
 
 /**
+ * Desktop left offset of the WhatsApp Leads chat sheet.
+ * Icon rail (4.5rem) + list margin + list width + chat padding.
+ */
+export const WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS =
+  'w-[calc(4.5rem+0.75rem+24rem+0.75rem)] xl:w-[calc(4.5rem+1rem+24rem+1rem)] 2xl:w-[calc(4.5rem+1rem+28rem+1rem)]';
+
+/**
  * Marks the structural edges of the icon rail and the contacts panel.
  *
  * Light mode keeps the hairline, which is what separates one white surface from the next. Dark mode
