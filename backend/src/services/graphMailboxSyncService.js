@@ -847,6 +847,18 @@ const isRetryableMailboxGraphError = (err) =>
   err?.code === 'MAILBOX_NOT_CONNECTED' ||
   err?.code === 'EXPIRED_REFRESH_TOKEN';
 
+const isMailboxBodyUnavailable = (err) => {
+  if (!err) return false;
+  if (isRetryableMailboxGraphError(err)) return true;
+  const msg = err?.message || String(err);
+  return (
+    msg.includes('Mailbox is not connected') ||
+    msg.includes('does not belong to any connected mailbox') ||
+    msg.includes('Unable to acquire Microsoft Graph access token') ||
+    msg.includes('mailbox connection has expired')
+  );
+};
+
 const collectHeaderAddresses = (header) => {
   const addresses = [];
   const add = (value) => {
@@ -2941,14 +2953,82 @@ class GraphMailboxSyncService {
     throw firstPass.lastError || new Error('Email does not belong to any connected mailbox');
   }
 
+  async readStoredEmailBody(emailId) {
+    if (emailId == null || emailId === '') return null;
+    const { data, error } = await supabase
+      .from(EMAIL_BODIES_TABLE)
+      .select('body_html')
+      .eq('email_id', emailId)
+      .limit(1);
+    if (error) throw new Error(error.message || 'Failed to load email body');
+    const html = data?.[0]?.body_html;
+    return html && String(html).trim() !== '' ? html : null;
+  }
+
+  async pickBestEmailRecord(records) {
+    const list = Array.isArray(records) ? records.filter(Boolean) : [];
+    if (list.length === 0) return null;
+    if (list.length === 1) return list[0];
+
+    const withHeaderBody = list.find((row) => row.body_html && String(row.body_html).trim() !== '');
+    if (withHeaderBody) return withHeaderBody;
+
+    const ids = list.map((row) => row.id).filter((id) => id != null);
+    if (ids.length) {
+      const { data, error } = await supabase
+        .from(EMAIL_BODIES_TABLE)
+        .select('email_id, body_html')
+        .in('email_id', ids);
+      if (error) throw new Error(error.message || 'Failed to load email body');
+      const withBody = new Set(
+        (data || [])
+          .filter((row) => row?.body_html && String(row.body_html).trim() !== '')
+          .map((row) => String(row.email_id)),
+      );
+      const match = list.find((row) => withBody.has(String(row.id)));
+      if (match) return match;
+    }
+
+    return list[0];
+  }
+
+  async loadStoredEmailBody(header) {
+    if (!header) return null;
+    if (header.body_html && String(header.body_html).trim() !== '') {
+      return header.body_html;
+    }
+
+    const ownBody = await this.readStoredEmailBody(header.id);
+    if (ownBody) return ownBody;
+
+    if (!header.message_id) return null;
+
+    const { data, error } = await supabase
+      .from(EMAIL_HEADERS_TABLE)
+      .select('id, body_html')
+      .eq('message_id', header.message_id)
+      .limit(20);
+    if (error) throw new Error(error.message || 'Failed to load email');
+
+    for (const row of data || []) {
+      if (String(row.id) === String(header.id)) continue;
+      if (row.body_html && String(row.body_html).trim() !== '') return row.body_html;
+      const siblingBody = await this.readStoredEmailBody(row.id);
+      if (siblingBody) return siblingBody;
+    }
+
+    return null;
+  }
+
   async getEmailById(userId, emailId) {
     if (!emailId) throw new Error('emailId is required');
 
     const idValue = String(emailId);
     const isNumericId = /^\d+$/.test(idValue);
+    const rowLimit = isNumericId ? 1 : 20;
 
     const buildQuery = (withUserFilter = true) => {
-      let query = supabase.from(EMAIL_HEADERS_TABLE).select('*').limit(1);
+      let query = supabase.from(EMAIL_HEADERS_TABLE).select('*').limit(rowLimit);
       query = isNumericId ? query.eq('id', Number(idValue)) : query.eq('message_id', idValue);
       if (withUserFilter && userId) {
         query = query.eq('user_id', userId);
@@ -2959,22 +3039,19 @@ class GraphMailboxSyncService {
     let { data, error } = await buildQuery(true);
     if (error) throw new Error(error.message || 'Failed to load email');
 
-    let record = data?.[0] || null;
+    let record = await this.pickBestEmailRecord(data);
 
     if (!record && userId) {
       const fallbackQuery = buildQuery(false).is('user_id', null);
       const { data: legacyData, error: legacyError } = await fallbackQuery;
       if (legacyError) throw new Error(legacyError.message || 'Failed to load legacy email');
-
-      if (legacyData && legacyData.length) {
-        record = legacyData[0];
-      }
+      record = await this.pickBestEmailRecord(legacyData);
     }
 
     if (!record) {
       const { data: fallbackData, error: fallbackError } = await buildQuery(false);
       if (fallbackError) throw new Error(fallbackError.message || 'Failed to load email');
-      record = fallbackData?.[0] || null;
+      record = await this.pickBestEmailRecord(fallbackData);
     }
 
     return record;
@@ -3043,7 +3120,11 @@ class GraphMailboxSyncService {
   /** @returns {{ body: string, attachments: any[] }} */
   async getEmailBody(userId, emailId) {
     const header = await this.getEmailById(userId, emailId);
-    if (!header) throw new Error('Email not found');
+    if (!header) {
+      const err = new Error('Email not found');
+      err.statusCode = 404;
+      throw err;
+    }
 
     const attachments = await this.ensureAttachmentsOnHeader(userId, header);
 
@@ -3065,25 +3146,39 @@ class GraphMailboxSyncService {
       throw new Error('Email body not available for price offer email');
     }
 
-    if (header.body_html && header.body_html.trim() !== '') {
-      return { body: header.body_html, attachments };
+    const storedBody = await this.loadStoredEmailBody(header);
+    if (storedBody) {
+      return { body: storedBody, attachments };
     }
 
-    const { data, error } = await supabase
-      .from(EMAIL_BODIES_TABLE)
-      .select('body_html')
-      .eq('email_id', header.id)
-      .limit(1);
-    if (error) throw new Error(error.message || 'Failed to load email body');
-
-    if (data && data.length && data[0].body_html && data[0].body_html.trim() !== '') {
-      return { body: data[0].body_html, attachments };
+    if (!header.message_id || isLocalOnlyMessageId(header.message_id)) {
+      const preview = header.body_preview && String(header.body_preview).trim();
+      if (preview) return { body: header.body_preview, attachments };
+      const err = new Error('Email body is not available from the connected mailbox');
+      err.statusCode = 404;
+      throw err;
     }
 
-    const html = await this.fetchAndCacheBody(userId, header);
-    const headerAfter = await this.getEmailById(userId, emailId);
-    const attachmentsAfter = await this.ensureAttachmentsOnHeader(userId, headerAfter || header);
-    return { body: html, attachments: attachmentsAfter };
+    try {
+      const html = await this.fetchAndCacheBody(userId, header);
+      const headerAfter = await this.getEmailById(userId, emailId);
+      const attachmentsAfter = await this.ensureAttachmentsOnHeader(userId, headerAfter || header);
+      return { body: html, attachments: attachmentsAfter };
+    } catch (error) {
+      if (!isMailboxBodyUnavailable(error)) throw error;
+
+      const preview = header.body_preview && String(header.body_preview).trim();
+      if (preview) {
+        console.warn(
+          `⚠️  Graph body unavailable for email ${header.id}; returning stored preview`,
+        );
+        return { body: header.body_preview, attachments };
+      }
+
+      const err = new Error('Email body is not available from the connected mailbox');
+      err.statusCode = 404;
+      throw err;
+    }
   }
 
   async fetchAndCacheBody(userId, header) {

@@ -28,8 +28,19 @@ const emailController = {
       const { body, attachments } = await graphMailboxSyncService.getEmailBody(userId, id);
       res.status(200).json({ success: true, body, attachments: attachments || [] });
     } catch (error) {
-      console.error('❌ Get body error:', error);
-      res.status(500).json({ success: false, error: error.message || 'Failed to load email body' });
+      const message = error.message || 'Failed to load email body';
+      const expectedMiss =
+        error.statusCode === 404 ||
+        /Email not found|not available from the connected mailbox|InvalidMailboxItemId|ErrorItemNotFound|Mailbox is not connected|does not belong/i.test(
+          message,
+        );
+      const status = error.statusCode || (expectedMiss ? 404 : 500);
+      if (status >= 500) {
+        console.error('❌ Get body error:', error);
+      } else {
+        console.warn('⚠️  Get body unavailable:', String(message).slice(0, 180));
+      }
+      res.status(status).json({ success: false, error: message });
     }
   },
 

@@ -543,6 +543,50 @@ function setupStatus(database) {
   };
 }
 
+async function listLines(req, res) {
+  try {
+    const employee = await employeeFromRequest(req);
+    if (!employee?.employee_id) {
+      return res.status(401).json({ error: 'Sign in with an employee account to see WhatsApp lines.' });
+    }
+    const { data, error } = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('phone_number_id, display_phone_number, status, employee_id')
+      .not('phone_number_id', 'is', null);
+    if (error) {
+      console.error('WhatsApp coexistence lines failed:', error.message);
+      return res.json({ lines: [] });
+    }
+    const rows = (data || []).filter((row) => {
+      const id = String(row.phone_number_id || '').trim();
+      return id && !id.startsWith('pending:');
+    });
+    const employeeIds = [...new Set(rows.map((row) => Number(row.employee_id)).filter((id) => Number.isFinite(id)))];
+    const names = new Map();
+    if (employeeIds.length) {
+      const { data: employees } = await supabase
+        .from('tenants_employee')
+        .select('id, display_name')
+        .in('id', employeeIds);
+      for (const employeeRow of employees || []) {
+        if (employeeRow.display_name) names.set(Number(employeeRow.id), employeeRow.display_name);
+      }
+    }
+    return res.json({
+      lines: rows.map((row) => ({
+        phone_number_id: row.phone_number_id,
+        display_phone_number: row.display_phone_number,
+        status: row.status,
+        employee_id: row.employee_id,
+        employee_name: names.get(Number(row.employee_id)) || null,
+      })),
+    });
+  } catch (err) {
+    console.error('WhatsApp coexistence lines failed:', err?.message || err);
+    return res.status(500).json({ error: 'Could not load WhatsApp lines.', lines: [] });
+  }
+}
+
 async function listMine(req, res) {
   try {
     const employee = await employeeFromRequest(req);
@@ -578,5 +622,6 @@ module.exports = {
   connectNumber,
   finishNumber,
   listMine,
+  listLines,
   accessTokenForPhoneNumber,
 };

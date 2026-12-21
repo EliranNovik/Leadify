@@ -168,6 +168,7 @@ import {
   countEmailBreakSignals,
   emailBodyLooksStableForReading,
   emailNeedsFullBody,
+  truncateEmailHtmlByChars,
 } from './interactionsEmailViewUtils';
 import { InteractionsEmailModal, resolveOutgoingSenderLabel, TeamAvatar } from './InteractionsEmailModal';
 import {
@@ -662,6 +663,7 @@ interface Interaction {
   call_duration?: number; // Add call duration for call interactions
   body_html?: string | null;
   body_preview?: string | null;
+  body_hydrated?: boolean;
   renderedContent?: string;
   renderedContentFallback?: string;
   contact_id?: number | null; // Contact ID for email, WhatsApp, and manual interactions
@@ -1031,56 +1033,7 @@ const TruncatedContent: React.FC<{
   direction?: 'rtl' | 'ltr' | 'auto';
   subject?: string;
 }> = ({ content, maxCharacters, direction, subject }) => {
-  // Helper function to truncate HTML content by character count (text only)
-  const truncateHtmlByChars = (html: string, maxChars: number): { truncated: string; isTruncated: boolean } => {
-    if (!html) return { truncated: '', isTruncated: false };
-
-    const splitAt = html.search(/<div\b[^>]*class=["'][^"']*\bemail-signature-split\b/i);
-    const bodyHtml = splitAt >= 0 ? html.slice(0, splitAt) : html;
-    const signatureHtml = splitAt >= 0 ? html.slice(splitAt) : '';
-    
-    // Remove HTML tags to count actual text characters
-    const textContent = bodyHtml.replace(/<[^>]*>/g, '');
-    if (textContent.length <= maxChars) {
-      return { truncated: html, isTruncated: false };
-    }
-    
-    // Find the truncation point in the text
-    let charCount = 0;
-    let truncatedHtml = '';
-    let inTag = false;
-    let tagBuffer = '';
-    
-    for (let i = 0; i < bodyHtml.length; i++) {
-      const char = bodyHtml[i];
-      
-      if (char === '<') {
-        inTag = true;
-        tagBuffer = char;
-      } else if (char === '>') {
-        inTag = false;
-        tagBuffer += char;
-        truncatedHtml += tagBuffer;
-        tagBuffer = '';
-      } else if (inTag) {
-        tagBuffer += char;
-      } else {
-        // Regular text character
-        if (charCount < maxChars) {
-          truncatedHtml += char;
-          charCount++;
-        } else {
-          break;
-        }
-      }
-    }
-    
-    // Close any open tags and add ellipsis
-    truncatedHtml += '...';
-    return { truncated: `${truncatedHtml}${signatureHtml}`, isTruncated: true };
-  };
-  
-  const { truncated: truncatedContent, isTruncated } = truncateHtmlByChars(content, maxCharacters);
+  const { truncated: truncatedContent, isTruncated } = truncateEmailHtmlByChars(content, maxCharacters);
   const [isExpanded, setIsExpanded] = useState(false);
 
   const collapse = (event: React.MouseEvent) => {
@@ -1195,6 +1148,7 @@ function timelineRowsToModalEmails(rows: Interaction[]): any[] {
       });
       return {
         id: stableEmailRowId(row) || String(row.id),
+        db_id: row.db_id ?? (typeof row.id === 'number' || /^\d+$/.test(String(row.id || '')) ? row.id : null),
         message_id: row.message_id ?? null,
         subject: row.subject,
         from: senderEmail,
@@ -2097,6 +2051,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const [emails, setEmails] = useState<any[]>([]);
   const emailsRef = useRef<any[]>([]);
   emailsRef.current = emails;
+  const emailBodyHydrateFailedRef = useRef<Set<string>>(new Set());
   const clientRef = useRef(client);
   clientRef.current = client;
   const fetchEmailsForModalSeqRef = useRef(0);
@@ -5648,6 +5603,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                 (e?.message_id ? bodiesById.get(String(e.message_id)) : undefined);
               if (html && emailNeedsFullBody(e)) {
                 e.body_html = html;
+                e.body_hydrated = true;
               }
             });
           }
@@ -5762,6 +5718,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           
           return {
             id: timelineId,
+            db_id: e.id ?? null,
             message_id: e.message_id ?? null,
             date: emailDate.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit' }),
             time: emailDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
@@ -5776,6 +5733,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
             editable: false, // Actual emails are not editable, only manual emails are
             status: e.status,
             body_html: bodyHtml,
+            body_hydrated: Boolean(e.body_hydrated),
             body_preview: bodyPreview || null,
             contact_id: e.contact_id || null,
             sender_email: senderEmail || null,
@@ -5789,10 +5747,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         if (emailsNeedingHydration.length > 0 && userId) {
           const emailsToHydrate = emailsNeedingHydration.map((e: any) => ({
             id: stableEmailRowId(e),
+            db_id: e.id ?? null,
             message_id: e.message_id || null,
             subject: e.subject || '',
             bodyPreview: e.body_preview || '',
             body_html: e.body_html || null,
+            body_hydrated: Boolean(e.body_hydrated),
             body_preview: e.body_preview || null,
           }));
           setTimeout(() => {
@@ -6089,6 +6049,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
 
           return {
             id: stableEmailRowId(e),
+            db_id: e.id ?? null,
             message_id: e.message_id ?? null,
             subject: e.subject,
             from: senderEmail,
@@ -6099,6 +6060,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
             body_html: e.body_html && !emailNeedsFullBody(e)
               ? ensureFormattedEmailHtml(e.body_html)
               : null,
+            body_hydrated: Boolean(e.body_hydrated) || Boolean(e.body_html && !emailNeedsFullBody(e)),
             body_preview: sanitizedPreview,
             direction: correctedDirection,
             attachments: parseEmailAttachmentsFromDb(e.attachments),
@@ -6683,8 +6645,17 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
 
   // Template text is applied in renderedInteractions useMemo via processWhatsAppTemplateMessage
 
-  const hydrateEmailBodies = useCallback(async (messages: { id: string; subject: string; bodyPreview?: string; body_html?: string | null; body_preview?: string | null; message_id?: string | null }[]) => {
+  const hydrateEmailBodies = useCallback(async (messages: { id: string; db_id?: string | number | null; subject: string; bodyPreview?: string; body_html?: string | null; body_preview?: string | null; body_hydrated?: boolean | null; message_id?: string | null }[]) => {
     if (!messages || messages.length === 0) return;
+
+    const hydrateKeys = (message: { id?: string; db_id?: string | number | null; message_id?: string | null }) =>
+      [message.db_id, message.id, message.message_id]
+        .filter((id) => id != null && String(id).trim() !== '')
+        .map((id) => String(id));
+
+    const markHydrateFailed = (message: { id?: string; db_id?: string | number | null; message_id?: string | null }) => {
+      hydrateKeys(message).forEach((key) => emailBodyHydrateFailedRef.current.add(key));
+    };
 
     const requiresHydration = messages.filter((message) => {
       if (
@@ -6694,6 +6665,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         return false;
       }
       if (message.message_id && String(message.message_id).startsWith('temp_')) {
+        return false;
+      }
+      if (hydrateKeys(message).some((key) => emailBodyHydrateFailedRef.current.has(key))) {
         return false;
       }
 
@@ -6706,11 +6680,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       const updates: Record<string, { html: string; preview: string; attachments?: any[] }> = {};
 
       const lookupIds = requiresHydration.flatMap((message) =>
-        [message.id, message.message_id].filter((id): id is string => Boolean(id)),
+        [message.db_id, message.id, message.message_id].filter((id): id is string | number => id != null && String(id).trim() !== ''),
       );
       const storedBodies = await fetchEmailBodiesByIds(supabase, lookupIds, 200);
       for (const message of requiresHydration) {
         const raw =
+          (message.db_id != null ? storedBodies.get(String(message.db_id)) : undefined) ||
           (message.id ? storedBodies.get(String(message.id)) : undefined) ||
           (message.message_id ? storedBodies.get(String(message.message_id)) : undefined);
         if (!raw) continue;
@@ -6724,9 +6699,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       if (userId) {
         const pendingBackend = requiresHydration.filter((message) => message.id && !updates[message.id]);
         const hydrateOne = async (message: (typeof pendingBackend)[number]) => {
-          const idsToTry = [message.id, message.message_id].filter(
-            (id, idx, arr): id is string => Boolean(id) && arr.indexOf(id) === idx,
-          );
+          const idsToTry = [message.db_id, message.id, message.message_id]
+            .filter((id) => id != null && String(id).trim() !== '')
+            .map((id) => String(id))
+            .filter((id, idx, arr) => arr.indexOf(id) === idx);
+          let sawTerminalMiss = false;
           for (const emailId of idsToTry) {
             if (emailId.startsWith('temp_') || emailId.startsWith('optimistic_')) continue;
             for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -6744,13 +6721,16 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               } catch (err) {
                 const status = Number((err as any)?.statusCode || 0);
                 const msg = String((err as any)?.message || err || '');
-                if (
+                const terminalMiss =
                   status === 404 ||
-                  /ErrorItemNotFound|not found in the store|ItemNotFound/i.test(msg)
-                ) {
+                  /ErrorItemNotFound|not found in the store|ItemNotFound|ErrorInvalidMailboxItemId|does not belong to the targeted mailbox|not available from the connected mailbox|Mailbox is not connected/i.test(
+                    msg,
+                  );
+                if (terminalMiss) {
+                  sawTerminalMiss = true;
                   break;
                 }
-                const retryable = (err instanceof TypeError && msg.includes('fetch')) || status >= 500 || status === 429;
+                const retryable = (err instanceof TypeError && msg.includes('fetch')) || status === 429 || (status >= 500 && !terminalMiss);
                 if (retryable && attempt === 0) {
                   await new Promise((resolve) => window.setTimeout(resolve, 400));
                   continue;
@@ -6759,6 +6739,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                 break;
               }
             }
+          }
+          if (sawTerminalMiss && !updates[message.id]) {
+            markHydrateFailed(message);
           }
         };
 
@@ -6792,6 +6775,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
             return {
               ...email,
               body_html: update.html,
+              body_hydrated: true,
               bodyPreview: update.preview,
               body_preview: update.preview,
               ...(update.attachments && update.attachments.length > 0
@@ -6837,6 +6821,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               ...row,
               content: incoming,
               body_html: incoming,
+              body_hydrated: true,
               body_preview: update.preview,
               ...(hydratedAtts ? { attachments: hydratedAtts } : {}),
             };
@@ -6864,6 +6849,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           return {
             ...prev,
             body_html: update.html,
+            body_hydrated: true,
             bodyPreview: update.preview,
             body_preview: update.preview,
             ...(update.attachments && update.attachments.length > 0
@@ -7043,6 +7029,21 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       if (!stillCurrent()) return;
 
       const uniqueClientEmails = dedupeEmailsForSidepanel(clientEmailRows);
+      const modalBodyIds = uniqueClientEmails.flatMap((e: any) => [e.id, e.message_id]);
+      if (modalBodyIds.length > 0) {
+        const bodiesById = await fetchEmailBodiesByIds(supabase, modalBodyIds, 200);
+        if (bodiesById.size > 0) {
+          uniqueClientEmails.forEach((e: any) => {
+            const html =
+              (e?.id != null ? bodiesById.get(String(e.id)) : undefined) ||
+              (e?.message_id ? bodiesById.get(String(e.message_id)) : undefined);
+            if (html) {
+              e.body_html = html;
+              e.body_hydrated = true;
+            }
+          });
+        }
+      }
 
       const formattedEmailsForModal = uniqueClientEmails.map((e: any) => {
         const rawHtml = typeof e.body_html === 'string' ? e.body_html : null;
@@ -7069,6 +7070,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
 
         return {
           id: stableId,
+          db_id: e.id ?? null,
           message_id: e.message_id ?? null,
           subject: e.subject,
           from: senderEmail,
@@ -7076,6 +7078,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           date: e.sent_at,
           sent_at: e.sent_at,
           body_html: cleanedHtml || null,
+          body_hydrated: Boolean(e.body_hydrated),
           bodyPreview: finalBody,
           body_preview: sanitizedPreview || null,
           direction: correctedDirection,

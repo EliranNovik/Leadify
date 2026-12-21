@@ -1,0 +1,578 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { buildContactBridgeRoute } from './contactBridgeApi';
+import { isCompanyWhatsAppBusinessNumber } from './whatsappBusinessLine';
+import { canonicalWhatsAppPhone } from './whatsappPhone';
+
+export type WhatsAppPanelLead = {
+  key: string;
+  name: string;
+  number: string;
+  path: string;
+  stage: string;
+  inactive: boolean;
+};
+
+export type WhatsAppPanelContact = {
+  id: number;
+  name: string;
+  path: string;
+};
+
+export type WhatsAppPanelMember = {
+  id: string;
+  isContact?: boolean;
+  contact_id?: number | null;
+  lead_id?: string | null;
+  lead_type?: 'legacy' | 'new';
+  lead_number?: string;
+  name?: string;
+  phone?: string;
+  mobile?: string;
+  stage?: string;
+  status?: string;
+};
+
+export type WhatsAppPanelClient = WhatsAppPanelMember & {
+  crmName?: string;
+  whatsappName?: string;
+  displayPhone?: string;
+  connectedLeads?: WhatsAppPanelLead[];
+  connectedContacts?: WhatsAppPanelContact[];
+  groupedMembers?: WhatsAppPanelMember[];
+  panelCollapsed?: boolean;
+  lastMessageAt?: string;
+  unreadCount?: number;
+  lastMessagePreview?: string;
+  lastMessageDirection?: 'in' | 'out';
+  whatsapp_profile_picture_url?: string | null;
+};
+
+export type WhatsAppContactPanelMeta = {
+  whatsappNamesByPhone: Record<string, string>;
+  whatsappNamesByContactId: Record<number, string>;
+  crmContactNames: Record<number, string>;
+  leadNames: Record<string, string>;
+  legacyNames: Record<number, string>;
+  leadContactIds: Record<string, number>;
+  legacyContactIds: Record<number, number>;
+};
+
+const MESSAGE_NAME_CHUNK = 80;
+const CONTACT_FETCH_CHUNK = 100;
+
+export function phoneDigits(value: string | null | undefined): string {
+  return String(value || '').replace(/\D/g, '');
+}
+
+export function formatWhatsAppContactNumber(phone: string | null | undefined): string {
+  const digits = canonicalWhatsAppPhone(phone) || phoneDigits(phone);
+  if (!digits) return String(phone || '');
+  if (digits.startsWith('972') && digits.length === 12) {
+    return `+972 ${digits.slice(3, 5)}-${digits.slice(5, 8)}-${digits.slice(8)}`;
+  }
+  if (digits.startsWith('44') && digits.length === 12) {
+    return `+44 ${digits.slice(2, 6)} ${digits.slice(6)}`;
+  }
+  if (digits.startsWith('1') && digits.length === 11) {
+    return `+1 ${digits.slice(1, 4)}-${digits.slice(4, 7)}-${digits.slice(7)}`;
+  }
+  return `+${digits}`;
+}
+
+export function titleIsPhoneNumber(title: string, phone: string): boolean {
+  const titleDigits = phoneDigits(title);
+  const phoneNumberDigits = phoneDigits(phone);
+  return Boolean(titleDigits && phoneNumberDigits && titleDigits === phoneNumberDigits);
+}
+
+export function usableWhatsAppProfileName(name: string | null | undefined, phone: string | null | undefined): string {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return '';
+  const digits = phoneDigits(phone);
+  if (trimmed === phone || (digits && phoneDigits(trimmed) === digits) || /^\+?[\d\s-]+$/.test(trimmed)) return '';
+  if (trimmed.startsWith('WhatsApp User')) return '';
+  if (trimmed === 'Unknown Client' || trimmed === 'Unknown contact' || trimmed === 'Unknown') return '';
+  if (trimmed.toLowerCase() === 'whatsapp business') return '';
+  return trimmed;
+}
+
+export function usableCrmContactName(name: string | null | undefined, phone: string | null | undefined): string {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return '';
+  if (titleIsPhoneNumber(trimmed, phone || '')) return '';
+  if (/^contact\s+\d+$/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+export function resolveWhatsAppContactTitle(opts: {
+  whatsappName?: string | null;
+  crmContactName?: string | null;
+  crmLeadName?: string | null;
+  phone?: string | null;
+}): string {
+  const phone = opts.phone || '';
+  return (
+    usableWhatsAppProfileName(opts.whatsappName, phone)
+    || usableCrmContactName(opts.crmContactName, phone)
+    || usableCrmContactName(opts.crmLeadName, phone)
+    || formatWhatsAppContactNumber(phone)
+    || 'Unknown contact'
+  );
+}
+
+export function whatsAppContactGroupKey(client: WhatsAppPanelMember): string {
+  const phone = canonicalWhatsAppPhone(client.phone || client.mobile);
+  if (phone) return `p:${phone}`;
+  if (client.isContact && client.contact_id != null) return `c:${client.contact_id}`;
+  return `id:${client.id}`;
+}
+
+export function clientPhone(client: WhatsAppPanelMember): string {
+  return String(client.phone || client.mobile || '').trim();
+}
+
+function isLeadInactive(status: string | number | null | undefined, legacy: boolean): boolean {
+  const value = String(status ?? '').trim().toLowerCase();
+  if (value === 'inactive' || value === 'unactivated') return true;
+  return legacy && value === '10';
+}
+
+function leadPath(client: WhatsAppPanelMember): string {
+  const legacy = client.lead_type === 'legacy' || String(client.id).startsWith('legacy_');
+  const number = String(client.lead_number || '').trim();
+  if (legacy) {
+    const raw = String(client.id).replace(/^legacy_/i, '') || String(client.lead_id || '').replace(/^legacy_/i, '');
+    return `/clients/${encodeURIComponent(number || raw)}`;
+  }
+  if (client.isContact && client.lead_id) {
+    return `/clients/${encodeURIComponent(number || String(client.lead_id))}`;
+  }
+  return `/clients/${encodeURIComponent(number || String(client.id))}`;
+}
+
+function leadKey(client: WhatsAppPanelMember): string | null {
+  if (client.lead_type === 'legacy' || String(client.id).startsWith('legacy_')) {
+    const raw = String(client.id).replace(/^legacy_/i, '') || String(client.lead_id || '').replace(/^legacy_/i, '');
+    return raw ? `legacy:${raw}` : null;
+  }
+  if (client.isContact && client.lead_id) return `lead:${client.lead_id}`;
+  if (!client.isContact) return `lead:${client.id}`;
+  return null;
+}
+
+function pickPrimary(members: WhatsAppPanelClient[]): WhatsAppPanelClient {
+  const contacts = members.filter((member) => member.isContact && member.contact_id != null);
+  const pool = contacts.length ? contacts : members;
+  return [...pool].sort((a, b) => String(b.lastMessageAt || '').localeCompare(String(a.lastMessageAt || '')))[0];
+}
+
+function latestMember(members: WhatsAppPanelClient[]): WhatsAppPanelClient {
+  return [...members].sort((a, b) => String(b.lastMessageAt || '').localeCompare(String(a.lastMessageAt || '')))[0];
+}
+
+export function collectWhatsAppPanelConnections(
+  members: WhatsAppPanelClient[],
+  meta: WhatsAppContactPanelMeta,
+): { leads: WhatsAppPanelLead[]; contacts: WhatsAppPanelContact[] } {
+  const leads: WhatsAppPanelLead[] = [];
+  const contacts: WhatsAppPanelContact[] = [];
+  const seenLeads = new Set<string>();
+  const seenContacts = new Set<number>();
+
+  const addContact = (contactId: number | null | undefined, fallbackName?: string) => {
+    if (contactId == null || seenContacts.has(contactId)) return;
+    seenContacts.add(contactId);
+    contacts.push({
+      id: contactId,
+      name: meta.crmContactNames[contactId] || fallbackName || 'Contact',
+      path: buildContactBridgeRoute(contactId),
+    });
+  };
+
+  for (const member of members) {
+    const key = leadKey(member);
+    if (key && !seenLeads.has(key)) {
+      seenLeads.add(key);
+      const legacy = key.startsWith('legacy:');
+      const number = String(member.lead_number || '').trim() || key.split(':')[1];
+      leads.push({
+        key,
+        name:
+          usableCrmContactName(member.isContact ? '' : member.name, clientPhone(member))
+          || (key.startsWith('legacy:') ? meta.legacyNames[Number(key.slice('legacy:'.length))] : meta.leadNames[key.slice('lead:'.length)])
+          || number,
+        number,
+        path: leadPath(member),
+        stage: member.stage ? String(member.stage) : '',
+        inactive: isLeadInactive(member.status, legacy),
+      });
+    }
+    if (member.contact_id != null) addContact(Number(member.contact_id), member.isContact ? member.name : undefined);
+    if (!member.isContact && key?.startsWith('lead:')) {
+      addContact(meta.leadContactIds[String(member.id)] ?? meta.leadContactIds[String(member.lead_id || '')]);
+    }
+    if (!member.isContact && key?.startsWith('legacy:')) {
+      const raw = Number(key.slice('legacy:'.length));
+      if (Number.isFinite(raw)) addContact(meta.legacyContactIds[raw]);
+    }
+  }
+
+  leads.sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
+  contacts.sort((a, b) => a.name.localeCompare(b.name));
+  return { leads, contacts };
+}
+
+export function collapseWhatsAppContactClients<T extends WhatsAppPanelClient>(
+  clients: T[],
+  meta: WhatsAppContactPanelMeta,
+): T[] {
+  const groups = new Map<string, T[]>();
+  for (const client of clients) {
+    const key = whatsAppContactGroupKey(client);
+    const list = groups.get(key) || [];
+    list.push(client);
+    groups.set(key, list);
+  }
+
+  return Array.from(groups.values()).map((members) => {
+    const primary = pickPrimary(members);
+    const latest = latestMember(members);
+    const phone = clientPhone(primary) || members.map(clientPhone).find(Boolean) || '';
+    const canonical = canonicalWhatsAppPhone(phone);
+    const connections = collectWhatsAppPanelConnections(members, meta);
+    const crmContactName =
+      (primary.contact_id != null ? meta.crmContactNames[Number(primary.contact_id)] : '')
+      || connections.contacts[0]?.name
+      || members.find((member) => member.isContact)?.name
+      || '';
+    const crmLeadName = members.find((member) => !member.isContact)?.name || '';
+    const whatsappName =
+      (canonical && meta.whatsappNamesByPhone[canonical])
+      || (primary.contact_id != null ? meta.whatsappNamesByContactId[Number(primary.contact_id)] : '')
+      || '';
+    const title = resolveWhatsAppContactTitle({
+      whatsappName,
+      crmContactName,
+      crmLeadName,
+      phone,
+    });
+    const unreadCount = members.reduce((sum, member) => sum + (Number(member.unreadCount) || 0), 0);
+
+    return {
+      ...primary,
+      name: title,
+      crmName: usableCrmContactName(crmContactName, phone) || usableCrmContactName(crmLeadName, phone) || primary.name,
+      whatsappName: usableWhatsAppProfileName(whatsappName, phone) || undefined,
+      displayPhone: formatWhatsAppContactNumber(phone) || undefined,
+      phone: primary.phone || phone,
+      mobile: primary.mobile || phone,
+      connectedLeads: connections.leads,
+      connectedContacts: connections.contacts,
+      groupedMembers: members.map((member) => ({
+        id: member.id,
+        isContact: member.isContact,
+        contact_id: member.contact_id,
+        lead_id: member.lead_id,
+        lead_type: member.lead_type,
+        lead_number: member.lead_number,
+        name: member.name,
+        phone: member.phone,
+        mobile: member.mobile,
+        stage: member.stage,
+        status: member.status,
+      })),
+      panelCollapsed: true,
+      lastMessageAt: latest.lastMessageAt || primary.lastMessageAt,
+      lastMessagePreview: latest.lastMessagePreview || primary.lastMessagePreview,
+      lastMessageDirection: latest.lastMessageDirection || primary.lastMessageDirection,
+      unreadCount,
+      whatsapp_profile_picture_url:
+        primary.whatsapp_profile_picture_url
+        || members.find((member) => member.whatsapp_profile_picture_url)?.whatsapp_profile_picture_url
+        || null,
+    };
+  });
+}
+
+export function whatsAppPanelContainsClient(panel: WhatsAppPanelClient, candidate: WhatsAppPanelMember | null | undefined): boolean {
+  if (!candidate) return false;
+  if (panel.id === candidate.id) return true;
+  if (panel.contact_id != null && candidate.contact_id != null && Number(panel.contact_id) === Number(candidate.contact_id)) {
+    return true;
+  }
+  return Boolean(panel.groupedMembers?.some((member) => (
+    member.id === candidate.id
+    || (member.contact_id != null && candidate.contact_id != null && Number(member.contact_id) === Number(candidate.contact_id))
+  )));
+}
+
+export function whatsAppPanelSearchText(client: WhatsAppPanelClient): string {
+  const leadText = (client.connectedLeads || []).map((lead) => `${lead.name} ${lead.number}`).join(' ');
+  const contactText = (client.connectedContacts || []).map((contact) => contact.name).join(' ');
+  return [
+    client.name,
+    client.crmName,
+    client.whatsappName,
+    client.displayPhone,
+    client.phone,
+    client.mobile,
+    client.lead_number,
+    leadText,
+    contactText,
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+async function fetchInChunks<T>(
+  ids: T[],
+  size: number,
+  loader: (chunk: T[]) => Promise<void>,
+) {
+  for (let i = 0; i < ids.length; i += size) {
+    await loader(ids.slice(i, i + size));
+  }
+}
+
+function rememberWhatsAppName(
+  meta: WhatsAppContactPanelMeta,
+  row: { phone_number?: string | null; contact_id?: number | null; sender_name?: string | null },
+) {
+  const name = usableWhatsAppProfileName(row.sender_name, row.phone_number);
+  if (!name) return;
+  const phone = canonicalWhatsAppPhone(row.phone_number);
+  if (phone && !meta.whatsappNamesByPhone[phone]) meta.whatsappNamesByPhone[phone] = name;
+  const contactId = Number(row.contact_id);
+  if (Number.isFinite(contactId) && contactId > 0 && !meta.whatsappNamesByContactId[contactId]) {
+    meta.whatsappNamesByContactId[contactId] = name;
+  }
+}
+
+export async function loadWhatsAppContactPanelMeta(
+  client: SupabaseClient,
+  rows: WhatsAppPanelMember[],
+): Promise<WhatsAppContactPanelMeta> {
+  const meta: WhatsAppContactPanelMeta = {
+    whatsappNamesByPhone: {},
+    whatsappNamesByContactId: {},
+    crmContactNames: {},
+    leadNames: {},
+    legacyNames: {},
+    leadContactIds: {},
+    legacyContactIds: {},
+  };
+
+  const contactIds = new Set<number>();
+  const newLeadIds = new Set<string>();
+  const legacyIds = new Set<number>();
+
+  for (const row of rows) {
+    if (row.contact_id != null) contactIds.add(Number(row.contact_id));
+    const legacy = row.lead_type === 'legacy' || String(row.id).startsWith('legacy_');
+    if (legacy) {
+      const raw = Number(String(row.id).replace(/^legacy_/i, '') || String(row.lead_id || '').replace(/^legacy_/i, ''));
+      if (Number.isFinite(raw) && raw > 0) legacyIds.add(raw);
+    } else if (row.isContact && row.lead_id) {
+      newLeadIds.add(String(row.lead_id));
+    } else if (!row.isContact && row.id) {
+      newLeadIds.add(String(row.id));
+    }
+  }
+
+  await fetchInChunks([...newLeadIds], CONTACT_FETCH_CHUNK, async (chunk) => {
+    const { data } = await client.from('lead_leadcontact').select('contact_id, newlead_id, main').in('newlead_id', chunk);
+    for (const link of data || []) {
+      if (link.contact_id == null || !link.newlead_id) continue;
+      const leadId = String(link.newlead_id);
+      if (link.main || meta.leadContactIds[leadId] == null) meta.leadContactIds[leadId] = Number(link.contact_id);
+      contactIds.add(Number(link.contact_id));
+    }
+  });
+
+  await fetchInChunks([...legacyIds], CONTACT_FETCH_CHUNK, async (chunk) => {
+    const { data } = await client.from('lead_leadcontact').select('contact_id, lead_id, main').in('lead_id', chunk);
+    for (const link of data || []) {
+      if (link.contact_id == null || link.lead_id == null) continue;
+      const leadId = Number(link.lead_id);
+      if (link.main || meta.legacyContactIds[leadId] == null) meta.legacyContactIds[leadId] = Number(link.contact_id);
+      contactIds.add(Number(link.contact_id));
+    }
+  });
+
+  await fetchInChunks([...contactIds], CONTACT_FETCH_CHUNK, async (chunk) => {
+    const { data } = await client.from('leads_contact').select('id, name').in('id', chunk);
+    for (const contact of data || []) {
+      if (contact.name) meta.crmContactNames[Number(contact.id)] = String(contact.name);
+    }
+  });
+
+  await fetchInChunks([...newLeadIds], CONTACT_FETCH_CHUNK, async (chunk) => {
+    const { data } = await client.from('leads').select('id, name').in('id', chunk);
+    for (const lead of data || []) {
+      if (lead.name) meta.leadNames[String(lead.id)] = String(lead.name);
+    }
+  });
+
+  await fetchInChunks([...legacyIds], CONTACT_FETCH_CHUNK, async (chunk) => {
+    const { data } = await client.from('leads_lead').select('id, name').in('id', chunk);
+    for (const lead of data || []) {
+      if (lead.name) meta.legacyNames[Number(lead.id)] = String(lead.name);
+    }
+  });
+
+  await fetchInChunks([...contactIds], MESSAGE_NAME_CHUNK, async (chunk) => {
+    const { data } = await client
+      .from('whatsapp_messages')
+      .select('phone_number, contact_id, sender_name, sent_at')
+      .eq('direction', 'in')
+      .in('contact_id', chunk)
+      .order('sent_at', { ascending: false })
+      .limit(chunk.length * 8);
+    for (const row of data || []) rememberWhatsAppName(meta, row);
+  });
+
+  await fetchInChunks([...newLeadIds], MESSAGE_NAME_CHUNK, async (chunk) => {
+    const { data } = await client
+      .from('whatsapp_messages')
+      .select('phone_number, contact_id, sender_name, sent_at')
+      .eq('direction', 'in')
+      .in('lead_id', chunk)
+      .order('sent_at', { ascending: false })
+      .limit(chunk.length * 8);
+    for (const row of data || []) rememberWhatsAppName(meta, row);
+  });
+
+  await fetchInChunks([...legacyIds], MESSAGE_NAME_CHUNK, async (chunk) => {
+    const { data } = await client
+      .from('whatsapp_messages')
+      .select('phone_number, contact_id, sender_name, sent_at')
+      .eq('direction', 'in')
+      .in('legacy_id', chunk)
+      .order('sent_at', { ascending: false })
+      .limit(chunk.length * 8);
+    for (const row of data || []) rememberWhatsAppName(meta, row);
+  });
+
+  return meta;
+}
+
+export function expandWhatsAppPanelClients<T extends WhatsAppPanelClient>(rows: T[]): T[] {
+  const expanded: T[] = [];
+  for (const row of rows) {
+    if (row.panelCollapsed && row.groupedMembers?.length) {
+      for (const member of row.groupedMembers) {
+        expanded.push({
+          ...row,
+          ...member,
+          panelCollapsed: false,
+          groupedMembers: undefined,
+          connectedLeads: undefined,
+          connectedContacts: undefined,
+        });
+      }
+    } else {
+      expanded.push(row);
+    }
+  }
+  return expanded;
+}
+
+export type CompanyLineConversationKeys = {
+  phones: Set<string>;
+  contactIds: Set<number>;
+  leadIds: Set<string>;
+  legacyIds: Set<number>;
+};
+
+export function emptyCompanyLineConversationKeys(): CompanyLineConversationKeys {
+  return {
+    phones: new Set(),
+    contactIds: new Set(),
+    leadIds: new Set(),
+    legacyIds: new Set(),
+  };
+}
+
+export function addCompanyLineConversationMessage(
+  keys: CompanyLineConversationKeys,
+  message: {
+    phone_number?: string | null;
+    contact_id?: number | null;
+    lead_id?: string | null;
+    legacy_id?: number | null;
+    business_phone_number_id?: string | null;
+  },
+) {
+  if (!isCompanyWhatsAppBusinessNumber(message.business_phone_number_id)) return;
+  const phone = canonicalWhatsAppPhone(message.phone_number);
+  if (phone) keys.phones.add(phone);
+  const contactId = Number(message.contact_id);
+  if (Number.isFinite(contactId) && contactId > 0) keys.contactIds.add(contactId);
+  if (message.lead_id) keys.leadIds.add(String(message.lead_id));
+  const legacyId = Number(message.legacy_id);
+  if (Number.isFinite(legacyId) && legacyId > 0) keys.legacyIds.add(legacyId);
+}
+
+export async function loadCompanyLineConversationKeys(
+  client: SupabaseClient,
+): Promise<{ keys: CompanyLineConversationKeys; ok: boolean }> {
+  const keys = emptyCompanyLineConversationKeys();
+  const pageSize = 1000;
+  let from = 0;
+  for (;;) {
+    const { data, error } = await client
+      .from('whatsapp_messages')
+      .select('phone_number, contact_id, lead_id, legacy_id, business_phone_number_id')
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error) {
+      console.error('WhatsApp: company line conversation keys failed', error);
+      return { keys, ok: false };
+    }
+    for (const row of data || []) addCompanyLineConversationMessage(keys, row);
+    if (!data || data.length < pageSize) break;
+    from += pageSize;
+  }
+  return { keys, ok: true };
+}
+
+export function cloneCompanyLineConversationKeys(
+  keys: CompanyLineConversationKeys,
+): CompanyLineConversationKeys {
+  return {
+    phones: new Set(keys.phones),
+    contactIds: new Set(keys.contactIds),
+    leadIds: new Set(keys.leadIds),
+    legacyIds: new Set(keys.legacyIds),
+  };
+}
+
+export function clientMatchesCompanyLineConversations(
+  client: WhatsAppPanelClient,
+  keys: CompanyLineConversationKeys,
+): boolean {
+  const members = client.groupedMembers?.length ? [client, ...client.groupedMembers] : [client];
+  for (const member of members) {
+    const phone = canonicalWhatsAppPhone(member.phone || member.mobile || client.displayPhone);
+    if (phone && keys.phones.has(phone)) return true;
+    if (member.contact_id != null && keys.contactIds.has(Number(member.contact_id))) return true;
+    if (member.lead_id && keys.leadIds.has(String(member.lead_id))) return true;
+    const legacy = member.lead_type === 'legacy' || String(member.id || '').startsWith('legacy_');
+    if (legacy) {
+      const raw = Number(String(member.id || '').replace(/^legacy_/i, '') || String(member.lead_id || '').replace(/^legacy_/i, ''));
+      if (Number.isFinite(raw) && keys.legacyIds.has(raw)) return true;
+    } else if (!member.isContact && member.id && keys.leadIds.has(String(member.id))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function applyWhatsAppContactPanel<T extends WhatsAppPanelClient>(
+  client: SupabaseClient,
+  rows: T[],
+): Promise<T[]> {
+  if (!rows.length) return rows;
+  if (rows.every((row) => row.panelCollapsed)) return rows;
+  const expanded = expandWhatsAppPanelClients(rows);
+  const meta = await loadWhatsAppContactPanelMeta(client, expanded);
+  return collapseWhatsAppContactClients(expanded, meta);
+}

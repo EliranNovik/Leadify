@@ -563,6 +563,8 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 /**
  * Load full HTML bodies for timeline cards. List/RPC fetches omit body_html
  * for speed; without this, cards render flattened body_preview text.
+ * Full HTML lives in email_bodies. Direct emails reads are often blocked by RLS,
+ * so the bodies table is the reliable source.
  */
 export async function fetchEmailBodiesByIds(
   supabaseClient: SupabaseClient,
@@ -581,13 +583,20 @@ export async function fetchEmailBodiesByIds(
             !id.startsWith('local-'),
         ),
     ),
-  ).slice(0, Math.max(1, limit));
+  );
 
   const bodies = new Map<string, string>();
   if (unique.length === 0) return bodies;
 
-  const numericIds = unique.filter((id) => /^\d+$/.test(id));
-  const messageIds = unique.filter((id) => !/^\d+$/.test(id));
+  const cap = Math.max(1, limit);
+  const numericIds = unique.filter((id) => /^\d+$/.test(id)).slice(0, cap);
+  const messageIds = unique.filter((id) => !/^\d+$/.test(id)).slice(0, cap);
+
+  const remember = (key: string | number | null | undefined, html: string) => {
+    if (key == null || key === '') return;
+    const existing = bodies.get(String(key));
+    if (!existing || html.length > existing.length) bodies.set(String(key), html);
+  };
 
   const storeRows = (
     rows: Array<{ id?: string | number; message_id?: string | null; body_html?: string | null }>,
@@ -595,12 +604,32 @@ export async function fetchEmailBodiesByIds(
     for (const row of rows) {
       const html = typeof row?.body_html === 'string' ? row.body_html.trim() : '';
       if (!html) continue;
-      if (row.id != null) bodies.set(String(row.id), row.body_html as string);
-      if (row.message_id) bodies.set(String(row.message_id), row.body_html as string);
+      remember(row.id, row.body_html as string);
+      remember(row.message_id, row.body_html as string);
     }
   };
 
   for (const chunk of chunkArray(numericIds, 80)) {
+    try {
+      const emailIds = chunk.map((id) => Number(id)).filter((id) => Number.isFinite(id));
+      const { data, error } = await withQueryTimeout(
+        supabaseClient.from('email_bodies').select('email_id, body_html').in('email_id', emailIds),
+        12000,
+      );
+      if (!error && data) {
+        for (const row of data as Array<{ email_id?: string | number; body_html?: string | null }>) {
+          const html = typeof row?.body_html === 'string' ? row.body_html.trim() : '';
+          if (!html) continue;
+          remember(row.email_id, row.body_html as string);
+        }
+      }
+    } catch {
+      /* keep whatever we already loaded */
+    }
+  }
+
+  const missingNumeric = numericIds.filter((id) => !bodies.has(id));
+  for (const chunk of chunkArray(missingNumeric, 80)) {
     try {
       const { data, error } = await withQueryTimeout(
         supabaseClient.from('emails').select('id, message_id, body_html').in('id', chunk),
@@ -621,6 +650,44 @@ export async function fetchEmailBodiesByIds(
       if (!error && data) storeRows(data as any[]);
     } catch {
       /* keep whatever we already loaded */
+    }
+  }
+
+  const missingMessageIds = messageIds.filter((id) => !bodies.has(id));
+  if (missingMessageIds.length > 0) {
+    const resolvedIds: number[] = [];
+    for (const chunk of chunkArray(missingMessageIds, 40)) {
+      try {
+        const { data, error } = await withQueryTimeout(
+          supabaseClient.from('emails').select('id, message_id').in('message_id', chunk),
+          12000,
+        );
+        if (!error && data) {
+          for (const row of data as Array<{ id?: string | number; message_id?: string | null }>) {
+            const numericId = Number(row.id);
+            if (Number.isFinite(numericId)) resolvedIds.push(numericId);
+          }
+        }
+      } catch {
+        /* message-id lookup is optional */
+      }
+    }
+    for (const chunk of chunkArray(resolvedIds, 80)) {
+      try {
+        const { data, error } = await withQueryTimeout(
+          supabaseClient.from('email_bodies').select('email_id, body_html').in('email_id', chunk),
+          12000,
+        );
+        if (!error && data) {
+          for (const row of data as Array<{ email_id?: string | number; body_html?: string | null }>) {
+            const html = typeof row?.body_html === 'string' ? row.body_html.trim() : '';
+            if (!html) continue;
+            remember(row.email_id, row.body_html as string);
+          }
+        }
+      } catch {
+        /* keep whatever we already loaded */
+      }
     }
   }
 

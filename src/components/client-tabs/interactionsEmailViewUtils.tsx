@@ -581,12 +581,15 @@ export function emailNeedsFullBody(message: {
   bodyPreview?: string | null;
   body_preview?: string | null;
   content?: string | null;
+  body_hydrated?: boolean | null;
 } | null | undefined): boolean {
   if (!message) return false;
+  if (message.body_hydrated) return false;
   const html = String(message.body_html || '').trim();
   const preview = String(message.bodyPreview || message.body_preview || '').trim();
   if (!html) return true;
   const previewLen = emailBodyPlainTextLength(preview);
+  const htmlLen = emailBodyPlainTextLength(html);
   const htmlPlain = html
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
@@ -598,8 +601,10 @@ export function emailNeedsFullBody(message: {
     .replace(/\s+/g, ' ')
     .trim();
   if (/…|\.\.\.\s*$/.test(htmlPlain)) return true;
-  // A preview copied into body_html is not a confirmed full body when it looks truncated.
-  if (preview && html === preview && (/…|\.\.\.\s*$/.test(previewPlain) || previewLen >= 250)) {
+  // Graph bodyPreview is about 255 characters and often has no ellipsis.
+  // A body that is no longer than that preview is still the list snippet.
+  if (previewLen >= 240 && htmlLen <= previewLen + 8) return true;
+  if (preview && html === preview && (/…|\.\.\.\s*$/.test(previewPlain) || previewLen >= 240)) {
     return true;
   }
   return false;
@@ -818,18 +823,49 @@ export const isOfficeEmail = (email: string | null | undefined): boolean => {
   return email.toLowerCase().endsWith('@lawoffice.org.il');
 };
 
-function truncateEmailHtmlByChars(html: string, maxChars: number): { truncated: string; isTruncated: boolean } {
+function plainTextBreakIndex(text: string, maxChars: number): number {
+  if (text.length <= maxChars) return text.length;
+  const slice = text.slice(0, maxChars);
+  const sentence = Math.max(
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf('? '),
+    slice.lastIndexOf('! '),
+    slice.lastIndexOf('.\n'),
+    slice.lastIndexOf('\n'),
+  );
+  if (sentence >= Math.floor(maxChars * 0.55)) return sentence + 1;
+  const space = slice.lastIndexOf(' ');
+  if (space >= Math.floor(maxChars * 0.55)) return space;
+  return maxChars;
+}
+
+function emailBodyPlainForTruncate(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|tr|h[1-6]|li|blockquote)>/gi, '\n')
+    .replace(/<[^>]*>/g, '');
+}
+
+export function truncateEmailHtmlByChars(html: string, maxChars: number): { truncated: string; isTruncated: boolean } {
   if (!html) return { truncated: '', isTruncated: false };
   const splitAt = html.search(/<div\b[^>]*class=["'][^"']*\bemail-signature-split\b/i);
   const bodyHtml = splitAt >= 0 ? html.slice(0, splitAt) : html;
   const signatureHtml = splitAt >= 0 ? html.slice(splitAt) : '';
-  const textContent = bodyHtml.replace(/<[^>]*>/g, '');
+  const textContent = emailBodyPlainForTruncate(bodyHtml);
   if (textContent.length <= maxChars) return { truncated: html, isTruncated: false };
 
+  const cutAt = plainTextBreakIndex(textContent, maxChars);
   let charCount = 0;
   let truncatedHtml = '';
   let inTag = false;
   let tagBuffer = '';
+  const pushBreak = () => {
+    if (charCount < cutAt) {
+      charCount += 1;
+      return true;
+    }
+    return false;
+  };
   for (let i = 0; i < bodyHtml.length; i++) {
     const char = bodyHtml[i];
     if (char === '<') {
@@ -838,18 +874,22 @@ function truncateEmailHtmlByChars(html: string, maxChars: number): { truncated: 
     } else if (char === '>') {
       inTag = false;
       tagBuffer += char;
-      truncatedHtml += tagBuffer;
+      const tag = tagBuffer;
+      truncatedHtml += tag;
       tagBuffer = '';
+      if (/^<br\s*\/?>$/i.test(tag) || /^<\/(p|div|tr|h[1-6]|li|blockquote)>$/i.test(tag)) {
+        if (!pushBreak()) break;
+      }
     } else if (inTag) {
       tagBuffer += char;
-    } else if (charCount < maxChars) {
+    } else if (charCount < cutAt) {
       truncatedHtml += char;
       charCount += 1;
     } else {
       break;
     }
   }
-  return { truncated: `${truncatedHtml}...${signatureHtml}`, isTruncated: true };
+  return { truncated: `${truncatedHtml.trimEnd()}...${signatureHtml}`, isTruncated: true };
 }
 
 export const EmailContentWithErrorHandling: React.FC<{

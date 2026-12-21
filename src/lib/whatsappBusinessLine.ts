@@ -91,6 +91,26 @@ export function latestIncomingOnCompanyLine<T extends {
   return latest;
 }
 
+export function formatWhatsAppLineDisplay(display: string | null | undefined, phoneNumberId?: string | null): string {
+  const raw = String(display || '').trim();
+  const id = String(phoneNumberId || '').trim();
+  if (!raw || (id && raw === id)) return '';
+  if (/[\s-]/.test(raw)) return raw;
+  const digits = raw.replace(/\D/g, '');
+  if (id && digits === id) return '';
+  if (digits.length >= 14) return '';
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return `+1 ${digits.slice(1, 4)}-${digits.slice(4, 7)}-${digits.slice(7)}`;
+  }
+  if (digits.length === 12 && digits.startsWith('972')) {
+    return `+972 ${digits.slice(3, 5)}-${digits.slice(5, 8)}-${digits.slice(8)}`;
+  }
+  if (digits.length === 12 && digits.startsWith('44')) {
+    return `+44 ${digits.slice(2, 6)} ${digits.slice(6)}`;
+  }
+  return digits ? `+${digits}` : raw;
+}
+
 export function whatsAppLineForMessage(
   businessPhoneNumberId: string | null | undefined,
   lines: WhatsAppBusinessLine[],

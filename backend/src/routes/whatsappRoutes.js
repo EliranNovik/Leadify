@@ -53,6 +53,7 @@ router.post('/transcribe-voice', whatsappController.transcribeVoice);
 router.post('/coexistence/connect', coexistence.connectNumber);
 router.post('/coexistence/finish', coexistence.finishNumber);
 router.get('/coexistence/mine', coexistence.listMine);
+router.get('/coexistence/lines', coexistence.listLines);
 
 // Get media from WhatsApp
 router.get('/media/:mediaId', whatsappController.getMedia);

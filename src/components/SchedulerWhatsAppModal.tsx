@@ -2039,7 +2039,11 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                             </span>
                           )}
                         </div>
-                        <div className="line-clamp-2 text-xs text-gray-500">
+                        <div
+                          className="line-clamp-2 text-xs text-gray-500"
+                          dir={whatsAppComposerDir(lastMessage?.text || '')}
+                          style={{ textAlign: whatsAppComposerDir(lastMessage?.text || '') === 'rtl' ? 'right' : 'left' }}
+                        >
                           {lastMessage?.text || 'No messages yet'}
                         </div>
                       </div>
@@ -2395,8 +2399,8 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                     </div>
                     {message.direction === 'out' && (
                       <div className="flex shrink-0 flex-col items-center gap-1">
-                        <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
-                          {outgoingSenderLabel}
+                        <span className="max-w-[7.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
+                          Sent to {outgoingSenderLabel}
                         </span>
                         {outgoingEmployeeId ? (
                           <EmployeeAvatar

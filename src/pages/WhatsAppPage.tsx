@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { UserIcon as UserSolidIcon } from '@heroicons/react/24/solid';
 import { supabase } from '../lib/supabase';
 import { fetchAiMessageSuggestion } from '../lib/aiMessageSuggestion';
 import WhatsAppAiAssistant, { WhatsAppAiOpenButton, whatsAppPageAiLead } from '../components/whatsapp/WhatsAppAiAssistant';
@@ -10,7 +11,7 @@ import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLi
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
 import { WhatsAppSystemNoticeLine } from '../components/whatsapp/WhatsAppSystemNoticeLine';
 import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from '../components/whatsapp/WhatsAppBusinessLineBadge';
-import { coexistenceEmployeeForOutgoingMessage, latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
+import { coexistenceEmployeeForOutgoingMessage, isCompanyWhatsAppBusinessNumber, isGenericWhatsAppBusinessSender, latestIncomingOnCompanyLine, whatsAppLineForMessage } from '../lib/whatsappBusinessLine';
 import { fetchWhatsAppTemplates, testDatabaseAccess, refreshTemplatesFromAPI, type WhatsAppTemplate } from '../lib/whatsappTemplates';
 import WhatsAppTemplatePicker from '../components/whatsapp/WhatsAppTemplatePicker';
 import { generateTemplateParameters } from '../lib/whatsappTemplateParams';
@@ -130,7 +131,23 @@ import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
 import WhatsAppShareLeadRmqModal from '../components/whatsapp/WhatsAppShareLeadRmqModal';
 import WhatsAppDoubleCheckIcon from '../components/whatsapp/WhatsAppDoubleCheckIcon';
 import WhatsAppClientInfoPanel from '../components/whatsapp/WhatsAppClientInfoPanel';
-import { getSoftStageBadgeStyle, getStageColour, getStageName } from '../lib/stageUtils';
+import { fetchStageNames, getSoftStageBadgeStyle, getStageColour, getStageName } from '../lib/stageUtils';
+import WhatsAppConnectedMenu from '../components/whatsapp/WhatsAppConnectedMenu';
+import {
+  addCompanyLineConversationMessage,
+  applyWhatsAppContactPanel,
+  clientMatchesCompanyLineConversations,
+  cloneCompanyLineConversationKeys,
+  emptyCompanyLineConversationKeys,
+  loadCompanyLineConversationKeys,
+  titleIsPhoneNumber,
+  whatsAppPanelContainsClient,
+  whatsAppPanelSearchText,
+  type CompanyLineConversationKeys,
+  type WhatsAppPanelContact,
+  type WhatsAppPanelLead,
+  type WhatsAppPanelMember,
+} from '../lib/whatsappContactPanel';
 import VoiceMessagePlayer from '../components/whatsapp/VoiceMessagePlayer';
 import VoiceMessageRecorder from '../components/whatsapp/VoiceMessageRecorder';
 import {
@@ -176,7 +193,7 @@ if (typeof window !== 'undefined') {
 }
 
 /** Increment when My Contacts filtering or cache rules change — forces a fresh list vs sessionStorage. */
-const WHATSAPP_MY_CONTACTS_CACHE_SIG_VERSION = 12;
+const WHATSAPP_MY_CONTACTS_CACHE_SIG_VERSION = 14;
 const WHATSAPP_MY_CONTACTS_SIG_STORAGE_KEY = 'whatsapp_my_contacts_list_sig_v1';
 
 interface Client {
@@ -217,6 +234,13 @@ interface Client {
   lastMessagePreview?: string;
   lastMessageDirection?: 'in' | 'out';
   wa_window_expires_at?: string | null;
+  crmName?: string;
+  whatsappName?: string;
+  displayPhone?: string;
+  connectedLeads?: WhatsAppPanelLead[];
+  connectedContacts?: WhatsAppPanelContact[];
+  groupedMembers?: WhatsAppPanelMember[];
+  panelCollapsed?: boolean;
 }
 
 interface WhatsAppMessage {
@@ -288,17 +312,18 @@ function findWhatsAppClientByUrlTarget(
     const raw = target.legacyId.replace(/^legacy_/i, '').trim();
     const num = Number(raw);
     if (!Number.isNaN(num)) {
-      return clientsList.find((c) => {
+      const matchesLegacy = (c: { id?: string; lead_id?: string | null; lead_type?: string }) => {
         if (!(c.lead_type === 'legacy' || String(c.id).startsWith('legacy_'))) return false;
-        const idNum = Number(String(c.id).replace(/^legacy_/i, ''));
+        const idNum = Number(String(c.id).replace(/^legacy_/i, '') || String(c.lead_id || '').replace(/^legacy_/i, ''));
         return !Number.isNaN(idNum) && idNum === num;
-      });
+      };
+      return clientsList.find((c) => matchesLegacy(c) || Boolean(c.groupedMembers?.some((member) => matchesLegacy(member))));
     }
   }
   const needle = target.leadId?.trim();
   if (!needle) return undefined;
   const nk = normalizeLeadIdKey(needle);
-  return clientsList.find((c) => {
+  const matchesLead = (c: { id?: string; lead_id?: string | null; lead_type?: string; isContact?: boolean }) => {
     if (c.lead_type === 'legacy' || String(c.id).startsWith('legacy_')) {
       return normalizeLeadIdKey(c.id) === nk || normalizeLeadIdKey(String(c.id).replace(/^legacy_/i, '')) === nk;
     }
@@ -306,7 +331,8 @@ function findWhatsAppClientByUrlTarget(
       return normalizeLeadIdKey(c.lead_id) === nk;
     }
     return normalizeLeadIdKey(c.id) === nk;
-  });
+  };
+  return clientsList.find((c) => matchesLead(c) || Boolean(c.groupedMembers?.some((member) => matchesLead(member))));
 }
 
 const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelectedContact, onClose }) => {
@@ -364,7 +390,14 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   const setClients = showMyContactsOnly ? setMyContactsClients : setAllContactsClients;
   const selectedClient = showMyContactsOnly ? myContactsSelectedClient : allContactsSelectedClient;
   const setSelectedClient = showMyContactsOnly ? setMyContactsSelectedClient : setAllContactsSelectedClient;
+  const selectedPanelClient = selectedClient
+    ? (clients.find((client) => whatsAppPanelContainsClient(client, selectedClient)) || selectedClient)
+    : null;
   const messages = showMyContactsOnly ? myContactsMessages : allContactsMessages;
+  const threadWabaId = messages.find((message) => {
+    const id = String(message.business_phone_number_id || '').trim();
+    return Boolean(id) && !isCompanyWhatsAppBusinessNumber(id);
+  })?.business_phone_number_id || null;
   const setMessages = showMyContactsOnly ? setMyContactsMessages : setAllContactsMessages;
 
   // Non-persisted UI state
@@ -409,6 +442,24 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   const conversationIndexLoadGenRef = useRef(0);
   const [conversationIndexReady, setConversationIndexReady] = useState(false);
   const [conversationIndexTick, setConversationIndexTick] = useState(0);
+  const companyLineKeysRef = useRef<CompanyLineConversationKeys>(emptyCompanyLineConversationKeys());
+  const companyLineKeysFailedRef = useRef(false);
+  const [companyLineKeys, setCompanyLineKeys] = useState<CompanyLineConversationKeys | null>(null);
+  const [companyLineKeysReady, setCompanyLineKeysReady] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadCompanyLineConversationKeys(supabase).then((result) => {
+      if (cancelled) return;
+      companyLineKeysRef.current = result.keys;
+      companyLineKeysFailedRef.current = !result.ok;
+      setCompanyLineKeys(result.keys);
+      setCompanyLineKeysReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const bumpConversationIndex = useCallback(() => {
     setConversationIndexTick((n) => n + 1);
@@ -417,51 +468,69 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   const unreadCountFromIndex = (client: Client): number => {
     const idx = conversationIndexRef.current;
     if (!idx) return 0;
-    if (client.isContact && client.contact_id != null) {
-      return idx.unreadByContactId.get(Number(client.contact_id)) || 0;
-    }
-    if (client.lead_type === 'legacy' || client.id?.toString().startsWith('legacy_')) {
-      const raw = client.id?.toString().replace('legacy_', '') ?? client.lead_id;
-      const lid = Number(raw);
-      return !Number.isNaN(lid) ? idx.unreadByLegacyId.get(lid) || 0 : 0;
-    }
-    const leadKey = String(client.lead_id || client.id || '');
-    return idx.unreadByLeadId.get(leadKey) || idx.unreadByLeadId.get(normalizeUuidKey(leadKey)) || 0;
+    const members = client.groupedMembers?.length ? client.groupedMembers : [client];
+    return members.reduce((sum, member) => {
+      if (member.isContact && member.contact_id != null) {
+        return sum + (idx.unreadByContactId.get(Number(member.contact_id)) || 0);
+      }
+      if (member.lead_type === 'legacy' || member.id?.toString().startsWith('legacy_')) {
+        const raw = member.id?.toString().replace('legacy_', '') ?? member.lead_id;
+        const lid = Number(raw);
+        return sum + (!Number.isNaN(lid) ? idx.unreadByLegacyId.get(lid) || 0 : 0);
+      }
+      const leadKey = String(member.lead_id || member.id || '');
+      return sum + (idx.unreadByLeadId.get(leadKey) || idx.unreadByLeadId.get(normalizeUuidKey(leadKey)) || 0);
+    }, 0);
   };
 
   const lastMessageAtFromIndex = (client: Client): string | undefined => {
     const idx = conversationIndexRef.current;
     if (!idx) return undefined;
-    if (client.isContact && client.contact_id != null) {
-      return idx.lastSentAtByContactId.get(Number(client.contact_id));
+    const members = client.groupedMembers?.length ? client.groupedMembers : [client];
+    let latest: string | undefined;
+    for (const member of members) {
+      let sentAt: string | undefined;
+      if (member.isContact && member.contact_id != null) {
+        sentAt = idx.lastSentAtByContactId.get(Number(member.contact_id));
+      } else if (member.lead_type === 'legacy' || member.id?.toString().startsWith('legacy_')) {
+        const raw = member.id?.toString().replace('legacy_', '') ?? member.lead_id;
+        const lid = Number(raw);
+        sentAt = !Number.isNaN(lid) ? idx.lastSentAtByLegacyId.get(lid) : undefined;
+      } else {
+        const leadKey = String(member.lead_id || member.id || '');
+        sentAt = idx.lastSentAtByLeadId.get(leadKey) || idx.lastSentAtByLeadId.get(normalizeUuidKey(leadKey));
+      }
+      if (sentAt && (!latest || sentAt > latest)) latest = sentAt;
     }
-    if (client.lead_type === 'legacy' || client.id?.toString().startsWith('legacy_')) {
-      const raw = client.id?.toString().replace('legacy_', '') ?? client.lead_id;
-      const lid = Number(raw);
-      return !Number.isNaN(lid) ? idx.lastSentAtByLegacyId.get(lid) : undefined;
-    }
-    const leadKey = String(client.lead_id || client.id || '');
-    return idx.lastSentAtByLeadId.get(leadKey) || idx.lastSentAtByLeadId.get(normalizeUuidKey(leadKey));
+    return latest;
   };
 
   const lastMessagePreviewFromIndex = (client: Client): { text?: string; direction?: 'in' | 'out' } => {
     const idx = conversationIndexRef.current;
     if (!idx) return {};
-    let entry;
-    if (client.isContact && client.contact_id != null) {
-      entry = idx.lastPreviewByContactId.get(Number(client.contact_id));
-    } else if (client.lead_type === 'legacy' || client.id?.toString().startsWith('legacy_')) {
-      const raw = client.id?.toString().replace('legacy_', '') ?? client.lead_id;
-      const lid = Number(raw);
-      entry = !Number.isNaN(lid) ? idx.lastPreviewByLegacyId.get(lid) : undefined;
-    } else {
-      const leadKey = String(client.lead_id || client.id || '');
-      entry =
-        idx.lastPreviewByLeadId.get(leadKey) ||
-        idx.lastPreviewByLeadId.get(normalizeUuidKey(leadKey));
+    const members = client.groupedMembers?.length ? client.groupedMembers : [client];
+    let latestAt = '';
+    let latest: { text?: string; direction?: 'in' | 'out' } = {};
+    for (const member of members) {
+      let entry;
+      if (member.isContact && member.contact_id != null) {
+        entry = idx.lastPreviewByContactId.get(Number(member.contact_id));
+      } else if (member.lead_type === 'legacy' || member.id?.toString().startsWith('legacy_')) {
+        const raw = member.id?.toString().replace('legacy_', '') ?? member.lead_id;
+        const lid = Number(raw);
+        entry = !Number.isNaN(lid) ? idx.lastPreviewByLegacyId.get(lid) : undefined;
+      } else {
+        const leadKey = String(member.lead_id || member.id || '');
+        entry =
+          idx.lastPreviewByLeadId.get(leadKey) ||
+          idx.lastPreviewByLeadId.get(normalizeUuidKey(leadKey));
+      }
+      if (entry?.sentAt && entry.sentAt >= latestAt) {
+        latestAt = entry.sentAt;
+        latest = { text: entry.text, direction: entry.direction };
+      }
     }
-    if (!entry) return {};
-    return { text: entry.text, direction: entry.direction };
+    return latest;
   };
 
   const enrichClientFromIndex = (row: Client): Client => {
@@ -580,6 +649,28 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     setAllContactsClients,
     bumpConversationIndex,
   ]);
+
+  useEffect(() => {
+    if (!clients.length || clients.every((client) => client.panelCollapsed)) return;
+    let cancelled = false;
+    void applyWhatsAppContactPanel(supabase, clients).then((collapsed) => {
+      if (cancelled) return;
+      const sorted = sortClientsForSidebar(
+        collapsed.map((client) => enrichClientFromIndex(client)),
+        conversationIndexRef.current,
+      );
+      if (showMyContactsOnly) setMyContactsClients(sorted);
+      else setAllContactsClients(sorted);
+      setSelectedClient((prev) => {
+        if (!prev) return prev;
+        return sorted.find((client) => whatsAppPanelContainsClient(client, prev)) || prev;
+      });
+      void fetchStageNames();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [clients, setAllContactsClients, setMyContactsClients, setSelectedClient, showMyContactsOnly]);
 
   const getOrLoadConversationIndex = useCallback(async (): Promise<WhatsAppConversationIndexState | null> => {
     if (conversationIndexRef.current) {
@@ -2419,11 +2510,15 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         });
 
         allClients = sortClientsForSidebar(
-          [...newLeadsData, ...legacyLeadsData, ...filteredContactClients].map((row) =>
-            enrichClientFromIndex(row as Client),
+          await applyWhatsAppContactPanel(
+            supabase,
+            [...newLeadsData, ...legacyLeadsData, ...filteredContactClients].map((row) =>
+              enrichClientFromIndex(row as Client),
+            ),
           ),
           conversationIndexRef.current,
         );
+        void fetchStageNames();
 
         // Save to the appropriate tab's state
         if (showMyContactsOnly) {
@@ -2525,6 +2620,16 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
         setAllMessages((prev) => (prev.length ? appendWhatsAppMessagesDeduped(prev, newMessages) : prev));
 
+        const companyLineNewMessages = newMessages.filter((msg) =>
+          isCompanyWhatsAppBusinessNumber(msg.business_phone_number_id),
+        );
+        if (companyLineNewMessages.length > 0) {
+          const nextKeys = cloneCompanyLineConversationKeys(companyLineKeysRef.current);
+          for (const msg of companyLineNewMessages) addCompanyLineConversationMessage(nextKeys, msg);
+          companyLineKeysRef.current = nextKeys;
+          setCompanyLineKeys(nextKeys);
+        }
+
         const currentList = showMyContactsOnly ? myContactsClients : allContactsClients;
         const knownContacts = new Set(
           currentList.map((c) => c.contact_id).filter((id) => id != null).map((id) => Number(id)),
@@ -2540,21 +2645,21 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         );
         const missingLeadIds = [
           ...new Set(
-            newMessages
+            companyLineNewMessages
               .map((msg) => (msg.lead_id ? String(msg.lead_id) : ''))
               .filter((id) => id && !knownLeads.has(id)),
           ),
         ];
         const missingContactIds = [
           ...new Set(
-            newMessages
+            companyLineNewMessages
               .map((msg) => Number(msg.contact_id))
               .filter((id) => Number.isFinite(id) && id > 0 && !knownContacts.has(id)),
           ),
         ];
         const missingLegacyIds = [
           ...new Set(
-            newMessages
+            companyLineNewMessages
               .map((msg) => Number(msg.legacy_id))
               .filter((id) => Number.isFinite(id) && id > 0 && !knownLegacy.has(id) && !knownLeads.has(String(id))),
           ),
@@ -3186,16 +3291,6 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         // Process messages: if viewing a contact, update sender_name to use contact's name
         const processedMessages = (data || []).map((msg: any) => {
           const processed = processTemplateMessage(msg);
-
-          // If we're viewing a contact and the message is from the client (direction 'in'),
-          // update sender_name to use the contact's name instead of the lead's name
-          if (selectedClient.isContact && selectedClient.contact_id && processed.direction === 'in') {
-            // Use the contact's name from selectedClient
-            if (selectedClient.name && selectedClient.name !== processed.sender_name) {
-              console.log(`🔄 Updating sender_name for contact message: "${processed.sender_name}" -> "${selectedClient.name}"`);
-              processed.sender_name = selectedClient.name;
-            }
-          }
 
           return processed;
         });
@@ -4151,7 +4246,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
       // Check if contact client already exists
       const existingContactClient = clients.find(c =>
-        c.isContact && c.contact_id === selectedContact.id
+        (c.isContact && c.contact_id === selectedContact.id)
+        || Boolean(c.groupedMembers?.some((member) => member.contact_id === selectedContact.id))
       );
 
       if (!existingContactClient) {
@@ -4167,6 +4263,13 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     } else {
       // This is a main lead - create a regular lead client
       const existingClient = clients.find(c => {
+        if (whatsAppPanelContainsClient(c, {
+          id: result.lead_type === 'legacy' ? `legacy_${result.id}` : String(result.id),
+          lead_id: result.lead_type === 'legacy' ? String(result.id) : String(result.id),
+          lead_type: result.lead_type,
+        })) {
+          return true;
+        }
         if (result.lead_type === 'legacy') {
           return c.id === `legacy_${result.id}`;
         } else {
@@ -5146,21 +5249,41 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   const filteredClients = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
     let list = clients.filter((client) => clientMatchesReadFilter(client, readFilter));
+    if (companyLineKeysReady && !companyLineKeysFailedRef.current && companyLineKeys) {
+      list = list.filter((client) => clientMatchesCompanyLineConversations(client, companyLineKeys));
+    }
     if (term) {
       list = list.filter(
         (client) =>
+          whatsAppPanelSearchText(client).includes(term) ||
           client.name.toLowerCase().includes(term) ||
           client.lead_number.toLowerCase().includes(term) ||
           (client.email && client.email.toLowerCase().includes(term)) ||
           whatsAppPhoneMatchesSearch(client.phone, term) ||
-          whatsAppPhoneMatchesSearch(client.mobile, term),
+          whatsAppPhoneMatchesSearch(client.mobile, term) ||
+          whatsAppPhoneMatchesSearch(client.displayPhone, term),
       );
     }
 
     return sortClientsForSidebar(list, conversationIndexRef.current);
-  }, [clients, searchTerm, readFilter, conversationIndexTick]);
+  }, [clients, searchTerm, readFilter, conversationIndexTick, companyLineKeys, companyLineKeysReady]);
 
-  const sidebarListLoading = loading || (clients.length > 0 && !conversationIndexReady);
+  const sidebarListLoading = loading || !companyLineKeysReady || (clients.length > 0 && !conversationIndexReady);
+
+  useEffect(() => {
+    if (!companyLineKeysReady || companyLineKeysFailedRef.current || !companyLineKeys || !selectedClient) return;
+    const panelClient = selectedPanelClient || selectedClient;
+    if (clientMatchesCompanyLineConversations(panelClient, companyLineKeys)) return;
+    setSelectedClient(null);
+    setMessages([]);
+  }, [
+    companyLineKeys,
+    companyLineKeysReady,
+    selectedClient,
+    selectedPanelClient,
+    setMessages,
+    setSelectedClient,
+  ]);
 
   // Visible clients for lazy loading
   const visibleClients = useMemo(() => {
@@ -5636,8 +5759,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           </span>
           {showStageBadge && renderLeadStageBadge(client.stage)}
         </div>
-        <span className={`font-mono text-gray-500 ${stacked || size === 'sm' ? 'text-xs' : 'text-sm'}`}>
-          #{client.lead_number}
+        <span className={`text-gray-500 ${stacked || size === 'sm' ? 'text-xs' : 'text-sm'}`}>
+          {client.displayPhone && !titleIsPhoneNumber(client.name, client.displayPhone)
+            ? client.displayPhone
+            : `#${client.lead_number}`}
         </span>
       </div>
     );
@@ -6137,7 +6262,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             <div className="flex-shrink-0 relative py-3">
                               <div className={isMobile ? 'w-14 h-14' : 'w-12 h-12'}>
                                 <WhatsAppAvatar
-                                  name={client.name}
+                                  name={titleIsPhoneNumber(client.name, client.displayPhone || client.phone || '') ? '' : client.name}
+                                  icon={titleIsPhoneNumber(client.name, client.displayPhone || client.phone || '') ? <UserSolidIcon className="h-5 w-5" /> : undefined}
                                   profilePictureUrl={client.whatsapp_profile_picture_url}
                                   size={isMobile ? 'xl' : 'lg'}
                                   className="w-full h-full"
@@ -6186,6 +6312,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                   )}
                                 </div>
                               </div>
+                              {client.displayPhone && !titleIsPhoneNumber(client.name, client.displayPhone) ? (
+                                <div className="truncate text-[11px] leading-4 text-gray-500">{client.displayPhone}</div>
+                              ) : null}
                               {lastMessagePreview ? (
                                 <p
                                   className={`line-clamp-2 leading-snug ${isMobile ? 'text-base mt-1' : 'text-sm mt-0.5'} ${unreadCount > 0 ? 'text-gray-800 font-medium' : 'text-gray-500'}`}
@@ -6315,7 +6444,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           }`}
                         >
                           <WhatsAppAvatar
-                            name={selectedClient.name}
+                            name={titleIsPhoneNumber(selectedClient.name, selectedClient.displayPhone || selectedClient.phone || '') ? '' : selectedClient.name}
+                            icon={titleIsPhoneNumber(selectedClient.name, selectedClient.displayPhone || selectedClient.phone || '') ? <UserSolidIcon className="h-4 w-4" /> : undefined}
                             profilePictureUrl={selectedClient.whatsapp_profile_picture_url}
                             size="sm"
                             colorSeed={String(selectedClient.contact_id ?? selectedClient.id)}
@@ -6328,6 +6458,11 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         >
                           {leadHeaderIdentity(selectedClient, 'sm', true, false)}
                         </div>
+                        <WhatsAppConnectedMenu
+                          leads={selectedPanelClient?.connectedLeads || []}
+                          contacts={selectedPanelClient?.connectedContacts || []}
+                          conversationKey={String(selectedClient.id)}
+                        />
                         {timeLeft && (
                           <div
                             className={`flex items-center gap-1 px-2 py-1 rounded text-sm font-medium flex-shrink-0 ${
@@ -6420,6 +6555,11 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         >
                           {leadHeaderIdentity(selectedClient, 'sm', false, true)}
                         </div>
+                        <WhatsAppConnectedMenu
+                          leads={selectedPanelClient?.connectedLeads || []}
+                          contacts={selectedPanelClient?.connectedContacts || []}
+                          conversationKey={String(selectedClient.id)}
+                        />
                       </div>
 
                       {/* Right Side - Time Left Badge and Close Button */}
@@ -6518,9 +6658,26 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         message.direction === 'out'
                           ? resolveWhatsAppOutgoingSenderUi(message, lookedUpSenderId)
                           : { label: message.sender_name, employeeId: lookedUpSenderId ?? null };
+                      const resolvedLineId = message.business_phone_number_id
+                        || (isGenericWhatsAppBusinessSender(message.sender_name) ? threadWabaId : null);
+                      const outgoingLine = message.direction === 'out'
+                        ? whatsAppLineForMessage(resolvedLineId, whatsAppLines)
+                        : null;
                       const coexistenceSender =
                         message.direction === 'out'
-                          ? coexistenceEmployeeForOutgoingMessage(message, whatsAppLines)
+                          ? coexistenceEmployeeForOutgoingMessage(
+                            { ...message, business_phone_number_id: resolvedLineId },
+                            whatsAppLines,
+                          )
+                          : null;
+                      const useLineEmployee = Boolean(
+                        message.direction === 'out'
+                        && (isGenericWhatsAppBusinessSender(message.sender_name) || !outgoingSender.employeeId),
+                      );
+                      const lineEmployee = useLineEmployee && outgoingLine?.employeeId
+                        ? getEmployeeById(outgoingLine.employeeId)
+                        : useLineEmployee && outgoingLine?.employeeName
+                          ? getEmployeeById(outgoingLine.employeeName)
                           : null;
                       const coexistenceEmployee = coexistenceSender?.employeeId
                         ? getEmployeeById(coexistenceSender.employeeId)
@@ -6529,12 +6686,16 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           : null;
                       const outgoingSenderLabel =
                         coexistenceEmployee?.display_name
+                        || lineEmployee?.display_name
                         || coexistenceSender?.name
+                        || (useLineEmployee ? outgoingLine?.employeeName : null)
                         || outgoingSender.label
                         || message.sender_name;
                       const outgoingEmployeeId =
                         coexistenceEmployee?.id
+                        ?? lineEmployee?.id
                         ?? coexistenceSender?.employeeId
+                        ?? (useLineEmployee ? outgoingLine?.employeeId : null)
                         ?? outgoingSender.employeeId;
 
                       if (isWhatsAppSystemNotice(message)) {
@@ -6585,7 +6746,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`}>
                               <WhatsAppBusinessLineBadge
                                 direction={message.direction}
-                                businessPhoneNumberId={message.business_phone_number_id}
+                                businessPhoneNumberId={resolvedLineId}
                                 lines={whatsAppLines}
                               />
 
@@ -7019,10 +7180,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             </div>
                             {message.direction === 'out' && (
                               <div className="flex shrink-0 flex-col items-center gap-1">
-                                <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
-                                  {outgoingSenderLabel}
+                                <span className="max-w-[7.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
+                                  Sent to {outgoingSenderLabel}
                                 </span>
-                                {outgoingEmployeeId ? (
+                                {outgoingEmployeeId && getEmployeeById(outgoingEmployeeId) ? (
                                   <EmployeeAvatar
                                     employeeId={outgoingEmployeeId}
                                     size="sm"

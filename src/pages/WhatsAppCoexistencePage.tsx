@@ -1,18 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Link, useNavigate } from 'react-router-dom';
-import { ChevronDownIcon, MagnifyingGlassIcon, NoSymbolIcon, PlusIcon, UserIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { UserIcon } from '@heroicons/react/24/solid';
 import { FaWhatsapp } from 'react-icons/fa';
 import toast from 'react-hot-toast';
 import { useAuthContext } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 import { buildApiUrl } from '../lib/api';
 import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
+import WhatsAppConnectedMenu from '../components/whatsapp/WhatsAppConnectedMenu';
 import VoiceMessagePlayer from '../components/whatsapp/VoiceMessagePlayer';
 import DocumentViewerModal, { type DocumentViewerItem } from '../components/DocumentViewerModal';
 import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
 import WhatsAppThemeToggle from '../components/WhatsAppThemeToggle';
-import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from '../components/whatsapp/WhatsAppBusinessLineBadge';
+import { useWhatsAppBusinessLines } from '../components/whatsapp/WhatsAppBusinessLineBadge';
+import { COMPANY_WHATSAPP_LINE } from '../lib/whatsappBusinessLine';
 import { buildContactBridgeRoute } from '../lib/contactBridgeApi';
 import { useWhatsAppTheme } from '../lib/whatsappTheme';
 import {
@@ -31,7 +33,8 @@ import {
   preserveWhatsAppLineBreaks,
   whatsAppComposerDir,
 } from '../lib/whatsappOutgoingMessageStyle';
-import { fetchStageNames, getSoftStageBadgeStyle, getStageColour, getStageName } from '../lib/stageUtils';
+import { fetchStageNames } from '../lib/stageUtils';
+import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 
 type ConnectedNumber = {
   id: number;
@@ -439,9 +442,8 @@ function loadFacebookSdk(appId: string) {
 }
 
 const WhatsAppCoexistencePage: React.FC = () => {
-  const navigate = useNavigate();
   const whatsAppTheme = useWhatsAppTheme();
-  const { isAdmin, isLoading: authLoading, sessionCheckComplete } = useAuthContext();
+  const { isLoading: authLoading, sessionCheckComplete } = useAuthContext();
   const whatsAppLines = useWhatsAppBusinessLines();
   const [contactQuery, setContactQuery] = useState('');
   const [numbers, setNumbers] = useState<ConnectedNumber[]>([]);
@@ -454,31 +456,32 @@ const WhatsAppCoexistencePage: React.FC = () => {
     legacyContactIds: {},
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [stagesReady, setStagesReady] = useState(0);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [numbersOpen, setNumbersOpen] = useState(false);
   const numbersButtonRef = useRef<HTMLButtonElement>(null);
   const [numbersMenuStyle, setNumbersMenuStyle] = useState<React.CSSProperties>({});
-  const [connectionsOpen, setConnectionsOpen] = useState(false);
-  const connectionsButtonRef = useRef<HTMLButtonElement>(null);
-  const [connectionsMenuStyle, setConnectionsMenuStyle] = useState<React.CSSProperties>({});
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [pendingFinish, setPendingFinish] = useState(false);
   const [notice, setNotice] = useState('');
   const [mediaViewer, setMediaViewer] = useState<{ docs: DocumentViewerItem[]; index: number } | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const numbersRef = useRef<string[]>([]);
+  numbersRef.current = numbers.map((item) => item.phone_number_id);
+
+  const load = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
     try {
       const headers = await authHeader();
       const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/mine'), { headers });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         setNotice(body.error || 'Could not load your WhatsApp numbers.');
-        setNumbers([]);
-        setPendingFinish(false);
-        setRows([]);
+        if (!opts?.silent) {
+          setNumbers([]);
+          setPendingFinish(false);
+          setRows([]);
+        }
         return;
       }
       const list = ((body.numbers || []) as ConnectedNumber[]).filter((item) => item.status !== 'pending' && !String(item.phone_number_id || '').startsWith('pending:'));
@@ -499,7 +502,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
         .limit(400);
       if (error) {
         setNotice('Could not load the chats.');
-        setRows([]);
+        if (!opts?.silent) setRows([]);
         return;
       }
       const chatRows = (data || []) as ChatRow[];
@@ -565,26 +568,38 @@ const WhatsAppCoexistencePage: React.FC = () => {
         };
       }
       setLabels(nextLabels);
-      void fetchStageNames().then(() => setStagesReady((ready) => ready + 1));
+      void fetchStageNames();
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!sessionCheckComplete || authLoading) return;
-    if (!isAdmin) navigate('/', { replace: true });
-  }, [authLoading, isAdmin, navigate, sessionCheckComplete]);
-
-  useEffect(() => {
-    if (!isAdmin) return;
     void load();
-  }, [isAdmin, load]);
+  }, [authLoading, load, sessionCheckComplete]);
+
+  useRealtimeRefresh({
+    channelName: 'my-whatsapp-messages',
+    enabled: sessionCheckComplete && !authLoading,
+    debounceMs: 300,
+    tables: [
+      {
+        table: 'whatsapp_messages',
+        match: (payload) => {
+          const row = (payload.new || payload.old) as { business_phone_number_id?: string | null } | null;
+          const phoneNumberId = String(row?.business_phone_number_id || '').trim();
+          return Boolean(phoneNumberId && numbersRef.current.includes(phoneNumberId));
+        },
+      },
+    ],
+    onChange: () => load({ silent: true }),
+  });
 
   useEffect(() => {
-    if (!isAdmin || !META_APP_ID || isSafariBrowser()) return;
+    if (!META_APP_ID || isSafariBrowser()) return;
     void loadFacebookSdk(META_APP_ID).catch(() => undefined);
-  }, [isAdmin]);
+  }, []);
 
   const threads = useMemo(() => {
     const map = new Map<string, ChatRow[]>();
@@ -661,7 +676,6 @@ const WhatsAppCoexistencePage: React.FC = () => {
   const selectedNumber = numbers.find((item) => item.phone_number_id === selectedLineId) || numbers[0] || null;
 
   useEffect(() => {
-    setConnectionsOpen(false);
     setNumbersOpen(false);
   }, [selected?.key, selectedLineId]);
   const returnHandled = useRef(false);
@@ -767,7 +781,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!sessionCheckComplete || authLoading || !isAdmin) return;
+    if (!sessionCheckComplete || authLoading) return;
     if (returnHandled.current) return;
     let code = '';
     try { code = sessionStorage.getItem('wa_oauth_code') || ''; } catch { code = ''; }
@@ -780,7 +794,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
       saved = {};
     }
     void finishConnect(code, saved, pageRedirectUri());
-  }, [authLoading, finishConnect, isAdmin, sessionCheckComplete]);
+  }, [authLoading, finishConnect, sessionCheckComplete]);
 
   const connect = () => {
     if (!META_APP_ID || !META_CONFIG_ID) {
@@ -841,7 +855,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
     });
   };
 
-  if (!sessionCheckComplete || authLoading || !isAdmin || (loading && numbers.length === 0)) {
+  if (!sessionCheckComplete || authLoading || (loading && numbers.length === 0)) {
     return (
       <div className="flex min-h-[calc(100vh-5rem)] items-center justify-center">
         <span className="loading loading-spinner loading-md" />
@@ -879,7 +893,13 @@ const WhatsAppCoexistencePage: React.FC = () => {
     );
   }
 
-  const selectedLine = whatsAppLines.find((item) => item.phoneNumberId === selected?.lineId);
+  const headerLineId = selected?.lineId || selectedNumber?.phone_number_id || null;
+  const selectedLine = whatsAppLines.find((item) => item.phoneNumberId === headerLineId);
+  const headerLineDisplay = formatEmployeeLineNumber(selectedLine?.display || selectedNumber?.display_phone_number)
+    || selectedLine?.display
+    || '';
+  const headerLineIsCompany = !headerLineId || headerLineId === COMPANY_WHATSAPP_LINE.phoneNumberId;
+  const headerLineIsTest = Boolean(selectedLine?.test);
 
   const openChatMedia = (message: ChatRow) => {
     const docs: DocumentViewerItem[] = [];
@@ -937,7 +957,6 @@ const WhatsAppCoexistencePage: React.FC = () => {
                       });
                     }
                     setNumbersOpen((open) => !open);
-                    setConnectionsOpen(false);
                   }}
                 >
                   <span className="truncate">{formatEmployeeLineNumber(selectedNumber?.display_phone_number) || 'Number'}</span>
@@ -1056,7 +1075,11 @@ const WhatsAppCoexistencePage: React.FC = () => {
                     {thread.detail && !titleIsPhoneNumber(thread.title, thread.detail) ? (
                       <div className="truncate text-[11px] leading-4 text-gray-500">{thread.detail}</div>
                     ) : null}
-                    <div className="line-clamp-2 text-xs text-gray-500">
+                    <div
+                      className="line-clamp-2 text-xs text-gray-500"
+                      dir={whatsAppComposerDir(chatMessagePreview(thread.latest))}
+                      style={{ textAlign: whatsAppComposerDir(chatMessagePreview(thread.latest)) === 'rtl' ? 'right' : 'left' }}
+                    >
                       {chatMessagePreview(thread.latest)}
                     </div>
                   </div>
@@ -1074,118 +1097,45 @@ const WhatsAppCoexistencePage: React.FC = () => {
               {selected && (
                 <div className="flex min-w-0 flex-col leading-tight">
                   <span className="truncate text-sm font-semibold text-gray-900">{selected.title}</span>
-                  <span className="truncate text-xs text-gray-500">
-                    {[
-                      titleIsPhoneNumber(selected.title, selected.detail) ? null : selected.detail,
-                      selectedLine?.display,
-                    ].filter(Boolean).join(' · ')}
-                  </span>
+                  {selected.detail && !titleIsPhoneNumber(selected.title, selected.detail) ? (
+                    <span className="truncate text-xs text-gray-500">{selected.detail}</span>
+                  ) : null}
                 </div>
               )}
-              {selected && (selected.connectedLeads.length > 0 || selected.connectedContacts.length > 0) && (
+              {selected ? (
                 <div className="relative ml-2 shrink-0">
-                  <button
-                    ref={connectionsButtonRef}
-                    type="button"
-                    className="inline-flex h-7 items-center gap-1 rounded-full border-0 bg-gray-100 px-3 text-xs font-medium text-gray-600 hover:bg-gray-200"
-                    aria-expanded={connectionsOpen}
-                    aria-haspopup="menu"
-                    onClick={() => {
-                      const rect = connectionsButtonRef.current?.getBoundingClientRect();
-                      if (rect) {
-                        const width = 360;
-                        const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
-                        const top = rect.bottom + 8;
-                        setConnectionsMenuStyle({
-                          position: 'fixed',
-                          top,
-                          left,
-                          width,
-                          maxHeight: Math.min(320, Math.max(120, window.innerHeight - top - 8)),
-                          zIndex: 60,
-                        });
-                      }
-                      setConnectionsOpen((open) => !open);
-                    }}
-                  >
-                    Connected
-                    <ChevronDownIcon className="h-3.5 w-3.5" />
-                  </button>
-                  {connectionsOpen && createPortal(
-                    <>
-                      <button
-                        type="button"
-                        className="fixed inset-0 z-50 cursor-default"
-                        aria-label="Close connected leads"
-                        onClick={() => setConnectionsOpen(false)}
-                      />
-                      <div
-                        role="menu"
-                        style={connectionsMenuStyle}
-                        className="overflow-y-auto rounded-xl border border-gray-200 bg-white py-2 shadow-lg"
-                        data-stages={stagesReady}
-                      >
-                        {selected.connectedLeads.length > 0 && (
-                          <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
-                            Leads
-                          </div>
-                        )}
-                        {selected.connectedLeads.map((lead) => {
-                          const stageName = lead.stage ? getStageName(lead.stage) : '';
-                          const stageStyle = lead.stage ? getSoftStageBadgeStyle(getStageColour(lead.stage), lead.stage) : null;
-                          return (
-                            <Link
-                              key={lead.key}
-                              to={lead.path}
-                              role="menuitem"
-                              className={`flex flex-col px-3 py-2 ${lead.inactive ? 'bg-gray-100 text-gray-500 hover:bg-gray-200' : 'hover:bg-gray-50'}`}
-                              onClick={() => setConnectionsOpen(false)}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                {lead.inactive ? <NoSymbolIcon className="h-4 w-4 shrink-0 text-gray-400" aria-label="Unactivated" /> : null}
-                                <span className={`min-w-0 truncate text-sm font-medium ${lead.inactive ? 'text-gray-500' : 'text-gray-900'}`}>{lead.name}</span>
-                                {stageStyle && stageName ? (
-                                  <span
-                                    className="max-w-[9rem] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-medium leading-4"
-                                    style={{ backgroundColor: stageStyle.backgroundColor, color: stageStyle.color }}
-                                    title={stageName}
-                                  >
-                                    {stageName}
-                                  </span>
-                                ) : null}
-                              </span>
-                              <span className="truncate font-mono text-xs text-gray-500">{lead.number}</span>
-                            </Link>
-                          );
-                        })}
-                        {selected.connectedContacts.length > 0 && (
-                          <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
-                            Contacts
-                          </div>
-                        )}
-                        {selected.connectedContacts.map((contact) => (
-                          <Link
-                            key={contact.id}
-                            to={contact.path}
-                            role="menuitem"
-                            className="block truncate px-3 py-2 text-sm text-gray-900 hover:bg-gray-50"
-                            onClick={() => setConnectionsOpen(false)}
-                          >
-                            {contact.name}
-                          </Link>
-                        ))}
-                      </div>
-                    </>,
-                    document.body
-                  )}
+                  <WhatsAppConnectedMenu
+                    leads={selected.connectedLeads}
+                    contacts={selected.connectedContacts}
+                    conversationKey={selected.key}
+                  />
                 </div>
-              )}
+              ) : null}
             </div>
-            <WhatsAppThemeToggle
-              isDark={whatsAppTheme.isDark}
-              onToggle={whatsAppTheme.toggle}
-              className="flex-shrink-0 scale-90"
-            />
+            <div className="ml-2 flex shrink-0 items-center gap-2">
+              {headerLineDisplay ? (
+                <span
+                  className="inline-flex max-w-[14rem] items-center gap-1.5 text-xs text-gray-500"
+                  title={headerLineDisplay}
+                >
+                  <span className="truncate">{headerLineDisplay}</span>
+                  {headerLineIsTest ? (
+                    <span className="shrink-0 rounded-full bg-amber-500 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
+                      Test
+                    </span>
+                  ) : !headerLineIsCompany ? (
+                    <span className="shrink-0 rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
+                      WABA
+                    </span>
+                  ) : null}
+                </span>
+              ) : null}
+              <WhatsAppThemeToggle
+                isDark={whatsAppTheme.isDark}
+                onToggle={whatsAppTheme.toggle}
+                className="flex-shrink-0 scale-90"
+              />
+            </div>
           </div>
           <div
             className="scrollbar-hide min-h-0 flex-1 space-y-6 overflow-x-hidden overflow-y-auto overscroll-contain px-4 pb-4"
@@ -1224,11 +1174,6 @@ const WhatsAppCoexistencePage: React.FC = () => {
                       />
                     )}
                     <div className={`flex min-w-0 flex-col ${mine ? 'items-end' : 'items-start'}`}>
-                      <WhatsAppBusinessLineBadge
-                        direction={message.direction || 'in'}
-                        businessPhoneNumberId={message.business_phone_number_id}
-                        lines={whatsAppLines}
-                      />
                       <div
                         className={`${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(mine ? 'out' : 'in')} ${whatsAppBubbleShapeClass(mine ? 'out' : 'in')} ${
                           mine ? WHATSAPP_OUTGOING_BUBBLE_CLASS : WHATSAPP_INCOMING_BUBBLE_CLASS
