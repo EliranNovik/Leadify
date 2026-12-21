@@ -51,6 +51,7 @@ router.post('/transcribe-voice', whatsappController.transcribeVoice);
 
 // Connect an employee's WhatsApp Business app (coexistence). Stores the token on the server.
 router.post('/coexistence/connect', coexistence.connectNumber);
+router.post('/coexistence/finish', coexistence.finishNumber);
 router.get('/coexistence/mine', coexistence.listMine);
 
 // Get media from WhatsApp

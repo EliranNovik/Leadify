@@ -572,6 +572,39 @@ export function emailBodyPlainTextLength(htmlOrText: string | null | undefined):
  * Body is stable enough to show in the reading pane without a late reformat flash.
  * Short list previews are NOT stable — wait for hydrate so formatting does not snap ~2s later.
  */
+/**
+ * True when the on-screen body is still a list preview, or a preview copied into body_html.
+ * Those rows must keep hydrating until the stored full body arrives.
+ */
+export function emailNeedsFullBody(message: {
+  body_html?: string | null;
+  bodyPreview?: string | null;
+  body_preview?: string | null;
+  content?: string | null;
+} | null | undefined): boolean {
+  if (!message) return false;
+  const html = String(message.body_html || '').trim();
+  const preview = String(message.bodyPreview || message.body_preview || '').trim();
+  if (!html) return true;
+  const previewLen = emailBodyPlainTextLength(preview);
+  const htmlPlain = html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const previewPlain = preview
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (/…|\.\.\.\s*$/.test(htmlPlain)) return true;
+  // A preview copied into body_html is not a confirmed full body when it looks truncated.
+  if (preview && html === preview && (/…|\.\.\.\s*$/.test(previewPlain) || previewLen >= 250)) {
+    return true;
+  }
+  return false;
+}
+
 export function emailBodyLooksStableForReading(htmlOrText: string | null | undefined): boolean {
   const raw = String(htmlOrText || '').trim();
   if (!raw) return false;
@@ -780,8 +813,55 @@ export const isOfficeEmail = (email: string | null | undefined): boolean => {
   return email.toLowerCase().endsWith('@lawoffice.org.il');
 };
 
-export const EmailContentWithErrorHandling: React.FC<{ html: string; emailId: string }> = ({ html, emailId }) => {
+function truncateEmailHtmlByChars(html: string, maxChars: number): { truncated: string; isTruncated: boolean } {
+  if (!html) return { truncated: '', isTruncated: false };
+  const splitAt = html.search(/<div\b[^>]*class=["'][^"']*\bemail-signature-split\b/i);
+  const bodyHtml = splitAt >= 0 ? html.slice(0, splitAt) : html;
+  const signatureHtml = splitAt >= 0 ? html.slice(splitAt) : '';
+  const textContent = bodyHtml.replace(/<[^>]*>/g, '');
+  if (textContent.length <= maxChars) return { truncated: html, isTruncated: false };
+
+  let charCount = 0;
+  let truncatedHtml = '';
+  let inTag = false;
+  let tagBuffer = '';
+  for (let i = 0; i < bodyHtml.length; i++) {
+    const char = bodyHtml[i];
+    if (char === '<') {
+      inTag = true;
+      tagBuffer = char;
+    } else if (char === '>') {
+      inTag = false;
+      tagBuffer += char;
+      truncatedHtml += tagBuffer;
+      tagBuffer = '';
+    } else if (inTag) {
+      tagBuffer += char;
+    } else if (charCount < maxChars) {
+      truncatedHtml += char;
+      charCount += 1;
+    } else {
+      break;
+    }
+  }
+  return { truncated: `${truncatedHtml}...${signatureHtml}`, isTruncated: true };
+}
+
+export const EmailContentWithErrorHandling: React.FC<{
+  html: string;
+  emailId: string;
+  maxCharacters?: number;
+}> = ({ html, emailId, maxCharacters }) => {
   const contentRef = React.useRef<HTMLDivElement>(null);
+  const [isExpanded, setIsExpanded] = React.useState(false);
+  const collapse = maxCharacters && maxCharacters > 0
+    ? truncateEmailHtmlByChars(html, maxCharacters)
+    : { truncated: html, isTruncated: false };
+  const visibleHtml = collapse.isTruncated && !isExpanded ? collapse.truncated : html;
+
+  React.useEffect(() => {
+    setIsExpanded(false);
+  }, [emailId]);
 
   React.useEffect(() => {
     if (!contentRef.current) return;
@@ -821,22 +901,48 @@ export const EmailContentWithErrorHandling: React.FC<{ html: string; emailId: st
         img.removeEventListener('error', handler);
       });
     };
-  }, [html, emailId]);
+  }, [visibleHtml, emailId]);
 
   return (
-    <div
-      ref={contentRef}
-      dangerouslySetInnerHTML={{ __html: html }}
-      className="email-content max-w-none break-words text-gray-800 [&_a]:text-blue-600 [&_a]:underline [&_a]:underline-offset-2 hover:[&_a]:text-blue-800 [&_table[data-contract-preview]_a]:text-white [&_table[data-contract-preview]_a]:no-underline hover:[&_table[data-contract-preview]_a]:text-white [&_.timeline-prewrap]:whitespace-normal [&_.email-signature-block]:overflow-x-auto [&_.email-signature-block_table]:w-auto [&_.email-signature-block_img]:max-w-none"
-      style={{
-        wordBreak: 'break-word',
-        overflowWrap: 'anywhere',
-        whiteSpace: 'normal',
-        lineHeight: '1.8',
-        fontSize: '15px',
-      }}
-      dir="auto"
-    />
+    <div>
+      <div
+        ref={contentRef}
+        dangerouslySetInnerHTML={{ __html: visibleHtml }}
+        className="email-content max-w-none break-words text-gray-800 [&_a]:text-blue-600 [&_a]:underline [&_a]:underline-offset-2 hover:[&_a]:text-blue-800 [&_table[data-contract-preview]_a]:text-white [&_table[data-contract-preview]_a]:no-underline hover:[&_table[data-contract-preview]_a]:text-white [&_.timeline-prewrap]:whitespace-normal [&_.email-signature-block]:overflow-x-auto [&_.email-signature-block_table]:w-auto [&_.email-signature-block_img]:max-w-none"
+        style={{
+          wordBreak: 'break-word',
+          overflowWrap: 'anywhere',
+          whiteSpace: 'normal',
+          lineHeight: '1.8',
+          fontSize: '15px',
+        }}
+        dir="auto"
+      />
+      {collapse.isTruncated && !isExpanded && (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            setIsExpanded(true);
+          }}
+          className="mt-2 text-sm font-medium text-blue-600 hover:text-blue-800"
+        >
+          Show more
+        </button>
+      )}
+      {collapse.isTruncated && isExpanded && (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            setIsExpanded(false);
+          }}
+          className="mt-3 text-sm font-medium text-blue-600 hover:text-blue-800"
+        >
+          Show less
+        </button>
+      )}
+    </div>
   );
 };
 

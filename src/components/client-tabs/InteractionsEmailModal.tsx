@@ -1112,7 +1112,7 @@ export function InteractionsEmailModal({
 
                           {emailContent ? (
                             <div className="mt-4">
-                              <EmailContentWithErrorHandling html={emailContent} emailId={message.id} />
+                              <EmailContentWithErrorHandling html={emailContent} emailId={String(message.id)} maxCharacters={500} />
                             </div>
                           ) : (
                             <div className="mt-4 py-4 text-center text-sm italic text-gray-500">

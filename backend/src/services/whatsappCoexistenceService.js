@@ -53,30 +53,110 @@ async function exchangeCode(appId, appSecret, code, redirectUri) {
   return data.access_token;
 }
 
-async function wabaFromToken(token, appId, appSecret) {
+async function exchangeCodeFlexible(appId, appSecret, code, redirectUri) {
+  try {
+    return await exchangeCode(appId, appSecret, code, redirectUri);
+  } catch (err) {
+    const message = graphMessage(err);
+    const redirectProblem = /redirect_uri|verification code/i.test(message);
+    if (!redirectProblem) throw err;
+    const fallbackUri = redirectUri ? '' : 'https://rainmakerqueen.org/my-whatsapp';
+    if (fallbackUri === redirectUri) throw err;
+    return exchangeCode(appId, appSecret, code, fallbackUri);
+  }
+}
+
+async function wabaIdsFromToken(token, appId, appSecret) {
   const { data } = await axios.get(`${GRAPH}/debug_token`, {
     params: { input_token: token, access_token: `${appId}|${appSecret}` },
     timeout: 20000,
   });
   const scopes = data?.data?.granular_scopes || [];
-  const match = scopes.find((scope) =>
-    scope.scope === 'whatsapp_business_management' || scope.scope === 'whatsapp_business_messaging'
-  );
-  const target = match?.target_ids?.[0];
-  return target ? String(target) : '';
+  const ids = [];
+  for (const scope of scopes) {
+    if (scope.scope !== 'whatsapp_business_management' && scope.scope !== 'whatsapp_business_messaging') continue;
+    for (const target of scope.target_ids || []) {
+      const id = String(target || '').trim();
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+async function wabaFromToken(token, appId, appSecret) {
+  const ids = await wabaIdsFromToken(token, appId, appSecret);
+  return ids[0] || '';
 }
 
 async function phoneForWaba(wabaId, token, preferredId) {
   const { data } = await axios.get(`${GRAPH}/${wabaId}/phone_numbers`, {
     headers: { Authorization: `Bearer ${token}` },
+    params: { fields: 'id,display_phone_number,is_on_biz_app,platform_type' },
     timeout: 20000,
   });
   const rows = Array.isArray(data?.data) ? data.data : [];
-  const chosen = rows.find((row) => String(row.id) === String(preferredId)) || rows[0];
+  const chosen = rows.find((row) => String(row.id) === String(preferredId))
+    || rows.find((row) => row.is_on_biz_app === true)
+    || rows[0];
   if (!chosen) return { id: preferredId || '', display: '' };
   return {
     id: String(chosen.id || preferredId || ''),
     display: chosen.display_phone_number || '',
+  };
+}
+
+async function wabaIdsFromBusiness(businessId, token) {
+  const id = String(businessId || '').trim();
+  if (!id) return [];
+  const ids = [];
+  for (const edge of ['owned_whatsapp_business_accounts', 'client_whatsapp_business_accounts']) {
+    try {
+      const { data } = await axios.get(`${GRAPH}/${id}/${edge}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: 20000,
+      });
+      for (const row of data?.data || []) {
+        const wabaId = String(row?.id || '').trim();
+        if (wabaId && !ids.includes(wabaId)) ids.push(wabaId);
+      }
+    } catch (err) {
+      console.warn('WhatsApp business account lookup failed:', graphMessage(err));
+    }
+  }
+  return ids;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function requestSmbSync(phoneNumberId, token, syncType) {
+  try {
+    const { data } = await axios.post(
+      `${GRAPH}/${phoneNumberId}/smb_app_data`,
+      { messaging_product: 'whatsapp', sync_type: syncType },
+      { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 },
+    );
+    return { ok: true, requestId: data?.request_id || '', already: false };
+  } catch (err) {
+    const message = graphMessage(err);
+    const already = /already|once|2593107|135000/i.test(message);
+    return { ok: already, requestId: '', already, error: message };
+  }
+}
+
+async function startCoexistenceSync(phoneNumberId, token) {
+  const contacts = await requestSmbSync(phoneNumberId, token, 'smb_app_state_sync');
+  const history = await requestSmbSync(phoneNumberId, token, 'history');
+  if (contacts.ok && history.ok) {
+    await recordHistoryState(phoneNumberId, contacts.already && history.already ? 'requested' : 'syncing');
+    return { ok: true, warning: null };
+  }
+  const detail = history.error || contacts.error || 'Meta did not start the chat history sync.';
+  await recordHistoryState(phoneNumberId, 'pending');
+  return {
+    ok: false,
+    warning: `The number is saved. Keep the WhatsApp Business app open and finish the history sync: ${detail}`,
   };
 }
 
@@ -192,6 +272,125 @@ async function handleCoexistenceChange(change, wabaId, processIncomingMessage) {
   }
 }
 
+function pendingPhoneId(employeeId) {
+  return `pending:${employeeId}`;
+}
+
+async function storeConnection(row) {
+  const { error } = await supabase.from('whatsapp_coexistence_numbers').upsert(row, { onConflict: 'phone_number_id' });
+  if (error) {
+    const missing = /whatsapp_coexistence_numbers|schema cache/i.test(error.message || '');
+    const wrapped = new Error(missing
+      ? 'Run sql/2026-12-16_whatsapp_coexistence.sql in Supabase, then connect the number again.'
+      : 'The number connected at Meta, and the CRM could not store it.');
+    wrapped.statusCode = 500;
+    wrapped.causeMessage = error.message;
+    throw wrapped;
+  }
+}
+
+async function resolveConnectedPhone(accessToken, appId, appSecret, preferredWaba, preferredPhone, businessId) {
+  let wabaId = String(preferredWaba || '').trim();
+  let phoneNumberId = String(preferredPhone || '').trim();
+  let displayPhone = '';
+  const wabaIds = [];
+  const addIds = (ids) => {
+    for (const id of ids || []) {
+      const value = String(id || '').trim();
+      if (value && value !== 'pending' && !wabaIds.includes(value)) wabaIds.push(value);
+    }
+  };
+  addIds(wabaId ? [wabaId] : []);
+  try {
+    addIds(await wabaIdsFromToken(accessToken, appId, appSecret));
+  } catch (err) {
+    console.warn('WhatsApp token account lookup failed:', graphMessage(err));
+  }
+  if (businessId) addIds(await wabaIdsFromBusiness(businessId, accessToken));
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    for (const candidate of wabaIds) {
+      try {
+        const phone = await phoneForWaba(candidate, accessToken, phoneNumberId);
+        if (phone.id) {
+          return {
+            wabaId: candidate,
+            phoneNumberId: phone.id,
+            displayPhone: phone.display || '',
+          };
+        }
+        if (!wabaId) wabaId = candidate;
+      } catch (err) {
+        console.warn('WhatsApp phone lookup failed:', graphMessage(err));
+      }
+    }
+    if (attempt < 4) await sleep(1500);
+  }
+
+  if (phoneNumberId && wabaId) {
+    return { wabaId, phoneNumberId, displayPhone };
+  }
+  return { wabaId: wabaId || wabaIds[0] || '', phoneNumberId, displayPhone };
+}
+
+async function completeStoredConnection(employee, accessToken, preferredWaba, preferredPhone, pendingId, businessId) {
+  const { appId, appSecret } = appCredentials();
+  const resolved = await resolveConnectedPhone(
+    accessToken,
+    appId,
+    appSecret,
+    preferredWaba,
+    preferredPhone,
+    businessId,
+  );
+  const now = new Date().toISOString();
+  if (!resolved.phoneNumberId || !resolved.wabaId) {
+    await storeConnection({
+      employee_id: employee.employee_id,
+      phone_number_id: pendingId,
+      waba_id: resolved.wabaId || 'pending',
+      display_phone_number: null,
+      access_token: accessToken,
+      status: 'pending',
+      history_sync_status: 'pending',
+      connected_by_user_id: employee.id || null,
+      updated_at: now,
+    });
+    return { pending: true };
+  }
+
+  const subscribed = await subscribeWaba(resolved.wabaId, accessToken);
+  await storeConnection({
+    employee_id: employee.employee_id,
+    phone_number_id: resolved.phoneNumberId,
+    waba_id: resolved.wabaId,
+    display_phone_number: resolved.displayPhone || null,
+    access_token: accessToken,
+    status: 'connected',
+    history_sync_status: 'pending',
+    connected_by_user_id: employee.id || null,
+    updated_at: now,
+  });
+  if (pendingId && pendingId !== resolved.phoneNumberId) {
+    await supabase
+      .from('whatsapp_coexistence_numbers')
+      .delete()
+      .eq('employee_id', employee.employee_id)
+      .eq('phone_number_id', pendingId);
+  }
+  const synced = await startCoexistenceSync(resolved.phoneNumberId, accessToken);
+  const warning = [subscribed.warning, synced.warning].filter(Boolean).join(' ') || null;
+  return {
+    pending: false,
+    phoneNumberId: resolved.phoneNumberId,
+    wabaId: resolved.wabaId,
+    displayPhone: resolved.displayPhone || null,
+    subscribed: subscribed.ok,
+    historySync: synced.ok,
+    warning,
+  };
+}
+
 async function connectNumber(req, res) {
   try {
     const employee = await employeeFromRequest(req);
@@ -208,58 +407,83 @@ async function connectNumber(req, res) {
     }
 
     const redirectUri = String(req.body?.redirectUri || '').trim();
-    const accessToken = await exchangeCode(appId, appSecret, code, redirectUri);
-    let phoneNumberId = String(req.body?.phoneNumberId || '').trim();
-    let wabaId = String(req.body?.wabaId || '').trim();
-    let displayPhone = String(req.body?.displayPhone || '').trim();
-
-    if (!wabaId) wabaId = await wabaFromToken(accessToken, appId, appSecret);
-    if (wabaId) {
-      const phone = await phoneForWaba(wabaId, accessToken, phoneNumberId);
-      phoneNumberId = phone.id || phoneNumberId;
-      displayPhone = displayPhone || phone.display || '';
-    }
-    if (!phoneNumberId || !wabaId) {
-      return res.status(400).json({
-        error: 'Meta did not return the phone number id and WhatsApp account id. Finish the connection window and try again.',
-      });
-    }
-
-    const subscribed = await subscribeWaba(wabaId, accessToken);
-    const now = new Date().toISOString();
-    const { error } = await supabase.from('whatsapp_coexistence_numbers').upsert({
+    const accessToken = await exchangeCodeFlexible(appId, appSecret, code, redirectUri);
+    const pendingId = pendingPhoneId(employee.employee_id);
+    await storeConnection({
       employee_id: employee.employee_id,
-      phone_number_id: phoneNumberId,
-      waba_id: wabaId,
-      display_phone_number: displayPhone || null,
+      phone_number_id: pendingId,
+      waba_id: String(req.body?.wabaId || '').trim() || 'pending',
+      display_phone_number: null,
       access_token: accessToken,
-      status: 'connected',
+      status: 'pending',
       history_sync_status: 'pending',
       connected_by_user_id: employee.id || null,
-      updated_at: now,
-    }, { onConflict: 'phone_number_id' });
-
-    if (error) {
-      console.error('WhatsApp coexistence store failed:', error.message);
-      const missing = /whatsapp_coexistence_numbers|schema cache/i.test(error.message || '');
-      return res.status(500).json({
-        error: missing
-          ? 'Run sql/2026-12-16_whatsapp_coexistence.sql in Supabase, then connect the number again.'
-          : 'The number connected at Meta, and the CRM could not store it.',
+      updated_at: new Date().toISOString(),
+    });
+    const result = await completeStoredConnection(
+      employee,
+      accessToken,
+      String(req.body?.wabaId || '').trim(),
+      String(req.body?.phoneNumberId || '').trim(),
+      pendingId,
+      String(req.body?.businessId || '').trim(),
+    );
+    if (result.pending) {
+      return res.status(409).json({
+        pending: true,
+        error: 'Meta connected the number. The CRM saved the connection and still needs the phone details. Use Finish connection.',
       });
     }
-
-    return res.json({
-      ok: true,
-      phoneNumberId,
-      wabaId,
-      displayPhone: displayPhone || null,
-      subscribed: subscribed.ok,
-      warning: subscribed.warning,
-    });
+    return res.json({ ok: true, ...result });
   } catch (err) {
-    console.error('WhatsApp coexistence connect failed:', graphMessage(err));
-    return res.status(500).json({ error: `Could not connect this WhatsApp number. ${graphMessage(err)}` });
+    console.error('WhatsApp coexistence connect failed:', err.causeMessage || graphMessage(err));
+    return res.status(err.statusCode || 500).json({
+      error: err.statusCode ? err.message : `Could not connect this WhatsApp number. ${graphMessage(err)}`,
+    });
+  }
+}
+
+async function finishNumber(req, res) {
+  try {
+    const employee = await employeeFromRequest(req);
+    if (!employee?.employee_id) {
+      return res.status(401).json({ error: 'Sign in with an employee account before connecting a WhatsApp number.' });
+    }
+    const pendingId = pendingPhoneId(employee.employee_id);
+    const { data, error } = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('phone_number_id, waba_id, access_token, status')
+      .eq('employee_id', employee.employee_id)
+      .eq('phone_number_id', pendingId)
+      .maybeSingle();
+    if (error) {
+      return res.status(500).json({ error: 'Could not load the saved WhatsApp connection.' });
+    }
+    if (!data?.access_token) {
+      return res.status(400).json({
+        error: 'There is no saved Meta connection to finish. Connect the number again.',
+      });
+    }
+    const result = await completeStoredConnection(
+      employee,
+      data.access_token,
+      data.waba_id && data.waba_id !== 'pending' ? data.waba_id : '',
+      '',
+      pendingId,
+      '',
+    );
+    if (result.pending) {
+      return res.status(409).json({
+        pending: true,
+        error: 'The saved Meta connection still has no phone number. Connect the number again.',
+      });
+    }
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error('WhatsApp coexistence finish failed:', err.causeMessage || graphMessage(err));
+    return res.status(err.statusCode || 500).json({
+      error: err.statusCode ? err.message : `Could not finish this WhatsApp connection. ${graphMessage(err)}`,
+    });
   }
 }
 
@@ -314,6 +538,7 @@ async function listMine(req, res) {
 module.exports = {
   handleCoexistenceChange,
   connectNumber,
+  finishNumber,
   listMine,
   accessTokenForPhoneNumber,
 };

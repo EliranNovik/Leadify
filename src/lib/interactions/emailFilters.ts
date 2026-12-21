@@ -567,7 +567,7 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 export async function fetchEmailBodiesByIds(
   supabaseClient: SupabaseClient,
   ids: Array<string | number | null | undefined>,
-  limit = 40,
+  limit = 200,
 ): Promise<Map<string, string>> {
   const unique = Array.from(
     new Set(
@@ -604,7 +604,7 @@ export async function fetchEmailBodiesByIds(
     try {
       const { data, error } = await withQueryTimeout(
         supabaseClient.from('emails').select('id, message_id, body_html').in('id', chunk),
-        4000,
+        12000,
       );
       if (!error && data) storeRows(data as any[]);
     } catch {
@@ -616,7 +616,7 @@ export async function fetchEmailBodiesByIds(
     try {
       const { data, error } = await withQueryTimeout(
         supabaseClient.from('emails').select('id, message_id, body_html').in('message_id', chunk),
-        4000,
+        12000,
       );
       if (!error && data) storeRows(data as any[]);
     } catch {

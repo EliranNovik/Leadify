@@ -78,8 +78,30 @@ type ConnectedContact = {
 type SignupInfo = {
   phone_number_id?: string;
   waba_id?: string;
+  business_id?: string;
   cancelled?: boolean;
 };
+
+function facebookOrigin(origin: string) {
+  return origin.endsWith('facebook.com') || origin.endsWith('facebook.net');
+}
+
+function readSignupPayload(event: MessageEvent, signup: SignupInfo) {
+  if (!facebookOrigin(String(event.origin || ''))) return;
+  let payload: any = event.data;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); } catch { return; }
+  }
+  if (payload?.type !== 'WA_EMBEDDED_SIGNUP') return;
+  if (payload.event === 'CANCEL') signup.cancelled = true;
+  const data = payload.data || payload;
+  if (data.phone_number_id) signup.phone_number_id = String(data.phone_number_id);
+  if (data.waba_id) signup.waba_id = String(data.waba_id);
+  if (!signup.waba_id && Array.isArray(data.waba_ids) && data.waba_ids[0]) {
+    signup.waba_id = String(data.waba_ids[0]);
+  }
+  if (data.business_id) signup.business_id = String(data.business_id);
+}
 
 const META_APP_ID = import.meta.env.VITE_META_APP_ID || '';
 const META_CONFIG_ID = import.meta.env.VITE_META_WHATSAPP_CONFIG_ID || '';
@@ -327,6 +349,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
   const [connectionsMenuStyle, setConnectionsMenuStyle] = useState<React.CSSProperties>({});
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
+  const [pendingFinish, setPendingFinish] = useState(false);
   const [notice, setNotice] = useState('');
 
   const load = useCallback(async () => {
@@ -338,10 +361,13 @@ const WhatsAppCoexistencePage: React.FC = () => {
       if (!response.ok) {
         setNotice(body.error || 'Could not load your WhatsApp numbers.');
         setNumbers([]);
+        setPendingFinish(false);
         setRows([]);
         return;
       }
-      const list = (body.numbers || []) as ConnectedNumber[];
+      const list = ((body.numbers || []) as ConnectedNumber[]).filter((item) => item.status !== 'pending' && !String(item.phone_number_id || '').startsWith('pending:'));
+      const pending = ((body.numbers || []) as ConnectedNumber[]).some((item) => item.status === 'pending' || String(item.phone_number_id || '').startsWith('pending:'));
+      setPendingFinish(pending);
       setNumbers(list);
       setNotice(body.error || '');
       if (list.length === 0) {
@@ -525,23 +551,61 @@ const WhatsAppCoexistencePage: React.FC = () => {
           code,
           phoneNumberId: signup.phone_number_id || '',
           wabaId: signup.waba_id || '',
+          businessId: signup.business_id || '',
           redirectUri,
         }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        toast.error(body.error || 'Could not connect this number.');
+        const message = body.error || 'Could not connect this number.';
+        setNotice(message);
+        if (body.pending) toast(message);
+        else toast.error(message);
+        await load();
         return;
       }
       if (body.warning) toast(body.warning);
       else toast.success(body.displayPhone ? `Connected ${body.displayPhone}` : 'WhatsApp number connected');
+      toast('Keep the WhatsApp Business app open while the chats sync.');
+      setNotice('');
       await load();
     } catch (err: any) {
-      toast.error(err?.message || 'Could not connect this number.');
+      const message = err?.message || 'Could not connect this number.';
+      setNotice(message);
+      toast.error(message);
     } finally {
       setConnecting(false);
     }
   }, [load]);
+
+  const finishConnectSaved = async () => {
+    setConnecting(true);
+    try {
+      const headers = await authHeader();
+      const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/finish'), {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = body.error || 'Could not finish this WhatsApp connection.';
+        setNotice(message);
+        toast.error(message);
+        await load();
+        return;
+      }
+      toast.success(body.displayPhone ? `Connected ${body.displayPhone}` : 'WhatsApp number connected');
+      toast('Keep the WhatsApp Business app open while the chats sync.');
+      setNotice('');
+      await load();
+    } catch (err: any) {
+      const message = err?.message || 'Could not finish this WhatsApp connection.';
+      setNotice(message);
+      toast.error(message);
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   useEffect(() => {
     if (returnHandled.current) return;
@@ -555,7 +619,15 @@ const WhatsAppCoexistencePage: React.FC = () => {
       toast.error(facebookError);
       return;
     }
-    if (code) void finishConnect(code, {}, pageRedirectUri());
+    if (code) {
+      let saved: SignupInfo = {};
+      try {
+        saved = JSON.parse(sessionStorage.getItem('wa_signup_info') || '{}') as SignupInfo;
+      } catch {
+        saved = {};
+      }
+      void finishConnect(code, saved, pageRedirectUri());
+    }
   }, [finishConnect]);
 
   const connect = async () => {
@@ -570,16 +642,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
     setConnecting(true);
     const signup: SignupInfo = {};
     const onMessage = (event: MessageEvent) => {
-      if (!String(event.origin || '').endsWith('facebook.com')) return;
-      let payload: any = event.data;
-      if (typeof payload === 'string') {
-        try { payload = JSON.parse(payload); } catch { return; }
-      }
-      if (payload?.type !== 'WA_EMBEDDED_SIGNUP') return;
-      if (payload.event === 'CANCEL') signup.cancelled = true;
-      const data = payload.data || {};
-      if (data.phone_number_id) signup.phone_number_id = data.phone_number_id;
-      if (data.waba_id) signup.waba_id = data.waba_id;
+      readSignupPayload(event, signup);
     };
     window.addEventListener('message', onMessage);
     try {
@@ -599,10 +662,15 @@ const WhatsAppCoexistencePage: React.FC = () => {
           },
         });
       });
-      for (let attempt = 0; attempt < 10 && !signup.phone_number_id && !signup.waba_id; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 200));
+      for (let attempt = 0; attempt < 60 && !signup.waba_id; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
       }
-      if (signup.cancelled && !signup.phone_number_id) {
+      try {
+        sessionStorage.setItem('wa_signup_info', JSON.stringify(signup));
+      } catch {
+        /* ignore */
+      }
+      if (signup.cancelled && !signup.waba_id && !signup.phone_number_id) {
         toast.error('The WhatsApp connection was cancelled.');
         setConnecting(false);
         return;
@@ -634,11 +702,21 @@ const WhatsAppCoexistencePage: React.FC = () => {
             </svg>
           </div>
           <h1 className="text-xl font-semibold tracking-tight">My WhatsApp</h1>
-          <p className="mt-1 text-sm text-base-content/60">Connect your WhatsApp number to see the chats.</p>
+          <p className="mt-1 text-sm text-base-content/60">
+            {pendingFinish
+              ? 'Meta already connected this number. Finish saving it in the CRM.'
+              : 'Connect your WhatsApp number to see the chats.'}
+          </p>
           {notice && <p className="mt-4 text-sm text-rose-600">{notice}</p>}
-          <button type="button" className="btn btn-primary mt-6 w-full" onClick={() => void connect()} disabled={connecting}>
-            {connecting ? 'Connecting…' : 'Connect your number'}
-          </button>
+          {pendingFinish ? (
+            <button type="button" className="btn btn-primary mt-6 w-full" onClick={() => void finishConnectSaved()} disabled={connecting}>
+              {connecting ? 'Finishing…' : 'Finish connection'}
+            </button>
+          ) : (
+            <button type="button" className="btn btn-primary mt-6 w-full" onClick={() => void connect()} disabled={connecting}>
+              {connecting ? 'Connecting…' : 'Connect your number'}
+            </button>
+          )}
         </div>
       </div>
     );
@@ -696,10 +774,10 @@ const WhatsAppCoexistencePage: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-circle btn-ghost btn-sm"
-                onClick={() => void connect()}
+                onClick={() => void (pendingFinish ? finishConnectSaved() : connect())}
                 disabled={connecting}
-                aria-label="Add a number"
-                title="Add a number"
+                aria-label={pendingFinish ? 'Finish connection' : 'Add a number'}
+                title={pendingFinish ? 'Finish connection' : 'Add a number'}
               >
                 {connecting ? <span className="loading loading-spinner loading-xs" /> : <PlusIcon className="h-5 w-5" />}
               </button>
@@ -743,6 +821,17 @@ const WhatsAppCoexistencePage: React.FC = () => {
             </>,
             document.body
           )}
+          {pendingFinish && (
+            <button
+              type="button"
+              className="btn btn-primary mt-3 w-full"
+              onClick={() => void finishConnectSaved()}
+              disabled={connecting}
+            >
+              {connecting ? 'Finishing…' : 'Finish connection'}
+            </button>
+          )}
+          {notice && numbers.length > 0 && <p className="mt-3 text-sm text-rose-600">{notice}</p>}
           <div className="relative mt-3">
             <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-gray-400" />
             <input

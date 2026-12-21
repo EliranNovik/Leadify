@@ -166,6 +166,7 @@ import {
   emailBodyPlainTextLength,
   countEmailBreakSignals,
   emailBodyLooksStableForReading,
+  emailNeedsFullBody,
 } from './interactionsEmailViewUtils';
 import { InteractionsEmailModal, resolveOutgoingSenderLabel, TeamAvatar } from './InteractionsEmailModal';
 import {
@@ -1184,8 +1185,13 @@ function timelineRowsToModalEmails(rows: Interaction[]): any[] {
     .map((row) => {
       const senderEmail = row.sender_email || '';
       const isFromOffice = isOfficeEmail(senderEmail);
-      const rawHtml = row.body_html || row.content || row.body_preview || '';
-      const formatted = rawHtml ? ensureFormattedEmailHtml(rawHtml) : '';
+      const fullHtml = row.body_html ? ensureFormattedEmailHtml(row.body_html) : '';
+      const previewSource = row.body_preview || row.content || '';
+      const formattedPreview = previewSource ? ensureFormattedEmailHtml(previewSource) : '';
+      const confirmedFull = fullHtml && !emailNeedsFullBody({
+        body_html: fullHtml,
+        body_preview: row.body_preview || '',
+      });
       return {
         id: stableEmailRowId(row) || String(row.id),
         message_id: row.message_id ?? null,
@@ -1194,9 +1200,9 @@ function timelineRowsToModalEmails(rows: Interaction[]): any[] {
         to: row.recipient_list || '',
         date: row.raw_date,
         sent_at: row.raw_date,
-        body_html: formatted || null,
-        bodyPreview: formatted,
-        body_preview: formatted || null,
+        body_html: confirmedFull ? fullHtml : null,
+        bodyPreview: confirmedFull ? fullHtml : formattedPreview,
+        body_preview: formattedPreview || null,
         direction: isFromOffice || row.direction === 'out' ? 'outgoing' : 'incoming',
         attachments: [],
         contact_id: row.contact_id ?? null,
@@ -4261,7 +4267,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         const incomingBreaks = countEmailBreakSignals(incoming);
         const currentDensity = currentBreaks / Math.max(currentLen, 1);
         const incomingDensity = incomingBreaks / Math.max(incomingLen, 1);
+        const incomingIsFullBody = Boolean(match.body_html) && !emailNeedsFullBody(match);
         if (
+          !incomingIsFullBody &&
           currentBreaks >= 2 &&
           (incomingBreaks < currentBreaks || incomingDensity < currentDensity * 0.45)
         ) {
@@ -4270,6 +4278,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           return { ...row, attachments: incomingAtts };
         }
         const shouldUpgrade =
+          (incomingIsFullBody && incomingLen > currentLen) ||
           incomingLen > currentLen + 40 ||
           (isTimelinePrewrapHtml(incoming) && !isTimelinePrewrapHtml(String(row.content || '')));
         if (!shouldUpgrade && !shouldCopyAtts) return row;
@@ -5612,14 +5621,16 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         });
 
         const missingBodyIds = sortedEmails
-          .filter((e: any) => !(e.body_html && String(e.body_html).trim()))
-          .map((e: any) => e.id);
+          .filter((e: any) => emailNeedsFullBody(e))
+          .flatMap((e: any) => [e.id, e.message_id]);
         if (missingBodyIds.length > 0) {
-          const bodiesById = await fetchEmailBodiesByIds(supabase, missingBodyIds, 40);
+          const bodiesById = await fetchEmailBodiesByIds(supabase, missingBodyIds, 200);
           if (bodiesById.size > 0) {
             sortedEmails.forEach((e: any) => {
-              const html = e?.id != null ? bodiesById.get(String(e.id)) : undefined;
-              if (html && !(e.body_html && String(e.body_html).trim())) {
+              const html =
+                (e?.id != null ? bodiesById.get(String(e.id)) : undefined) ||
+                (e?.message_id ? bodiesById.get(String(e.message_id)) : undefined);
+              if (html && emailNeedsFullBody(e)) {
                 e.body_html = html;
               }
             });
@@ -5656,8 +5667,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               return null;
             }
 
-            const hasLoadedBody = e.body_html && String(e.body_html).trim() !== '';
-            if (!hasLoadedBody && userId) {
+            if (emailNeedsFullBody(e) && userId) {
               emailsNeedingHydration.push(e);
             }
 
@@ -5761,7 +5771,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           .filter((interaction: any) => interaction !== null);
 
         if (emailsNeedingHydration.length > 0 && userId) {
-          const emailsToHydrate = emailsNeedingHydration.slice(0, 10).map((e: any) => ({
+          const emailsToHydrate = emailsNeedingHydration.map((e: any) => ({
             id: stableEmailRowId(e),
             message_id: e.message_id || null,
             subject: e.subject || '',
@@ -6070,9 +6080,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
             date: e.sent_at,
             sent_at: e.sent_at,
             bodyPreview: sanitizedPreview,
-            body_html: e.body_html
+            body_html: e.body_html && !emailNeedsFullBody(e)
               ? ensureFormattedEmailHtml(e.body_html)
-              : sanitizedPreview,
+              : null,
             body_preview: sanitizedPreview,
             direction: correctedDirection,
             attachments: parseEmailAttachmentsFromDb(e.attachments),
@@ -6671,12 +6681,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         return false;
       }
 
-      const display = message.body_html || message.bodyPreview || message.body_preview || '';
-      const displayLen = emailBodyPlainTextLength(display);
-      const hasBodyHtml = Boolean(message.body_html && message.body_html.trim());
-      if (hasBodyHtml && displayLen > 0) return false;
-
-      return !hasBodyHtml;
+      return emailNeedsFullBody(message);
     });
 
     if (requiresHydration.length === 0) return;
@@ -6687,7 +6692,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       const lookupIds = requiresHydration.flatMap((message) =>
         [message.id, message.message_id].filter((id): id is string => Boolean(id)),
       );
-      const storedBodies = await fetchEmailBodiesByIds(supabase, lookupIds, 40);
+      const storedBodies = await fetchEmailBodiesByIds(supabase, lookupIds, 200);
       for (const message of requiresHydration) {
         const raw =
           (message.id ? storedBodies.get(String(message.id)) : undefined) ||
@@ -6701,17 +6706,17 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       }
 
       if (userId) {
-        await Promise.all(
-          requiresHydration.map(async (message) => {
-            if (!message.id || updates[message.id]) return;
-            const idsToTry = [message.id, message.message_id].filter(
-              (id, idx, arr): id is string => Boolean(id) && arr.indexOf(id) === idx,
-            );
-            for (const emailId of idsToTry) {
-              if (emailId.startsWith('temp_') || emailId.startsWith('optimistic_')) continue;
+        const pendingBackend = requiresHydration.filter((message) => message.id && !updates[message.id]);
+        const hydrateOne = async (message: (typeof pendingBackend)[number]) => {
+          const idsToTry = [message.id, message.message_id].filter(
+            (id, idx, arr): id is string => Boolean(id) && arr.indexOf(id) === idx,
+          );
+          for (const emailId of idsToTry) {
+            if (emailId.startsWith('temp_') || emailId.startsWith('optimistic_')) continue;
+            for (let attempt = 0; attempt < 2; attempt += 1) {
               try {
                 const { body: rawContent, attachments } = await fetchEmailBodyFromBackend(userId, emailId);
-                if (!rawContent || typeof rawContent !== 'string') continue;
+                if (!rawContent || typeof rawContent !== 'string') break;
 
                 const formattedHtml = ensureFormattedEmailHtml(rawContent);
                 updates[message.id] = {
@@ -6727,16 +6732,24 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                   status === 404 ||
                   /ErrorItemNotFound|not found in the store|ItemNotFound/i.test(msg)
                 ) {
-                  continue;
+                  break;
                 }
-                if (err instanceof TypeError && msg.includes('fetch')) {
+                const retryable = (err instanceof TypeError && msg.includes('fetch')) || status >= 500 || status === 429;
+                if (retryable && attempt === 0) {
+                  await new Promise((resolve) => window.setTimeout(resolve, 400));
                   continue;
                 }
                 console.warn('Email body hydrate skipped:', msg.slice(0, 180));
+                break;
               }
             }
-          }),
-        );
+          }
+        };
+
+        const concurrency = 4;
+        for (let i = 0; i < pendingBackend.length; i += concurrency) {
+          await Promise.all(pendingBackend.slice(i, i + concurrency).map((message) => hydrateOne(message)));
+        }
       }
 
       if (Object.keys(updates).length > 0) {
@@ -6745,10 +6758,13 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
             const update = updates[email.id] || (email.message_id ? updates[email.message_id] : undefined);
             if (!update) return email;
             const current = email.body_html || email.bodyPreview || email.body_preview || '';
-            // Keep a stable on-screen body unless hydrate is substantially richer (avoids format flash).
+            const incomingLen = emailBodyPlainTextLength(update.html);
+            const currentLen = emailBodyPlainTextLength(current);
+            // Keep a stable on-screen body unless hydrate is richer or the current body is still a preview.
             if (
+              !emailNeedsFullBody(email) &&
               emailBodyLooksStableForReading(current) &&
-              emailBodyPlainTextLength(update.html) <= emailBodyPlainTextLength(current) + 40
+              incomingLen <= currentLen + 40
             ) {
               return {
                 ...email,
@@ -6795,6 +6811,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               return hydratedAtts ? { ...row, attachments: hydratedAtts } : row;
             }
             if (
+              !emailNeedsFullBody({ body_html: row.body_html, body_preview: row.body_preview, content: row.content }) &&
               emailBodyLooksStableForReading(row.content) &&
               incomingLen <= currentLen + 40
             ) {
@@ -6817,6 +6834,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           if (!update) return prev;
           const current = prev.body_html || prev.bodyPreview || prev.body_preview || '';
           if (
+            !emailNeedsFullBody(prev) &&
             emailBodyLooksStableForReading(current) &&
             emailBodyPlainTextLength(update.html) <= emailBodyPlainTextLength(current) + 40
           ) {
@@ -7068,7 +7086,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
 
       const emailsNeedingHydration = mergedForUi.filter((e: any) => {
         if (String(e.id || '').startsWith('optimistic_')) return false;
-        return !e.body_html || !String(e.body_html).trim();
+        return emailNeedsFullBody(e);
       });
 
       const pendingJumpId = activeEmailIdRef.current;
@@ -7112,12 +7130,8 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       }
 
       if (emailsNeedingHydration.length > 0) {
-        interactionsDevLog(`📧 Hydrating ${emailsNeedingHydration.length} emails missing body_html`);
-        const batchSize = 5;
-        for (let i = 0; i < emailsNeedingHydration.length; i += batchSize) {
-          const batch = emailsNeedingHydration.slice(i, i + batchSize);
-          setTimeout(() => hydrateEmailBodies(batch), i * 500);
-        }
+        interactionsDevLog(`📧 Hydrating ${emailsNeedingHydration.length} emails missing a full body`);
+        void hydrateEmailBodies(emailsNeedingHydration);
       }
     } catch (error) {
       console.error('❌ Error in fetchEmailsForModal:', error);
