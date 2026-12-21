@@ -44,6 +44,7 @@ import {
   WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS,
   WHATSAPP_CHAT_BUBBLE_META_CLASS,
   WHATSAPP_BUBBLE_TEXT_CLASS,
+  preserveWhatsAppLineBreaks,
   whatsAppChatBubbleAlignClass,
   WHATSAPP_COMPOSER_FIELD_CLASS,
   WHATSAPP_COMPOSER_TEXTAREA_CLASS,
@@ -2656,6 +2657,7 @@ const WhatsAppLeadsPage: React.FC = () => {
   };
 
   const renderTextWithLinks = (text: string, linkStyle: WhatsAppMessageLinkStyle = 'default'): React.ReactNode => {
+    text = preserveWhatsAppLineBreaks(text);
     if (!text) return text;
 
     // Process links (URLs and emails)

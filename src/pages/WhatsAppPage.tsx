@@ -10,7 +10,7 @@ import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLi
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
 import { WhatsAppSystemNoticeLine } from '../components/whatsapp/WhatsAppSystemNoticeLine';
 import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from '../components/whatsapp/WhatsAppBusinessLineBadge';
-import { latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
+import { coexistenceEmployeeForOutgoingMessage, latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
 import { fetchWhatsAppTemplates, testDatabaseAccess, refreshTemplatesFromAPI, type WhatsAppTemplate } from '../lib/whatsappTemplates';
 import WhatsAppTemplatePicker from '../components/whatsapp/WhatsAppTemplatePicker';
 import { generateTemplateParameters } from '../lib/whatsappTemplateParams';
@@ -75,6 +75,7 @@ import {
   WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS,
   WHATSAPP_CHAT_BUBBLE_META_CLASS,
   WHATSAPP_BUBBLE_TEXT_CLASS,
+  preserveWhatsAppLineBreaks,
   whatsAppChatBubbleAlignClass,
   WHATSAPP_COMPOSER_FIELD_CLASS,
   WHATSAPP_COMPOSER_TEXTAREA_CLASS,
@@ -896,6 +897,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   // Helper function to detect if message contains only emojis
   // Helper function to convert URLs, email addresses, and bold formatting in text
   const renderTextWithLinks = (text: string, linkStyle: WhatsAppMessageLinkStyle = 'default'): React.ReactNode => {
+    text = preserveWhatsAppLineBreaks(text);
     if (!text) return text;
 
     // Process links (URLs and emails)
@@ -6516,8 +6518,24 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         message.direction === 'out'
                           ? resolveWhatsAppOutgoingSenderUi(message, lookedUpSenderId)
                           : { label: message.sender_name, employeeId: lookedUpSenderId ?? null };
-                      const outgoingSenderLabel = outgoingSender.label || message.sender_name;
-                      const outgoingEmployeeId = outgoingSender.employeeId;
+                      const coexistenceSender =
+                        message.direction === 'out'
+                          ? coexistenceEmployeeForOutgoingMessage(message, whatsAppLines)
+                          : null;
+                      const coexistenceEmployee = coexistenceSender?.employeeId
+                        ? getEmployeeById(coexistenceSender.employeeId)
+                        : coexistenceSender?.name
+                          ? getEmployeeById(coexistenceSender.name)
+                          : null;
+                      const outgoingSenderLabel =
+                        coexistenceEmployee?.display_name
+                        || coexistenceSender?.name
+                        || outgoingSender.label
+                        || message.sender_name;
+                      const outgoingEmployeeId =
+                        coexistenceEmployee?.id
+                        ?? coexistenceSender?.employeeId
+                        ?? outgoingSender.employeeId;
 
                       if (isWhatsAppSystemNotice(message)) {
                         return (
@@ -7004,10 +7022,14 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                 <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
                                   {outgoingSenderLabel}
                                 </span>
-                                <EmployeeAvatar
-                                  employeeId={outgoingEmployeeId}
-                                  size="sm"
-                                />
+                                {outgoingEmployeeId ? (
+                                  <EmployeeAvatar
+                                    employeeId={outgoingEmployeeId}
+                                    size="sm"
+                                  />
+                                ) : (
+                                  <WhatsAppAvatar name={outgoingSenderLabel || 'You'} colorSeed={outgoingSenderLabel || 'You'} size="sm" />
+                                )}
                               </div>
                             )}
                           </div>

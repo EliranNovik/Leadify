@@ -151,6 +151,7 @@ import {
   whatsAppLineForMessage,
   type WhatsAppBusinessLine,
 } from '../../lib/whatsappBusinessLine';
+import { preserveWhatsAppLineBreaks } from '../../lib/whatsappOutgoingMessageStyle';
 import { interactionsDevLog, interactionsDevWarn } from '../../lib/interactions/devLog';
 import {
   fileAttachmentsForUi,
@@ -3255,13 +3256,28 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    supabase
-      .from('whatsapp_coexistence_numbers')
-      .select('phone_number_id, display_phone_number, status')
-      .then(({ data }) => {
-        if (cancelled || !data) return;
-        setWhatsAppLines(mergeWhatsAppBusinessLines(data));
-      });
+    (async () => {
+      const { data } = await supabase
+        .from('whatsapp_coexistence_numbers')
+        .select('phone_number_id, display_phone_number, status, employee_id');
+      if (cancelled || !data) return;
+      const employeeIds = [...new Set(data.map((row) => Number(row.employee_id)).filter((id) => Number.isFinite(id)))];
+      const names = new Map<number, string>();
+      if (employeeIds.length) {
+        const { data: employees } = await supabase
+          .from('tenants_employee')
+          .select('id, display_name')
+          .in('id', employeeIds);
+        for (const employee of employees || []) {
+          if (employee.display_name) names.set(Number(employee.id), employee.display_name);
+        }
+      }
+      if (cancelled) return;
+      setWhatsAppLines(mergeWhatsAppBusinessLines(data.map((row) => ({
+        ...row,
+        employee_name: names.get(Number(row.employee_id)) || null,
+      }))));
+    })();
     return () => {
       cancelled = true;
     };
@@ -10550,6 +10566,21 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                 textGradient = textNeutral;
               }
               
+              const whatsAppLine = row.kind === 'whatsapp'
+                ? whatsAppLineForMessage((row as any).business_phone_number_id, whatsAppLines)
+                : null;
+              const genericWhatsAppSender = String(row.employee || '').trim().toLowerCase() === 'whatsapp business';
+              const displayEmployee = whatsAppLine?.employeeName && genericWhatsAppSender
+                ? whatsAppLine.employeeName
+                : (row.employee || 'Unknown');
+              const showWabaBadge = Boolean(
+                row.kind === 'whatsapp'
+                && row.direction === 'out'
+                && whatsAppLine?.employeeName
+                && !whatsAppLine.test
+                && whatsAppLine.phoneNumberId !== COMPANY_WHATSAPP_LINE.phoneNumberId,
+              );
+
               // Get employee photo if available
               // For calls: from employee_data (JOIN result)
               // For other interactions: look up by employee name from employeePhotoMap
@@ -10562,20 +10593,20 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               if (employeeData) {
                 // Calls have employee_data from JOIN
                 employeePhoto = Array.isArray(employeeData) ? employeeData[0]?.photo_url : employeeData?.photo_url;
-              } else if (!isClientSender && row.employee) {
+              } else if (!isClientSender && displayEmployee) {
                 employeePhoto =
                   lookupEmployeePhotoFromMap(
                     employeePhotoMap,
-                    row.employee,
+                    displayEmployee,
                     (row as any).sender_email,
                   ) ||
-                  employeePhotoMap.get(row.employee) ||
+                  employeePhotoMap.get(displayEmployee) ||
                   null;
               }
               // If isClientSender is true, leave employeePhoto as null (will show initials only)
               
               // Initials - handle case where employee name might be missing or short
-              const employeeNameForInitials = row.employee || 'Unknown';
+              const employeeNameForInitials = displayEmployee || 'Unknown';
               const initials = employeeNameForInitials.split(' ').map(n => n[0]).join('').toUpperCase() || '?';
 
               const useClientInitialsColors = row.direction === 'in' && !employeePhoto;
@@ -10696,10 +10727,18 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                           {/* Header section with employee info and status */}
                           <div className="mb-4 flex flex-col gap-3 pr-24 sm:flex-row sm:items-center sm:pr-32">
                             <div className="flex items-center gap-3">
-                              <EmployeeAvatar photo={employeePhoto} name={row.employee} initials={initials} avatarBg={avatarBg} />
+                              <EmployeeAvatar photo={employeePhoto} name={displayEmployee} initials={initials} avatarBg={avatarBg} />
                               <div className="flex flex-col gap-0">
-                                <div className={`font-semibold leading-tight text-base sm:text-base md:text-lg ${textGradient}`}>
-                                  {row.employee}
+                                <div className={`flex min-w-0 items-center gap-2 font-semibold leading-tight text-base sm:text-base md:text-lg ${textGradient}`}>
+                                  <span className="min-w-0 truncate">{displayEmployee}</span>
+                                  {showWabaBadge ? (
+                                    <span
+                                      className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white"
+                                      title={whatsAppLine?.display || undefined}
+                                    >
+                                      WABA
+                                    </span>
+                                  ) : null}
                                 </div>
                                 {/* Show recipient for call and manual interactions (excluding email/whatsapp which have their own logic) */}
                                 {(row.kind === 'call' || row.kind === 'call_log' || row.kind === 'sms' || (row.editable && row.kind !== 'email' && row.kind !== 'whatsapp')) && (() => {
@@ -10829,6 +10868,28 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                                         <span className="font-medium text-gray-700">{recipientName}</span>
                                       </div>
                                     ) : null;
+                                  } else if (row.kind === 'whatsapp') {
+                                    const line = whatsAppLineForMessage((row as any).business_phone_number_id, whatsAppLines);
+                                    const employeeRecipientName = line.employeeName || 'Team';
+                                    const showIncomingWaba = Boolean(
+                                      line.employeeName
+                                      && !line.test
+                                      && line.phoneNumberId !== COMPANY_WHATSAPP_LINE.phoneNumberId,
+                                    );
+                                    return (
+                                      <div className="text-sm sm:text-xs text-gray-500 flex items-center gap-1">
+                                        <span>To:</span>
+                                        <span className="font-medium text-gray-700">{employeeRecipientName}</span>
+                                        {showIncomingWaba ? (
+                                          <span
+                                            className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white"
+                                            title={line.display || undefined}
+                                          >
+                                            WABA
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    );
                                   } else {
                                     // If incoming (client to employee), show employee name
                                     // For incoming emails, row.employee contains the CLIENT name (the sender)
@@ -10857,19 +10918,13 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                               {/* Show status badge for WhatsApp and Call interactions */}
                               {row.kind === 'whatsapp' && !row.editable && (() => {
                                 const line = whatsAppLineForMessage((row as any).business_phone_number_id, whatsAppLines);
-                                if (!line.test && line.phoneNumberId === COMPANY_WHATSAPP_LINE.phoneNumberId) return null;
-                                const received = row.direction !== 'out';
+                                if (!line.test) return null;
                                 return (
                                   <span
-                                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium shadow-sm ${line.test ? 'bg-amber-100 text-amber-900' : 'bg-emerald-50 text-emerald-800'}`}
-                                    title={received ? `Received on ${line.display}` : `Sent from ${line.display}`}
+                                    className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900 shadow-sm"
+                                    title={line.display}
                                   >
-                                    {line.display}
-                                    {line.test ? (
-                                      <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
-                                        Test
-                                      </span>
-                                    ) : null}
+                                    Test
                                   </span>
                                 );
                               })()}
@@ -10957,7 +11012,22 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                                   return formatted;
                                 }
 
-                                // WhatsApp / SMS / manual: keep real newlines (incl. blank lines)
+                                // WhatsApp: keep the original stored line breaks, including blank lines.
+                                if (row.kind === 'whatsapp') {
+                                  const raw =
+                                    row.renderedContent ||
+                                    row.renderedContentFallback ||
+                                    row.content ||
+                                    '';
+                                  const plain = preserveWhatsAppLineBreaks(String(raw));
+                                  const withLinksAndBold = renderTextWithLinksAsHtml(plain).replace(
+                                    /\n/g,
+                                    '<br />',
+                                  );
+                                  return `<div dir="auto" class="timeline-prewrap" style="white-space:pre-wrap;line-height:1.55;">${withLinksAndBold}</div>`;
+                                }
+
+                                // SMS / manual: keep real newlines (incl. blank lines)
                                 const raw =
                                   row.renderedContent ||
                                   row.renderedContentFallback ||

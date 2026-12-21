@@ -862,18 +862,63 @@ async function maybeApplyOvertimeButtonReply(phoneNumber, contextId, text) {
   }
 }
 
+function isWhatsAppPlaceholderText(value) {
+  const text = String(value || '').trim();
+  return !text
+    || text === 'Media'
+    || text === 'Edited message'
+    || text === 'Media unavailable'
+    || /^\[WhatsApp message type: /.test(text);
+}
+
+async function upgradeExistingWhatsAppRows(whatsappMessageId, baseMessageData, options = {}) {
+  if (!whatsappMessageId || !baseMessageData) return false;
+  const hasMedia = Boolean(baseMessageData.media_id || baseMessageData.media_url);
+  const betterText = Boolean(baseMessageData.message) && !isWhatsAppPlaceholderText(baseMessageData.message);
+  if (!options.force && !hasMedia && !betterText) return false;
+
+  const { data: existing, error } = await supabase
+    .from('whatsapp_messages')
+    .select('id, media_id, media_url, message, message_type')
+    .eq('whatsapp_message_id', whatsappMessageId);
+  if (error || !existing?.length) return false;
+
+  const ids = existing
+    .filter((row) => {
+      if (options.force) return true;
+      if (hasMedia && !row.media_id) return true;
+      return isWhatsAppPlaceholderText(row.message);
+    })
+    .map((row) => row.id);
+  if (!ids.length) return false;
+
+  const { error: updateError } = await supabase
+    .from('whatsapp_messages')
+    .update({
+      message: baseMessageData.message,
+      message_type: baseMessageData.message_type,
+      media_url: baseMessageData.media_url,
+      media_id: baseMessageData.media_id,
+      media_filename: baseMessageData.media_filename,
+      media_mime_type: baseMessageData.media_mime_type,
+      media_size: baseMessageData.media_size,
+      caption: baseMessageData.caption,
+      voice_note: baseMessageData.voice_note,
+    })
+    .in('id', ids);
+  if (updateError) {
+    console.error('Failed to update existing WhatsApp media row:', updateError.message);
+    return false;
+  }
+  return true;
+}
+
 const processIncomingMessage = async (message, webhookContacts = [], options = {}) => {
   let inboundSaved = false;
   try {
     const {
       timestamp,
-      type,
       id: whatsappMessageId,
-      text,
-      image,
-      document,
-      audio,
-      video,
       location,
       contacts,
       button,
@@ -882,7 +927,22 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
       reaction,
       errors,
       system: systemNotice,
+      edit,
     } = message;
+    const originalType = message.type;
+    const text = edit?.message?.text || message.text;
+    const image = edit?.message?.image || message.image;
+    const document = edit?.message?.document || message.document;
+    const audio = edit?.message?.audio || message.audio;
+    const video = edit?.message?.video || message.video;
+    let type = originalType;
+    if (type === 'edit' && edit?.message?.type) {
+      type = edit.message.type;
+    }
+    if ((type === 'media_placeholder' || type === 'errors') && image?.id) type = 'image';
+    else if ((type === 'media_placeholder' || type === 'errors') && audio?.id) type = 'audio';
+    else if ((type === 'media_placeholder' || type === 'errors') && video?.id) type = 'video';
+    else if ((type === 'media_placeholder' || type === 'errors') && document?.id) type = 'document';
 
     const systemRecord = systemNotice && typeof systemNotice === 'object' ? systemNotice : null;
     const isSystemNotice = type === 'system' || Boolean(systemRecord);
@@ -1245,23 +1305,25 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
       ? (matchingLeads[0].type === 'new' ? matchingLeads[0].data.id : `legacy_${matchingLeads[0].data.id}`)
       : phoneNumber;
 
-    const mediaToken = accessTokenForPhoneNumber(options.businessPhoneNumberId) || ACCESS_TOKEN;
+    const mediaToken = (await accessTokenForPhoneNumber(options.businessPhoneNumberId)) || ACCESS_TOKEN;
 
     // Handle different message types
     switch (type) {
       case 'text':
-        baseMessageData.message = text.body;
+        baseMessageData.message = text?.body || '';
         break;
       
       case 'image':
-        baseMessageData.message = image.caption || '';
-        baseMessageData.media_id = image.id;
-        baseMessageData.media_url = image.id; // Set media_url to WhatsApp media ID
-        baseMessageData.media_mime_type = image.mime_type;
-        baseMessageData.media_size = image.file_size;
-        baseMessageData.caption = image.caption;
+        baseMessageData.message = image?.caption || '';
+        baseMessageData.media_id = image?.id || null;
+        baseMessageData.media_url = image?.id || null; // Set media_url to WhatsApp media ID
+        baseMessageData.media_mime_type = image?.mime_type;
+        baseMessageData.media_size = image?.file_size;
+        baseMessageData.caption = image?.caption;
         {
-          const storedFileName = await downloadAndStoreMedia(image.id, 'image', mediaOwnerIdentifier, mediaToken);
+          const storedFileName = image?.id
+            ? await downloadAndStoreMedia(image.id, 'image', mediaOwnerIdentifier, mediaToken)
+            : null;
           if (storedFileName) baseMessageData.media_url = storedFileName;
         }
         break;
@@ -1425,6 +1487,21 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
         });
         break;
 
+      case 'media_placeholder':
+        baseMessageData.message = 'Media';
+        baseMessageData.message_type = 'text';
+        break;
+
+      case 'edit':
+        baseMessageData.message = text?.body || 'Edited message';
+        baseMessageData.message_type = 'text';
+        break;
+
+      case 'errors':
+        baseMessageData.message = 'Media unavailable';
+        baseMessageData.message_type = 'text';
+        break;
+
       default:
         baseMessageData.message =
           baseMessageData.message ||
@@ -1585,6 +1662,15 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
       if (existingIdentityKeys.has(key)) {
         messagesToInsert.splice(i, 1);
       }
+    }
+
+    if (existingIdentityKeys.size > 0) {
+      await upgradeExistingWhatsAppRows(whatsappMessageId, baseMessageData);
+    }
+
+    if (originalType === 'edit' && edit?.original_message_id) {
+      const updatedOriginal = await upgradeExistingWhatsAppRows(edit.original_message_id, baseMessageData, { force: true });
+      if (updatedOriginal) return true;
     }
 
     if (messagesToInsert.length === 0 && existingIdentityKeys.size > 0) {
@@ -2996,6 +3082,25 @@ const uploadMedia = async (req, res) => {
  * This lets any backend instance re-fetch media from Meta even when the local
  * file is missing (fresh dev box, redeploy on ephemeral disk, scaled-out instance).
  */
+async function accessTokenForStoredMedia(mediaParam, graphMediaId) {
+  const keys = [...new Set([mediaParam, graphMediaId].filter(Boolean).map(String))];
+  for (const key of keys) {
+    if (/[,()]/.test(key)) continue;
+    const { data } = await supabase
+      .from('whatsapp_messages')
+      .select('business_phone_number_id')
+      .or(`media_id.eq.${key},media_url.eq.${key}`)
+      .not('business_phone_number_id', 'is', null)
+      .limit(1)
+      .maybeSingle();
+    if (data?.business_phone_number_id) {
+      const token = await accessTokenForPhoneNumber(data.business_phone_number_id);
+      if (token) return token;
+    }
+  }
+  return ACCESS_TOKEN || '';
+}
+
 const resolveWhatsAppMediaId = async (mediaParam) => {
   if (!mediaParam) return null;
 
@@ -3062,13 +3167,14 @@ const getMedia = async (req, res) => {
 
     // 3) Otherwise re-fetch from WhatsApp. The path param may be a stored filename,
     //    so recover the original Graph media id before calling Meta.
-    if (!ACCESS_TOKEN) {
-      return res.status(404).json({ error: 'Media not found' });
-    }
-
     const graphMediaId = await resolveWhatsAppMediaId(mediaId);
     if (!graphMediaId) {
       console.log(`ℹ️  Could not resolve a WhatsApp media id for "${mediaId}" (no local file, no bucket object, no media_id in DB)`);
+      return res.status(404).json({ error: 'Media not found' });
+    }
+
+    const mediaToken = await accessTokenForStoredMedia(mediaId, graphMediaId);
+    if (!mediaToken) {
       return res.status(404).json({ error: 'Media not found' });
     }
 
@@ -3078,7 +3184,7 @@ const getMedia = async (req, res) => {
           `${WHATSAPP_API_URL}/${graphMediaId}`,
           {
             headers: {
-              'Authorization': `Bearer ${ACCESS_TOKEN}`
+              'Authorization': `Bearer ${mediaToken}`
             }
           }
         );
@@ -3088,7 +3194,7 @@ const getMedia = async (req, res) => {
         // Download the media (buffered so we can both serve it and back-fill durable storage)
         const fileResponse = await axios.get(mediaUrl, {
           headers: {
-            'Authorization': `Bearer ${ACCESS_TOKEN}`
+            'Authorization': `Bearer ${mediaToken}`
           },
           responseType: 'arraybuffer'
         });

@@ -721,7 +721,12 @@ export function mergeEmailSidepanelLists<T extends Record<string, any>>(
 /** Format WhatsApp / plain timeline text while preserving blank lines. */
 export function formatPlainBodyForTimeline(text: string | null | undefined): string {
   if (!text) return '';
-  let content = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let content = String(text)
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\u2028|\u2029/g, '\n')
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n');
   content = content.replace(/<br\s*\/?>/gi, '\n');
   // If somehow HTML slipped in, strip tags after converting block ends.
   if (/<[a-z][\s\S]*>/i.test(content)) {

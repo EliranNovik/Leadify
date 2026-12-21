@@ -117,6 +117,17 @@ export const WHATSAPP_CHAT_BUBBLE_META_CLASS =
 export const WHATSAPP_BUBBLE_TEXT_CLASS =
   'block w-full max-w-full min-w-0 break-words whitespace-pre-wrap text-start [unicode-bidi:plaintext]';
 
+/** Keep the line breaks WhatsApp stored, including literal `\\n`, `<br>`, and Unicode separators. */
+export function preserveWhatsAppLineBreaks(text: string | null | undefined): string {
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\u2028|\u2029/g, '\n')
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/<br\s*\/?>/gi, '\n');
+}
+
 export type WhatsAppMessageLinkStyle = 'default' | 'neon' | 'outgoing';
 
 export function whatsAppMessageLinkColor(style: WhatsAppMessageLinkStyle): string {

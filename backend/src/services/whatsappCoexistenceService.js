@@ -244,7 +244,37 @@ async function ingestHistory(value, wabaId, processIncomingMessage) {
     }
   }
 
-  if (!failed && blocks.length === 0) {
+  // Media follow-ups reuse field "history" but arrive as messages or message_echoes
+  // with the same wamid as the earlier media_placeholder.
+  for (const message of value.messages || []) {
+    const fromDigits = digits(message.from);
+    const outbound = Boolean(displayPhone && fromDigits === displayPhone);
+    const customer = outbound ? (message.to || message.from) : message.from;
+    const saved = await processIncomingMessage(message, value.contacts || [], {
+      businessPhoneNumberId: phoneNumberId,
+      wabaId,
+      customerPhone: customer,
+      direction: outbound ? 'out' : 'in',
+      ingestSource: 'history',
+      skipNotify: true,
+    });
+    if (saved === false) failed = true;
+  }
+
+  for (const echo of value.message_echoes || []) {
+    const saved = await processIncomingMessage(echo, value.contacts || [], {
+      businessPhoneNumberId: phoneNumberId,
+      wabaId,
+      customerPhone: echo.to,
+      direction: 'out',
+      ingestSource: 'history',
+      skipNotify: true,
+    });
+    if (saved === false) failed = true;
+  }
+
+  const followUpCount = (value.messages || []).length + (value.message_echoes || []).length;
+  if (!failed && blocks.length === 0 && followUpCount === 0) {
     await recordHistoryState(phoneNumberId, 'empty');
   }
   return !failed;
@@ -487,12 +517,20 @@ async function finishNumber(req, res) {
   }
 }
 
-function accessTokenForPhoneNumber(phoneNumberId) {
+async function accessTokenForPhoneNumber(phoneNumberId) {
   const testIds = [process.env.WHATSAPP_TEST_PHONE_NUMBER_ID, process.env.WHATSAPP_TEST_PHONE_NUMBER_ID_2]
     .filter(Boolean)
     .map(String);
   if (phoneNumberId && testIds.includes(String(phoneNumberId)) && process.env.WHATSAPP_TEST_ACCESS_TOKEN) {
     return process.env.WHATSAPP_TEST_ACCESS_TOKEN;
+  }
+  if (phoneNumberId) {
+    const { data } = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('access_token')
+      .eq('phone_number_id', String(phoneNumberId))
+      .maybeSingle();
+    if (data?.access_token) return data.access_token;
   }
   return process.env.WHATSAPP_ACCESS_TOKEN || '';
 }

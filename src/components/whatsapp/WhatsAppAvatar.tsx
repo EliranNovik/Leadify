@@ -8,6 +8,8 @@ interface WhatsAppAvatarProps {
   className?: string;
   /** Stable key (client id, contact id) for consistent background color. */
   colorSeed?: string;
+  /** Shown when there is no profile photo, such as a number with no WhatsApp name. */
+  icon?: React.ReactNode;
 }
 
 const WhatsAppAvatar: React.FC<WhatsAppAvatarProps> = ({
@@ -16,6 +18,7 @@ const WhatsAppAvatar: React.FC<WhatsAppAvatarProps> = ({
   size = 'md',
   className = '',
   colorSeed,
+  icon,
 }) => {
   const getInitial = (displayName: string): string => {
     const trimmed = displayName?.trim();
@@ -59,9 +62,15 @@ const WhatsAppAvatar: React.FC<WhatsAppAvatarProps> = ({
           }}
         />
       ) : (
-        <span className="font-bold leading-none select-none" style={{ color: 'inherit' }}>
-          {initial}
-        </span>
+        icon ? (
+          <span className="flex items-center justify-center" aria-hidden>
+            {icon}
+          </span>
+        ) : (
+          <span className="font-bold leading-none select-none" style={{ color: 'inherit' }}>
+            {initial}
+          </span>
+        )
       )}
     </div>
   );

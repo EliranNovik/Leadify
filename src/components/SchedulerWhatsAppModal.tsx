@@ -13,7 +13,7 @@ import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLi
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
 import { WhatsAppSystemNoticeLine } from './whatsapp/WhatsAppSystemNoticeLine';
 import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from './whatsapp/WhatsAppBusinessLineBadge';
-import { latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
+import { coexistenceEmployeeForOutgoingMessage, latestIncomingOnCompanyLine } from '../lib/whatsappBusinessLine';
 import {
   fetchWhatsAppTemplates,
   type WhatsAppTemplate,
@@ -53,6 +53,7 @@ import {
   WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS,
   WHATSAPP_CHAT_BUBBLE_META_CLASS,
   WHATSAPP_BUBBLE_TEXT_CLASS,
+  preserveWhatsAppLineBreaks,
   whatsAppChatBubbleAlignClass,
   WHATSAPP_COMPOSER_FIELD_CLASS,
   WHATSAPP_COMPOSER_TEXTAREA_CLASS,
@@ -713,6 +714,7 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
   // Helper function to convert URLs, email addresses, and bold formatting in text
   const renderTextWithLinks = (text: string, linkStyle: WhatsAppMessageLinkStyle = 'default'): React.ReactNode => {
+    text = preserveWhatsAppLineBreaks(text);
     if (!text) return text;
 
     // Process links (URLs and emails)
@@ -2134,8 +2136,24 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                 message.direction === 'out'
                   ? resolveWhatsAppOutgoingSenderUi(message, lookedUpSenderId)
                   : { label: message.sender_name, employeeId: lookedUpSenderId ?? null };
-              const outgoingSenderLabel = outgoingSender.label || message.sender_name;
-              const outgoingEmployeeId = outgoingSender.employeeId;
+              const coexistenceSender =
+                message.direction === 'out'
+                  ? coexistenceEmployeeForOutgoingMessage(message, whatsAppLines)
+                  : null;
+              const coexistenceEmployee = coexistenceSender?.employeeId
+                ? getEmployeeById(coexistenceSender.employeeId)
+                : coexistenceSender?.name
+                  ? getEmployeeById(coexistenceSender.name)
+                  : null;
+              const outgoingSenderLabel =
+                coexistenceEmployee?.display_name
+                || coexistenceSender?.name
+                || outgoingSender.label
+                || message.sender_name;
+              const outgoingEmployeeId =
+                coexistenceEmployee?.id
+                ?? coexistenceSender?.employeeId
+                ?? outgoingSender.employeeId;
 
               if (isWhatsAppSystemNotice(message)) {
                 return (
@@ -2380,10 +2398,14 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                         <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
                           {outgoingSenderLabel}
                         </span>
-                        <EmployeeAvatar
-                          employeeId={outgoingEmployeeId}
-                          size="sm"
-                        />
+                        {outgoingEmployeeId ? (
+                          <EmployeeAvatar
+                            employeeId={outgoingEmployeeId}
+                            size="sm"
+                          />
+                        ) : (
+                          <WhatsAppAvatar name={outgoingSenderLabel || 'You'} colorSeed={outgoingSenderLabel || 'You'} size="sm" />
+                        )}
                       </div>
                     )}
                   </div>

@@ -3,6 +3,7 @@ export type WhatsAppBusinessLine = {
   display: string;
   test: boolean;
   employeeName?: string | null;
+  employeeId?: number | null;
 };
 
 /** The company WhatsApp line. Messages saved before per-number tagging use this number. */
@@ -23,6 +24,7 @@ export function mergeWhatsAppBusinessLines(
     display_phone_number?: string | null;
     status?: string | null;
     employee_name?: string | null;
+    employee_id?: number | string | null;
   }>,
 ): WhatsAppBusinessLine[] {
   const byId = new Map<string, WhatsAppBusinessLine>();
@@ -33,14 +35,35 @@ export function mergeWhatsAppBusinessLines(
     const id = String(row.phone_number_id || '').trim();
     if (!id) continue;
     const existing = byId.get(id);
+    const employeeId = row.employee_id == null || row.employee_id === '' ? NaN : Number(row.employee_id);
     byId.set(id, {
       phoneNumberId: id,
       display: row.display_phone_number || existing?.display || id,
       test: String(row.status || '').toLowerCase() === 'test' || existing?.test === true,
       employeeName: row.employee_name || existing?.employeeName || null,
+      employeeId: Number.isFinite(employeeId) ? employeeId : existing?.employeeId || null,
     });
   }
   return Array.from(byId.values());
+}
+
+/** History echoes from a connected employee number are stored as this generic sender. */
+export function isGenericWhatsAppBusinessSender(name: string | null | undefined): boolean {
+  return String(name || '').trim().toLowerCase() === 'whatsapp business';
+}
+
+/** Employee connected to the number that sent a coexistence message. */
+export function coexistenceEmployeeForOutgoingMessage(
+  message: { sender_name?: string | null; business_phone_number_id?: string | null },
+  lines: WhatsAppBusinessLine[],
+): { name: string; employeeId: number | null } | null {
+  if (!isGenericWhatsAppBusinessSender(message.sender_name)) return null;
+  const line = whatsAppLineForMessage(message.business_phone_number_id, lines);
+  if (!line.employeeName && line.employeeId == null) return null;
+  return {
+    name: String(line.employeeName || '').trim(),
+    employeeId: line.employeeId ?? null,
+  };
 }
 
 /** Free text is sent from the company line. A blank id is that line (messages saved before per-number tagging). */

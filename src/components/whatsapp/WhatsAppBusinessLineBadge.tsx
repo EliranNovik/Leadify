@@ -32,6 +32,7 @@ export function useWhatsAppBusinessLines(): WhatsAppBusinessLine[] {
       setLines(mergeWhatsAppBusinessLines(data.map((row) => ({
         ...row,
         employee_name: names.get(Number(row.employee_id)) || null,
+        employee_id: row.employee_id,
       }))));
     })();
     return () => {
@@ -55,7 +56,8 @@ export function WhatsAppBusinessLineBadge({
   if (!line.test && line.phoneNumberId === COMPANY_WHATSAPP_LINE.phoneNumberId) return null;
 
   const outgoing = direction === 'out';
-  const employeeName = outgoing && line.employeeName ? line.employeeName : '';
+  const employeeName = line.employeeName || '';
+  const showWaba = !outgoing && !line.test;
 
   return (
     <span
@@ -67,6 +69,11 @@ export function WhatsAppBusinessLineBadge({
       {employeeName ? <span className="truncate">{employeeName}</span> : null}
       {employeeName ? <span aria-hidden="true">·</span> : null}
       <span className="truncate">{line.display}</span>
+      {showWaba ? (
+        <span className="shrink-0 rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
+          WABA
+        </span>
+      ) : null}
       {line.test ? (
         <span className="rounded bg-amber-500 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
           Test

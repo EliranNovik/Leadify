@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
-import { ChevronDownIcon, MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, MagnifyingGlassIcon, NoSymbolIcon, PlusIcon, UserIcon } from '@heroicons/react/24/outline';
 import { FaWhatsapp } from 'react-icons/fa';
 import toast from 'react-hot-toast';
 import { useAuthContext } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 import { buildApiUrl } from '../lib/api';
 import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
+import VoiceMessagePlayer from '../components/whatsapp/VoiceMessagePlayer';
+import DocumentViewerModal, { type DocumentViewerItem } from '../components/DocumentViewerModal';
 import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
 import WhatsAppThemeToggle from '../components/WhatsAppThemeToggle';
 import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from '../components/whatsapp/WhatsAppBusinessLineBadge';
@@ -26,8 +28,10 @@ import {
   WHATSAPP_PANEL_EDGE_CLASS,
   whatsAppBubbleShapeClass,
   whatsAppChatBubbleAlignClass,
+  preserveWhatsAppLineBreaks,
   whatsAppComposerDir,
 } from '../lib/whatsappOutgoingMessageStyle';
+import { fetchStageNames, getSoftStageBadgeStyle, getStageColour, getStageName } from '../lib/stageUtils';
 
 type ConnectedNumber = {
   id: number;
@@ -52,12 +56,27 @@ type ChatRow = {
   legacy_id: number | null;
   contact_id: number | null;
   whatsapp_message_id: string | null;
+  media_url: string | null;
+  media_id: string | null;
+  media_filename: string | null;
+  media_mime_type: string | null;
+  caption: string | null;
+  voice_note: boolean | null;
+};
+
+type LeadLabel = {
+  name: string;
+  number: string;
+  source: string;
+  createdAt: string;
+  stage: string;
+  inactive: boolean;
 };
 
 type PartyLabels = {
   contacts: Record<number, string>;
-  leads: Record<string, { name: string; number: string; source: string; createdAt: string }>;
-  legacy: Record<number, { name: string; number: string; source: string; createdAt: string }>;
+  leads: Record<string, LeadLabel>;
+  legacy: Record<number, LeadLabel>;
   leadContactIds: Record<string, number>;
   legacyContactIds: Record<number, number>;
 };
@@ -67,6 +86,8 @@ type ConnectedLead = {
   name: string;
   number: string;
   path: string;
+  stage: string;
+  inactive: boolean;
 };
 
 type ConnectedContact = {
@@ -152,7 +173,90 @@ function threadKey(row: ChatRow) {
 
 function formatWhatsAppNumber(phone: string | null | undefined) {
   const digits = String(phone || '').replace(/\D/g, '');
-  return digits ? `+${digits}` : String(phone || '');
+  if (!digits) return String(phone || '');
+  if (digits.startsWith('972') && digits.length === 12) {
+    return `+972 ${digits.slice(3, 5)}-${digits.slice(5, 8)}-${digits.slice(8)}`;
+  }
+  if (digits.startsWith('44') && digits.length === 12) {
+    return `+44 ${digits.slice(2, 6)} ${digits.slice(6)}`;
+  }
+  if (digits.startsWith('1') && digits.length === 11) {
+    return `+1 ${digits.slice(1, 4)}-${digits.slice(4, 7)}-${digits.slice(7)}`;
+  }
+  return `+${digits}`;
+}
+
+function phoneDigits(value: string | null | undefined) {
+  return String(value || '').replace(/\D/g, '');
+}
+
+function titleIsPhoneNumber(title: string, phone: string) {
+  const titleDigits = phoneDigits(title);
+  const phoneNumberDigits = phoneDigits(phone);
+  return Boolean(titleDigits && phoneNumberDigits && titleDigits === phoneNumberDigits);
+}
+
+function whatsAppMediaSrc(message: ChatRow) {
+  const key = String(message.media_url || message.media_id || '').trim();
+  if (!key) return '';
+  return key.startsWith('http') ? key : buildApiUrl(`/api/whatsapp/media/${key}`);
+}
+
+function whatsAppMediaFileType(message: ChatRow) {
+  if (message.media_mime_type) return message.media_mime_type;
+  if (message.message_type === 'image') return 'image/jpeg';
+  if (message.message_type === 'video') return 'video/mp4';
+  if (message.message_type === 'audio' || message.voice_note) return 'audio/mpeg';
+  if (message.message_type === 'document') return 'application/pdf';
+  return '';
+}
+
+function whatsAppMediaViewerName(message: ChatRow) {
+  if (message.media_filename) return message.media_filename;
+  if (message.caption) return message.caption;
+  if (message.message_type === 'image') return 'Photo';
+  if (message.message_type === 'video') return 'Video';
+  if (message.message_type === 'audio' || message.voice_note) return 'Audio';
+  return 'Document';
+}
+
+function isChatMediaMessage(message: ChatRow) {
+  if (!whatsAppMediaSrc(message)) return false;
+  const type = String(message.message_type || '');
+  return type === 'image' || type === 'video' || type === 'document' || type === 'audio' || Boolean(message.voice_note);
+}
+
+function placeholderKind(message: string | null | undefined) {
+  const match = String(message || '').trim().match(/^\[WhatsApp message type: ([^\]]+)\]$/);
+  return match?.[1] || '';
+}
+
+function isLeadInactive(status: string | number | null | undefined, legacy: boolean) {
+  const value = String(status ?? '').trim().toLowerCase();
+  if (value === 'inactive' || value === 'unactivated') return true;
+  return legacy && value === '10';
+}
+
+function unnamedNumberIcon(size: 'sm' | 'md') {
+  return <UserIcon className={size === 'sm' ? 'h-4 w-4' : 'h-5 w-5'} />;
+}
+
+function chatMessagePreview(message: ChatRow | null | undefined) {
+  if (!message) return 'No messages yet';
+  const kind = placeholderKind(message.message);
+  const mediaSrc = whatsAppMediaSrc(message);
+  if (message.message_type === 'image' || kind === 'image') return message.caption || 'Photo';
+  if (message.message_type === 'audio' || message.voice_note || kind === 'audio') {
+    return message.voice_note ? 'Voice message' : 'Audio';
+  }
+  if (message.message_type === 'video' || kind === 'video') return message.caption || 'Video';
+  if (message.message_type === 'document' || kind === 'document') {
+    return message.media_filename || message.message || 'Document';
+  }
+  if (kind === 'media_placeholder' || message.message === 'Media') return mediaSrc ? 'Media' : 'Media';
+  if (kind === 'edit' || message.message === 'Edited message') return 'Edited message';
+  if (kind === 'errors' || message.message === 'Media unavailable') return 'Media unavailable';
+  return message.message || message.message_type || 'No messages yet';
 }
 
 function formatEmployeeLineNumber(phone: string | null | undefined) {
@@ -173,11 +277,12 @@ function whatsAppDisplayName(messages: ChatRow[], phone: string) {
   for (const row of messages) {
     if (row.direction !== 'in') continue;
     const name = String(row.sender_name || '').trim();
-    if (!name || name === phone || name.replace(/\D/g, '') === digits || /^\d+$/.test(name)) continue;
+    if (!name || name === phone || name.replace(/\D/g, '') === digits || /^\+?[\d\s-]+$/.test(name)) continue;
     if (name.startsWith('WhatsApp User')) continue;
+    if (name === 'Unknown Client' || name === 'Unknown contact' || name === 'Unknown') continue;
     return name;
   }
-  return 'Unknown contact';
+  return formatWhatsAppNumber(phone) || 'Unknown contact';
 }
 
 function earliestSentAt(messages: ChatRow[]) {
@@ -235,14 +340,16 @@ function collectConnections(messages: ChatRow[], labels: PartyLabels) {
     if (row.lead_id && !seenLeads.has(`lead:${row.lead_id}`)) {
       seenLeads.add(`lead:${row.lead_id}`);
       const lead = labels.leads[row.lead_id];
-      if (lead?.number) {
-        leads.push({
-          key: `lead:${row.lead_id}`,
-          name: lead.name || lead.number,
-          number: lead.number,
-          path: `/clients/${encodeURIComponent(lead.number)}`,
-        });
-      }
+        if (lead?.number) {
+          leads.push({
+            key: `lead:${row.lead_id}`,
+            name: lead.name || lead.number,
+            number: lead.number,
+            path: `/clients/${encodeURIComponent(lead.number)}`,
+            stage: lead.stage,
+            inactive: lead.inactive,
+          });
+        }
       addContact(row.contact_id ?? labels.leadContactIds[row.lead_id]);
     }
     if (row.legacy_id != null && !seenLeads.has(`legacy:${row.legacy_id}`)) {
@@ -254,6 +361,8 @@ function collectConnections(messages: ChatRow[], labels: PartyLabels) {
         name: lead?.name || number,
         number,
         path: `/clients/${encodeURIComponent(String(row.legacy_id))}`,
+        stage: lead?.stage || '',
+        inactive: Boolean(lead?.inactive),
       });
       addContact(row.contact_id ?? labels.legacyContactIds[row.legacy_id]);
     }
@@ -345,6 +454,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
     legacyContactIds: {},
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [stagesReady, setStagesReady] = useState(0);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [numbersOpen, setNumbersOpen] = useState(false);
   const numbersButtonRef = useRef<HTMLButtonElement>(null);
@@ -356,6 +466,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
   const [connecting, setConnecting] = useState(false);
   const [pendingFinish, setPendingFinish] = useState(false);
   const [notice, setNotice] = useState('');
+  const [mediaViewer, setMediaViewer] = useState<{ docs: DocumentViewerItem[]; index: number } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -382,7 +493,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
       const ids = list.map((item) => item.phone_number_id);
       const { data, error } = await supabase
         .from('whatsapp_messages')
-        .select('id, phone_number, sender_name, direction, message, sent_at, message_type, business_phone_number_id, ingest_source, lead_id, legacy_id, contact_id, whatsapp_message_id')
+        .select('id, phone_number, sender_name, direction, message, sent_at, message_type, business_phone_number_id, ingest_source, lead_id, legacy_id, contact_id, whatsapp_message_id, media_url, media_id, media_filename, media_mime_type, caption, voice_note')
         .in('business_phone_number_id', ids)
         .order('sent_at', { ascending: false })
         .limit(400);
@@ -397,11 +508,11 @@ const WhatsAppCoexistencePage: React.FC = () => {
       const legacyIds = [...new Set(chatRows.map((row) => row.legacy_id).filter((id): id is number => id != null))];
       const [leadRes, legacyRes, newLinks, legacyLinks] = await Promise.all([
         leadIds.length
-          ? supabase.from('leads').select('id, name, lead_number, source, created_at').in('id', leadIds)
-          : Promise.resolve({ data: [] as Array<{ id: string; name: string | null; lead_number: string | null; source: string | null; created_at: string | null }> }),
+          ? supabase.from('leads').select('id, name, lead_number, source, created_at, stage, status').in('id', leadIds)
+          : Promise.resolve({ data: [] as Array<{ id: string; name: string | null; lead_number: string | null; source: string | null; created_at: string | null; stage: string | number | null; status: string | null }> }),
         legacyIds.length
-          ? supabase.from('leads_lead').select('id, name, lead_number').in('id', legacyIds)
-          : Promise.resolve({ data: [] as Array<{ id: number; name: string | null; lead_number: string | null }> }),
+          ? supabase.from('leads_lead').select('id, name, lead_number, stage, status').in('id', legacyIds)
+          : Promise.resolve({ data: [] as Array<{ id: number; name: string | null; lead_number: string | null; stage: string | number | null; status: string | number | null }> }),
         leadIds.length
           ? supabase.from('lead_leadcontact').select('contact_id, newlead_id, main').in('newlead_id', leadIds)
           : Promise.resolve({ data: [] as Array<{ contact_id: number | null; newlead_id: string | null; main: boolean | null }> }),
@@ -439,6 +550,8 @@ const WhatsAppCoexistencePage: React.FC = () => {
           number: lead.lead_number || '',
           source: lead.source || '',
           createdAt: lead.created_at || '',
+          stage: lead.stage == null ? '' : String(lead.stage),
+          inactive: isLeadInactive(lead.status, false),
         };
       }
       for (const lead of legacyRes.data || []) {
@@ -447,9 +560,12 @@ const WhatsAppCoexistencePage: React.FC = () => {
           number: lead.lead_number || String(lead.id),
           source: '',
           createdAt: '',
+          stage: lead.stage == null ? '' : String(lead.stage),
+          inactive: isLeadInactive(lead.status, true),
         };
       }
       setLabels(nextLabels);
+      void fetchStageNames().then(() => setStagesReady((ready) => ready + 1));
     } finally {
       setLoading(false);
     }
@@ -765,6 +881,22 @@ const WhatsAppCoexistencePage: React.FC = () => {
 
   const selectedLine = whatsAppLines.find((item) => item.phoneNumberId === selected?.lineId);
 
+  const openChatMedia = (message: ChatRow) => {
+    const docs: DocumentViewerItem[] = [];
+    let index = 0;
+    for (const item of selected?.messages || []) {
+      if (!isChatMediaMessage(item)) continue;
+      if (item.id === message.id) index = docs.length;
+      docs.push({
+        id: String(item.id),
+        name: whatsAppMediaViewerName(item),
+        url: whatsAppMediaSrc(item),
+        fileType: whatsAppMediaFileType(item),
+      });
+    }
+    if (docs.length) setMediaViewer({ docs, index });
+  };
+
   return (
     <div
       className={`flex h-full min-h-0 flex-col overflow-hidden md:flex-row ${WHATSAPP_CHAT_THREAD_BG_CLASS} ${whatsAppTheme.rootClass}`}
@@ -908,17 +1040,24 @@ const WhatsAppCoexistencePage: React.FC = () => {
                     active ? 'border-green-500 bg-green-50' : 'border-transparent hover:bg-gray-50'
                   }`}
                 >
-                  <WhatsAppAvatar name={thread.title === 'Unknown contact' ? '?' : thread.title} colorSeed={thread.detail || thread.key} size="md" />
+                  <WhatsAppAvatar
+                    name={titleIsPhoneNumber(thread.title, thread.detail) ? '' : thread.title}
+                    icon={titleIsPhoneNumber(thread.title, thread.detail) ? unnamedNumberIcon('md') : undefined}
+                    colorSeed={thread.detail || thread.key}
+                    size="md"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="truncate font-medium text-gray-900">{thread.title}</span>
-                      <span className="ml-auto flex-none whitespace-nowrap text-xs text-gray-400">{formatWhen(thread.latest?.sent_at || null)}</span>
+                      <span className="ml-auto flex-none whitespace-nowrap rounded-full bg-gray-200 px-2 py-0.5 text-[11px] font-medium leading-none text-gray-600">
+                        {formatWhen(thread.latest?.sent_at || null)}
+                      </span>
                     </div>
-                    {thread.detail ? (
+                    {thread.detail && !titleIsPhoneNumber(thread.title, thread.detail) ? (
                       <div className="truncate text-[11px] leading-4 text-gray-500">{thread.detail}</div>
                     ) : null}
                     <div className="line-clamp-2 text-xs text-gray-500">
-                      {thread.latest?.message || thread.latest?.message_type || 'No messages yet'}
+                      {chatMessagePreview(thread.latest)}
                     </div>
                   </div>
                 </div>
@@ -936,7 +1075,10 @@ const WhatsAppCoexistencePage: React.FC = () => {
                 <div className="flex min-w-0 flex-col leading-tight">
                   <span className="truncate text-sm font-semibold text-gray-900">{selected.title}</span>
                   <span className="truncate text-xs text-gray-500">
-                    {[selected.detail, selectedLine?.display].filter(Boolean).join(' · ')}
+                    {[
+                      titleIsPhoneNumber(selected.title, selected.detail) ? null : selected.detail,
+                      selectedLine?.display,
+                    ].filter(Boolean).join(' · ')}
                   </span>
                 </div>
               )}
@@ -951,7 +1093,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
                     onClick={() => {
                       const rect = connectionsButtonRef.current?.getBoundingClientRect();
                       if (rect) {
-                        const width = 288;
+                        const width = 360;
                         const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
                         const top = rect.bottom + 8;
                         setConnectionsMenuStyle({
@@ -981,24 +1123,41 @@ const WhatsAppCoexistencePage: React.FC = () => {
                         role="menu"
                         style={connectionsMenuStyle}
                         className="overflow-y-auto rounded-xl border border-gray-200 bg-white py-2 shadow-lg"
+                        data-stages={stagesReady}
                       >
                         {selected.connectedLeads.length > 0 && (
                           <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
                             Leads
                           </div>
                         )}
-                        {selected.connectedLeads.map((lead) => (
-                          <Link
-                            key={lead.key}
-                            to={lead.path}
-                            role="menuitem"
-                            className="flex flex-col px-3 py-2 hover:bg-gray-50"
-                            onClick={() => setConnectionsOpen(false)}
-                          >
-                            <span className="truncate text-sm font-medium text-gray-900">{lead.name}</span>
-                            <span className="truncate font-mono text-xs text-gray-500">{lead.number}</span>
-                          </Link>
-                        ))}
+                        {selected.connectedLeads.map((lead) => {
+                          const stageName = lead.stage ? getStageName(lead.stage) : '';
+                          const stageStyle = lead.stage ? getSoftStageBadgeStyle(getStageColour(lead.stage), lead.stage) : null;
+                          return (
+                            <Link
+                              key={lead.key}
+                              to={lead.path}
+                              role="menuitem"
+                              className={`flex flex-col px-3 py-2 ${lead.inactive ? 'bg-gray-100 text-gray-500 hover:bg-gray-200' : 'hover:bg-gray-50'}`}
+                              onClick={() => setConnectionsOpen(false)}
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                {lead.inactive ? <NoSymbolIcon className="h-4 w-4 shrink-0 text-gray-400" aria-label="Unactivated" /> : null}
+                                <span className={`min-w-0 truncate text-sm font-medium ${lead.inactive ? 'text-gray-500' : 'text-gray-900'}`}>{lead.name}</span>
+                                {stageStyle && stageName ? (
+                                  <span
+                                    className="max-w-[9rem] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-medium leading-4"
+                                    style={{ backgroundColor: stageStyle.backgroundColor, color: stageStyle.color }}
+                                    title={stageName}
+                                  >
+                                    {stageName}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <span className="truncate font-mono text-xs text-gray-500">{lead.number}</span>
+                            </Link>
+                          );
+                        })}
                         {selected.connectedContacts.length > 0 && (
                           <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
                             Contacts
@@ -1043,6 +1202,9 @@ const WhatsAppCoexistencePage: React.FC = () => {
               const speaker = mine
                 ? (line?.employeeName || message.sender_name || 'You')
                 : (selected?.title || message.sender_name || 'Unknown');
+              const mediaSrc = whatsAppMediaSrc(message);
+              const preview = preserveWhatsAppLineBreaks(chatMessagePreview(message));
+              const unnamedSpeaker = Boolean(selected && titleIsPhoneNumber(selected.title, selected.detail));
               return (
                 <React.Fragment key={message.id}>
                   {showDate && (
@@ -1055,7 +1217,8 @@ const WhatsAppCoexistencePage: React.FC = () => {
                   <div className={`flex w-full min-w-0 items-end gap-4 ${mine ? 'justify-end' : 'justify-start'}`}>
                     {!mine && (
                       <WhatsAppAvatar
-                        name={speaker}
+                        name={unnamedSpeaker ? '' : speaker}
+                        icon={unnamedSpeaker ? unnamedNumberIcon('sm') : undefined}
                         colorSeed={String(selected?.contactId || speaker)}
                         size="sm"
                       />
@@ -1072,15 +1235,69 @@ const WhatsAppCoexistencePage: React.FC = () => {
                         }`}
                         style={mine ? { background: WHATSAPP_OUTGOING_MESSAGE_GRADIENT } : undefined}
                       >
-                        <p
-                          className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-[17px] leading-snug`}
-                          dir={whatsAppComposerDir(message.message || '')}
-                          style={{ color: mine ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined }}
-                        >
-                          {message.message || message.message_type || ''}
-                        </p>
+                        {message.message_type === 'image' && mediaSrc ? (
+                          <button
+                            type="button"
+                            className="block w-full cursor-pointer"
+                            onClick={() => openChatMedia(message)}
+                          >
+                            <img
+                              src={mediaSrc}
+                              alt={message.caption || 'Photo'}
+                              className="max-h-80 w-full rounded-lg object-cover"
+                            />
+                          </button>
+                        ) : null}
+                        {(message.message_type === 'audio' || message.voice_note) && mediaSrc ? (
+                          <div className="min-w-[240px]">
+                            <VoiceMessagePlayer
+                              messageId={message.id}
+                              audioUrl={mediaSrc}
+                              variant={mine ? 'outgoing' : 'incoming'}
+                            />
+                          </div>
+                        ) : null}
+                        {message.message_type === 'video' && mediaSrc ? (
+                          <button
+                            type="button"
+                            className="block w-full cursor-pointer"
+                            onClick={() => openChatMedia(message)}
+                          >
+                            <video src={mediaSrc} muted playsInline preload="metadata" className="max-h-80 w-full rounded-lg" />
+                          </button>
+                        ) : null}
+                        {message.message_type === 'document' && mediaSrc ? (
+                          <button
+                            type="button"
+                            className="text-[15px] font-medium underline"
+                            style={{ color: mine ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined }}
+                            onClick={() => openChatMedia(message)}
+                          >
+                            {message.media_filename || 'Document'}
+                          </button>
+                        ) : null}
+                        {!(
+                          (message.message_type === 'image' && mediaSrc)
+                          || ((message.message_type === 'audio' || message.voice_note) && mediaSrc)
+                          || (message.message_type === 'video' && mediaSrc)
+                          || (message.message_type === 'document' && mediaSrc)
+                        ) || (message.message_type === 'image' && message.caption) ? (
+                          <p
+                            className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-[17px] leading-snug`}
+                            dir={whatsAppComposerDir(message.caption || preview)}
+                            style={{ color: mine ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined }}
+                          >
+                            {message.message_type === 'image' && mediaSrc ? (message.caption || '') : preview}
+                          </p>
+                        ) : null}
                         <div className={WHATSAPP_CHAT_BUBBLE_META_CLASS}>
-                          <span>{formatBubbleTime(message.sent_at)}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium leading-none ${
+                              mine ? 'bg-black/10 text-gray-800' : 'bg-white text-gray-600 shadow-sm'
+                            }`}
+                          >
+                            {formatBubbleTime(message.sent_at)}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -1099,6 +1316,12 @@ const WhatsAppCoexistencePage: React.FC = () => {
           </div>
         </div>
       </div>
+      <DocumentViewerModal
+        isOpen={mediaViewer != null}
+        onClose={() => setMediaViewer(null)}
+        documents={mediaViewer?.docs || []}
+        initialIndex={mediaViewer?.index || 0}
+      />
     </div>
   );
 };
