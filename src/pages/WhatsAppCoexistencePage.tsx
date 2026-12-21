@@ -292,7 +292,12 @@ function pageRedirectUri() {
   return `${window.location.origin}${window.location.pathname}`;
 }
 
-function openFacebookOnHttp(appId: string, configId: string) {
+function isSafariBrowser() {
+  const ua = navigator.userAgent || '';
+  return /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|Firefox|FxiOS/i.test(ua);
+}
+
+function openFacebookRedirect(appId: string, configId: string) {
   const url = new URL('https://www.facebook.com/v21.0/dialog/oauth');
   url.searchParams.set('client_id', appId);
   url.searchParams.set('config_id', configId);
@@ -460,6 +465,11 @@ const WhatsAppCoexistencePage: React.FC = () => {
     void load();
   }, [isAdmin, load]);
 
+  useEffect(() => {
+    if (!isAdmin || !META_APP_ID || isSafariBrowser()) return;
+    void loadFacebookSdk(META_APP_ID).catch(() => undefined);
+  }, [isAdmin]);
+
   const threads = useMemo(() => {
     const map = new Map<string, ChatRow[]>();
     for (const row of rows) {
@@ -542,11 +552,19 @@ const WhatsAppCoexistencePage: React.FC = () => {
 
   const finishConnect = useCallback(async (code: string, signup: SignupInfo, redirectUri = '') => {
     setConnecting(true);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 90000);
     try {
       const headers = await authHeader();
+      if (!headers.Authorization) {
+        try { sessionStorage.setItem('wa_oauth_code', code); } catch { /* ignore */ }
+        returnHandled.current = false;
+        throw new Error('Sign in again, then finish the WhatsApp connection.');
+      }
       const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/connect'), {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           code,
           phoneNumberId: signup.phone_number_id || '',
@@ -556,6 +574,12 @@ const WhatsAppCoexistencePage: React.FC = () => {
         }),
       });
       const body = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        try { sessionStorage.setItem('wa_oauth_code', code); } catch { /* ignore */ }
+        returnHandled.current = false;
+      } else {
+        try { sessionStorage.removeItem('wa_oauth_code'); } catch { /* ignore */ }
+      }
       if (!response.ok) {
         const message = body.error || 'Could not connect this number.';
         setNotice(message);
@@ -570,10 +594,14 @@ const WhatsAppCoexistencePage: React.FC = () => {
       setNotice('');
       await load();
     } catch (err: any) {
-      const message = err?.message || 'Could not connect this number.';
+      const message = err?.name === 'AbortError'
+        ? 'The CRM took too long to save this WhatsApp connection. Reload the page and use Finish connection if it appears.'
+        : (err?.message || 'Could not connect this number.');
       setNotice(message);
       toast.error(message);
+      await load();
     } finally {
+      window.clearTimeout(timer);
       setConnecting(false);
     }
   }, [load]);
@@ -608,35 +636,43 @@ const WhatsAppCoexistencePage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (returnHandled.current) return;
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
     const facebookError = params.get('error_description') || params.get('error');
-    if (!code && !facebookError) return;
-    returnHandled.current = true;
-    window.history.replaceState({}, '', window.location.pathname);
+    if (code) {
+      try { sessionStorage.setItem('wa_oauth_code', code); } catch { /* ignore */ }
+    }
     if (facebookError) {
       toast.error(facebookError);
-      return;
     }
-    if (code) {
-      let saved: SignupInfo = {};
-      try {
-        saved = JSON.parse(sessionStorage.getItem('wa_signup_info') || '{}') as SignupInfo;
-      } catch {
-        saved = {};
-      }
-      void finishConnect(code, saved, pageRedirectUri());
+    if (code || facebookError) {
+      window.history.replaceState({}, '', window.location.pathname);
     }
-  }, [finishConnect]);
+  }, []);
 
-  const connect = async () => {
+  useEffect(() => {
+    if (!sessionCheckComplete || authLoading || !isAdmin) return;
+    if (returnHandled.current) return;
+    let code = '';
+    try { code = sessionStorage.getItem('wa_oauth_code') || ''; } catch { code = ''; }
+    if (!code) return;
+    returnHandled.current = true;
+    let saved: SignupInfo = {};
+    try {
+      saved = JSON.parse(sessionStorage.getItem('wa_signup_info') || '{}') as SignupInfo;
+    } catch {
+      saved = {};
+    }
+    void finishConnect(code, saved, pageRedirectUri());
+  }, [authLoading, finishConnect, isAdmin, sessionCheckComplete]);
+
+  const connect = () => {
     if (!META_APP_ID || !META_CONFIG_ID) {
       toast.error('Set VITE_META_APP_ID and VITE_META_WHATSAPP_CONFIG_ID, then reload.');
       return;
     }
-    if (window.location.protocol !== 'https:') {
-      openFacebookOnHttp(META_APP_ID, META_CONFIG_ID);
+    if (window.location.protocol !== 'https:' || isSafariBrowser() || !window.FB) {
+      openFacebookRedirect(META_APP_ID, META_CONFIG_ID);
       return;
     }
     setConnecting(true);
@@ -645,43 +681,48 @@ const WhatsAppCoexistencePage: React.FC = () => {
       readSignupPayload(event, signup);
     };
     window.addEventListener('message', onMessage);
-    try {
-      await loadFacebookSdk(META_APP_ID);
-      const code = await new Promise<string>((resolve, reject) => {
-        window.FB.login((response: any) => {
-          const next = response?.authResponse?.code;
-          if (next) resolve(next);
-          else reject(new Error('The WhatsApp connection window was closed.'));
-        }, {
-          config_id: META_CONFIG_ID,
-          response_type: 'code',
-          override_default_response_type: true,
-          extras: {
-            featureType: 'whatsapp_business_app_onboarding',
-            sessionInfoVersion: '3',
-          },
-        });
-      });
-      for (let attempt = 0; attempt < 60 && !signup.waba_id; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 250));
-      }
-      try {
-        sessionStorage.setItem('wa_signup_info', JSON.stringify(signup));
-      } catch {
-        /* ignore */
-      }
-      if (signup.cancelled && !signup.waba_id && !signup.phone_number_id) {
-        toast.error('The WhatsApp connection was cancelled.');
-        setConnecting(false);
-        return;
-      }
-      await finishConnect(code, signup);
-    } catch (err: any) {
-      toast.error(err?.message || 'Could not open the WhatsApp connection window.');
-      setConnecting(false);
-    } finally {
+    const timeout = window.setTimeout(() => {
       window.removeEventListener('message', onMessage);
-    }
+      setConnecting(false);
+      toast.error('The WhatsApp connection window did not return a code. Click Connect and finish the Meta window again.');
+    }, 180000);
+    window.FB.login((response: any) => {
+      window.clearTimeout(timeout);
+      const code = response?.authResponse?.code;
+      void (async () => {
+        try {
+          if (!code) {
+            toast.error('The WhatsApp connection window was closed.');
+            setConnecting(false);
+            return;
+          }
+          for (let attempt = 0; attempt < 60 && !signup.waba_id; attempt += 1) {
+            await new Promise((resolve) => window.setTimeout(resolve, 250));
+          }
+          try {
+            sessionStorage.setItem('wa_signup_info', JSON.stringify(signup));
+          } catch {
+            /* ignore */
+          }
+          if (signup.cancelled && !signup.waba_id && !signup.phone_number_id) {
+            toast.error('The WhatsApp connection was cancelled.');
+            setConnecting(false);
+            return;
+          }
+          await finishConnect(code, signup);
+        } finally {
+          window.removeEventListener('message', onMessage);
+        }
+      })();
+    }, {
+      config_id: META_CONFIG_ID,
+      response_type: 'code',
+      override_default_response_type: true,
+      extras: {
+        featureType: 'whatsapp_business_app_onboarding',
+        sessionInfoVersion: '3',
+      },
+    });
   };
 
   if (!sessionCheckComplete || authLoading || !isAdmin || (loading && numbers.length === 0)) {
