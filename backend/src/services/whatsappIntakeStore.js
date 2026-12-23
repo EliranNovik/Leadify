@@ -91,6 +91,18 @@ async function getActiveSession(conversationId) {
   return data;
 }
 
+async function getLatestSession(conversationId) {
+  const { data, error } = await supabase
+    .from('whatsapp_intake_sessions')
+    .select('*')
+    .eq('conversation_id', conversationId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
 async function createSession(conversation, extras = {}) {
   const { data, error } = await supabase
     .from('whatsapp_intake_sessions')
@@ -257,7 +269,7 @@ async function loadConversationMessages(phone) {
   const variants = collectWhatsAppPhoneVariants([phone]);
   const { data, error } = await supabase
     .from('whatsapp_messages')
-    .select('id, whatsapp_message_id, direction, message, caption, sent_at, phone_number, sender_name, business_phone_number_id, lead_id, legacy_id, contact_id, is_read, profile_picture_url')
+    .select('id, whatsapp_message_id, direction, message, caption, sent_at, phone_number, sender_name, business_phone_number_id, lead_id, legacy_id, contact_id, is_read, profile_picture_url, message_type, media_url, media_id, media_filename, media_mime_type, media_size, voice_note, transcript')
     .in('phone_number', variants.length ? variants : [canonicalWhatsAppPhone(phone)])
     .order('sent_at', { ascending: false })
     .limit(400);
@@ -319,6 +331,7 @@ module.exports = {
   saveConfig,
   getOrCreateConversation,
   getActiveSession,
+  getLatestSession,
   createSession,
   updateSession,
   attachLeadToConversation,

@@ -57,7 +57,7 @@ async function transcribeAudio({ audioBase64, mimeType, language, prompt } = {})
       contentType: mimeType || 'audio/webm',
     });
     form.append('model', model);
-    form.append('response_format', 'json');
+    form.append('response_format', model === 'whisper-1' ? 'verbose_json' : 'json');
     if (model === 'whisper-1') {
       form.append('temperature', '0');
     }
@@ -96,7 +96,13 @@ async function transcribeAudio({ audioBase64, mimeType, language, prompt } = {})
   if (!transcript || isHallucinatedTranscript(transcript)) {
     throw new Error('No speech detected in the recording');
   }
-  return { transcript };
+  const rawLanguage = String(response.data?.language || language || '').trim().toLowerCase();
+  const detected = rawLanguage.startsWith('he') || rawLanguage === 'iw'
+    ? 'he'
+    : rawLanguage.startsWith('en')
+      ? 'en'
+      : null;
+  return { transcript, language: detected };
 }
 
 module.exports = {

@@ -19,7 +19,7 @@ async function tick() {
     const config = await store.loadConfig();
     const queued = await enqueueLatestTestInbound(config);
     if (queued) requestTickSoon(Math.min(Math.max(Number(config.debounce_ms || 1200), 400), 1200));
-    const job = await store.claimNextJob(WORKER_ID, Number(config.job_lease_seconds || 60));
+    const job = await store.claimNextJob(WORKER_ID, Math.max(Number(config.job_lease_seconds || 60), 180));
     if (job) await processClaimedJob(job);
   } catch (error) {
     const message = error.message || String(error);

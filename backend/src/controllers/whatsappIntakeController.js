@@ -1,10 +1,16 @@
 const supabase = require('../config/supabase');
 const store = require('../services/whatsappIntakeStore');
 const { callIntakeModel, extractJson } = require('../services/whatsappIntakeWorker');
-const { sendIntakeText } = require('../services/whatsappIntakeSend');
+const { sendIntakeText, sendIntakeTemplate, loadActiveTemplates } = require('../services/whatsappIntakeSend');
 const { validateStructuredOutput } = require('../lib/whatsappIntakeValidate');
 const { canonicalWhatsAppPhone } = require('../lib/whatsappPhone');
 const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
+const {
+  shouldSendPartnerReferral,
+  shouldDeclineOfficeCategory,
+  pickPartnerReferralTemplate,
+  officeDeclineReply,
+} = require('../lib/whatsappIntakePartnerReferral');
 const {
   authorizedTestPhones,
   datasetForPhone,
@@ -13,6 +19,7 @@ const {
   serializeTestPhones,
 } = require('../lib/whatsappIntakeTestMode');
 const { DEFAULT_SYSTEM_PROMPT } = require('../lib/whatsappIntakeDefaults');
+const { enrichIntakeActivity } = require('../lib/whatsappIntakeActivity');
 
 function publicRuntime(config) {
   const testPhones = authorizedTestPhones(config);
@@ -127,13 +134,17 @@ exports.getAdminConfig = async (req, res) => {
       .select('*')
       .eq('status', 'failed')
       .order('updated_at', { ascending: false })
-      .limit(50);
+      .limit(80);
     const { data: audit } = await supabase
       .from('whatsapp_intake_audit')
       .select('*')
       .order('created_at', { ascending: false })
-      .limit(80);
+      .limit(300);
     const testPhones = authorizedTestPhones({ ...config, test_mode_enabled: true });
+    const activity = await enrichIntakeActivity(supabase, {
+      failedJobs: failedJobs || [],
+      audit: audit || [],
+    });
     res.json({
       success: true,
       config: {
@@ -144,8 +155,8 @@ exports.getAdminConfig = async (req, res) => {
       },
       categories,
       categoryConfig,
-      failedJobs: failedJobs || [],
-      audit: audit || [],
+      failedJobs: activity.failedJobs,
+      audit: activity.audit,
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -193,13 +204,53 @@ exports.saveCategoryConfig = async (req, res) => {
     if (!categories.some((row) => Number(row.id) === categoryId)) {
       return res.status(400).json({ success: false, error: 'Unknown category' });
     }
+    const { data: existing } = await supabase
+      .from('whatsapp_intake_category_config')
+      .select('*')
+      .eq('category_id', categoryId)
+      .maybeSingle();
+    const partnerReferral = req.body.partner_referral !== undefined
+      ? Boolean(req.body.partner_referral)
+      : Boolean(existing?.partner_referral);
+    const incomingIds = Array.isArray(req.body.partner_referral_template_ids)
+      ? req.body.partner_referral_template_ids
+      : null;
+    const templateIds = [];
+    const seenTemplateIds = new Set();
+    const pushTemplateId = (value) => {
+      const id = Number(value);
+      if (!Number.isFinite(id) || id <= 0 || seenTemplateIds.has(id)) return;
+      seenTemplateIds.add(id);
+      templateIds.push(id);
+    };
+    if (incomingIds) {
+      incomingIds.forEach(pushTemplateId);
+    } else {
+      (Array.isArray(existing?.partner_referral_template_ids) ? existing.partner_referral_template_ids : []).forEach(pushTemplateId);
+      pushTemplateId(req.body.partner_referral_template_id !== undefined
+        ? req.body.partner_referral_template_id
+        : existing?.partner_referral_template_id);
+    }
+    if (partnerReferral && templateIds.length > 0) {
+      const { data: templates } = await supabase
+        .from('whatsapp_templates_v2')
+        .select('id, active')
+        .in('id', templateIds);
+      const activeIds = new Set((templates || []).filter((row) => row.active !== false).map((row) => Number(row.id)));
+      if (templateIds.some((id) => !activeIds.has(id))) {
+        return res.status(400).json({ success: false, error: 'Choose active WhatsApp templates' });
+      }
+    }
     const row = {
       category_id: categoryId,
-      description: req.body.description || null,
-      relevant_questions: req.body.relevant_questions || [],
-      required_information: req.body.required_information || [],
-      exclusions: req.body.exclusions || [],
-      escalation_conditions: req.body.escalation_conditions || [],
+      description: req.body.description !== undefined ? (req.body.description || null) : (existing?.description || null),
+      relevant_questions: req.body.relevant_questions || existing?.relevant_questions || [],
+      required_information: req.body.required_information || existing?.required_information || [],
+      exclusions: req.body.exclusions || existing?.exclusions || [],
+      escalation_conditions: req.body.escalation_conditions || existing?.escalation_conditions || [],
+      partner_referral: partnerReferral,
+      partner_referral_template_id: partnerReferral ? templateIds[0] : null,
+      partner_referral_template_ids: partnerReferral ? templateIds : [],
       updated_at: new Date().toISOString(),
       updated_by: req.adminUserRow?.id || null,
     };
@@ -275,15 +326,27 @@ exports.approveSuggestion = async (req, res) => {
     const edited = typeof req.body.reply === 'string' ? req.body.reply.trim() : '';
     const reply = edited || bundle.suggestion.reply_text;
     const sendKind = edited && edited !== bundle.suggestion.reply_text ? 'copilot_edit' : 'copilot_approve';
-    const result = await sendIntakeText({
-      conversation: bundle.conversation,
-      session: bundle.session,
-      suggestion: bundle.suggestion,
-      phone: bundle.conversation.canonical_phone,
-      reply,
-      sendKind,
-      config: { ...config, enabled: true },
-    });
+    const partnerTemplateId = Number(bundle.suggestion.structured_output?.partnerReferralTemplateId);
+    const sendPartnerTemplate = Number.isFinite(partnerTemplateId) && partnerTemplateId > 0 && sendKind === 'copilot_approve';
+    const result = sendPartnerTemplate
+      ? await sendIntakeTemplate({
+        conversation: bundle.conversation,
+        session: bundle.session,
+        suggestion: bundle.suggestion,
+        phone: bundle.conversation.canonical_phone,
+        templateId: partnerTemplateId,
+        sendKind,
+        config: { ...config, enabled: true },
+      })
+      : await sendIntakeText({
+        conversation: bundle.conversation,
+        session: bundle.session,
+        suggestion: bundle.suggestion,
+        phone: bundle.conversation.canonical_phone,
+        reply,
+        sendKind,
+        config: { ...config, enabled: true },
+      });
     if (!result.ok) {
       return res.status(400).json({ success: false, error: result.error, deliveryState: result.deliveryState });
     }
@@ -297,18 +360,32 @@ exports.approveSuggestion = async (req, res) => {
   }
 };
 
+function playgroundSession(raw) {
+  const session = raw && typeof raw === 'object' ? raw : {};
+  return {
+    lifecycle: session.lifecycle || 'identifying',
+    classification_status: session.classification_status || 'identifying',
+    category_id: session.category_id || null,
+    category_override_id: session.category_override_id || null,
+    inquiry_summary: session.inquiry_summary || null,
+    confirmed_facts: Array.isArray(session.confirmed_facts) ? session.confirmed_facts : [],
+    missing_information: Array.isArray(session.missing_information) ? session.missing_information : [],
+    language: session.language || null,
+    client_name: session.client_name || null,
+    desired_outcome: session.desired_outcome || null,
+    jurisdiction: session.jurisdiction || null,
+    partner_referral_sent_at: session.partner_referral_sent_at || null,
+  };
+}
+
 exports.playground = async (req, res) => {
   try {
     const config = await store.loadConfig();
     const categories = await store.loadActiveCategories();
     const categoryConfig = await store.loadCategoryConfig();
-    const messages = Array.isArray(req.body.messages) ? req.body.messages : [];
-    const session = {
-      lifecycle: 'identifying',
-      classification_status: 'identifying',
-      confirmed_facts: [],
-      missing_information: [],
-    };
+    const incoming = Array.isArray(req.body.messages) ? req.body.messages : [];
+    const session = playgroundSession(req.body.session);
+    const messages = await require('../services/whatsappIntakeMediaService').prepareIntakeMediaMessages(incoming, { model: config.model });
     const raw = await callIntakeModel({ config, categories, categoryConfig, messages, session });
     const questionState = intakeQuestionState(messages, session);
     const validated = validateStructuredOutput(raw, {
@@ -320,10 +397,67 @@ exports.playground = async (req, res) => {
       remainingQuestions: questionState.remainingQuestions,
       language: questionState.language,
     });
+    if (!validated.ok) {
+      return res.json({
+        success: false,
+        output: raw,
+        reply: null,
+        session,
+        error: validated.error,
+        sentWhatsApp: false,
+      });
+    }
+
+    const output = validated.value;
+    const categoryId = session.category_override_id || output.classification.categoryId;
+    const nextSession = {
+      ...session,
+      lifecycle: output.intakeStatus,
+      classification_status: output.classification.status,
+      category_id: categoryId,
+      inquiry_summary: output.intake.summary || session.inquiry_summary,
+      confirmed_facts: output.intake.confirmedFacts,
+      missing_information: output.intake.missingInformation,
+      language: output.intake.language || session.language,
+      client_name: output.intake.clientName || session.client_name,
+      desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
+      jurisdiction: output.intake.jurisdiction || session.jurisdiction,
+    };
+    const referralDecision = {
+      session: nextSession,
+      classification: {
+        status: nextSession.classification_status,
+        categoryId: nextSession.category_id,
+        confidence: output.classification.confidence,
+      },
+      overrideId: session.category_override_id,
+      categoryId,
+      categoryConfig,
+    };
+
+    let reply = output.reply;
+    if (shouldDeclineOfficeCategory(referralDecision)) {
+      reply = reply && /lawyer|עורך דין|פנייה אחרת|another inquiry|other inquiry/i.test(reply)
+        ? reply
+        : officeDeclineReply(nextSession.language || output.intake.language);
+    } else {
+      const partnerReferral = shouldSendPartnerReferral(referralDecision);
+      if (partnerReferral) {
+        const templates = await loadActiveTemplates(partnerReferral.templateIds);
+        const chosen = pickPartnerReferralTemplate(templates, nextSession.language || output.intake.language);
+        if (chosen?.content || chosen?.name) {
+          reply = chosen.content || chosen.name;
+          nextSession.partner_referral_sent_at = new Date().toISOString();
+        }
+      }
+    }
+
     res.json({
-      success: validated.ok,
-      output: validated.ok ? validated.value : raw,
-      error: validated.ok ? null : validated.error,
+      success: true,
+      output: { ...output, reply },
+      reply,
+      session: nextSession,
+      error: null,
       sentWhatsApp: false,
     });
   } catch (error) {

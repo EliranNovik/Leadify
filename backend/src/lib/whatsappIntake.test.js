@@ -11,6 +11,35 @@ const { evaluateIntakeEligibility, shouldShowOnWhatsAppLeads } = require('./what
 const { replyHash } = require('../services/whatsappIntakeSend');
 const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, formatIntakeWhatsAppReply, countIntakeQuestionsAsked, intakeQuestionState } = require('./whatsappIntakeFormat');
 const { selectCurrentIntakeMessages } = require('./whatsappIntakeHistory');
+const {
+  shouldSendPartnerReferral,
+  shouldDeclineOfficeCategory,
+  categoryConfirmedForReferral,
+  pickPartnerReferralTemplate,
+  officeDeclineReply,
+} = require('./whatsappIntakePartnerReferral');
+const {
+  inboundWhatsAppMessageId,
+  shouldShowIntakeTyping,
+  typingIndicatorPayload,
+  startIntakeTyping,
+} = require('./whatsappIntakeTyping');
+const {
+  pickDisplayName,
+  friendlyIntakeError,
+  friendlyAuditAction,
+  uniqueByClient,
+} = require('./whatsappIntakeActivity');
+const {
+  linkFromMessageRows,
+  phoneDigitsMatch,
+} = require('./whatsappIntakeCrmLink');
+const {
+  detectTextLanguage,
+  intakeMessageText,
+  extractDocxText,
+} = require('./whatsappIntakeMedia');
+const { conversationLanguage } = require('./whatsappIntakeFormat');
 
 describe('whatsapp intake lifecycle', () => {
   it('permits only the actions defined for each state', () => {
@@ -209,5 +238,230 @@ describe('whatsapp intake send and takeover guards', () => {
   it('keeps a newer inbound from remaining eligible for a stale human-owned session send', () => {
     assert.equal(canSendAutomatedReply('paused'), false);
     assert.equal(canSendAutomatedReply('opted_out'), false);
+  });
+});
+
+describe('whatsapp intake partner referral', () => {
+  const categoryConfig = [{ category_id: 12, partner_referral: true, partner_referral_template_ids: [88, 89] }];
+
+  it('waits until the category is confirmed', () => {
+    assert.equal(categoryConfirmedForReferral({
+      session: {},
+      classification: { status: 'identifying', categoryId: 12, confidence: 0.9 },
+    }), false);
+    assert.equal(shouldSendPartnerReferral({
+      session: {},
+      classification: { status: 'matched', categoryId: 12, confidence: 0.4 },
+      categoryId: 12,
+      categoryConfig,
+    }), null);
+  });
+
+  it('sends only after a confident match or a staff override', () => {
+    assert.deepEqual(shouldSendPartnerReferral({
+      session: { inquiry_summary: 'Needs a partner service' },
+      classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+      categoryId: 12,
+      categoryConfig,
+    }), { categoryId: 12, templateIds: [88, 89], templateId: 88 });
+    assert.deepEqual(shouldSendPartnerReferral({
+      session: {},
+      classification: { status: 'identifying', categoryId: null, confidence: 0.2 },
+      overrideId: 12,
+      categoryId: 12,
+      categoryConfig,
+    }), { categoryId: 12, templateIds: [88, 89], templateId: 88 });
+    assert.equal(shouldSendPartnerReferral({
+      session: { partner_referral_sent_at: '2026-12-23T00:00:00.000Z' },
+      classification: { status: 'matched', categoryId: 12, confidence: 0.95 },
+      categoryId: 12,
+      categoryConfig,
+    }), null);
+  });
+
+  it('declines the category when partner referral is on and no template is connected', () => {
+    const declinedConfig = [{ category_id: 12, partner_referral: true, partner_referral_template_ids: [] }];
+    assert.equal(shouldDeclineOfficeCategory({
+      session: { inquiry_summary: 'Needs this service' },
+      classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+      categoryId: 12,
+      categoryConfig: declinedConfig,
+    }), true);
+    assert.equal(shouldSendPartnerReferral({
+      session: { inquiry_summary: 'Needs this service' },
+      classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+      categoryId: 12,
+      categoryConfig: declinedConfig,
+    }), null);
+    assert.match(officeDeclineReply('he'), /עורך דין/);
+    assert.match(officeDeclineReply('en'), /need a lawyer/);
+  });
+
+  it('picks the client language and falls back to English', () => {
+    const templates = [
+      { id: 1, name: 'referral_bulgaria', language: 'he', active: true },
+      { id: 2, name: 'referral_bulgaria', language: 'en', active: true },
+    ];
+    assert.equal(pickPartnerReferralTemplate(templates, 'he')?.id, 1);
+    assert.equal(pickPartnerReferralTemplate(templates, 'en_US')?.id, 2);
+    assert.equal(pickPartnerReferralTemplate(templates, 'fr')?.id, 2);
+  });
+});
+
+describe('whatsapp intake typing indicator', () => {
+  it('shows typing only for autopilot replies that can actually be sent', () => {
+    const messageId = 'wamid.HBgLMTY1MDM4Nzk0MzkVAgARGBI1';
+    assert.equal(shouldShowIntakeTyping({
+      mode: 'autopilot',
+      lifecycle: 'collecting',
+      messageId,
+    }), true);
+    assert.equal(shouldShowIntakeTyping({
+      mode: 'copilot',
+      lifecycle: 'collecting',
+      messageId,
+    }), false);
+    assert.equal(shouldShowIntakeTyping({
+      mode: 'autopilot',
+      lifecycle: 'human_owned',
+      messageId,
+    }), false);
+    assert.equal(shouldShowIntakeTyping({
+      mode: 'autopilot',
+      lifecycle: 'collecting',
+      automationPaused: true,
+      messageId,
+    }), false);
+    assert.equal(shouldShowIntakeTyping({
+      mode: 'autopilot',
+      lifecycle: 'collecting',
+      messageId: 'local-id',
+    }), false);
+  });
+
+  it('builds the official read-plus-typing payload from the inbound WhatsApp id', () => {
+    assert.equal(inboundWhatsAppMessageId(' wamid.ABC123 '), 'wamid.ABC123');
+    assert.deepEqual(typingIndicatorPayload('wamid.ABC123'), {
+      messaging_product: 'whatsapp',
+      status: 'read',
+      message_id: 'wamid.ABC123',
+      typing_indicator: { type: 'text' },
+    });
+    assert.equal(typingIndicatorPayload(''), null);
+  });
+
+  it('waits for the typing request to finish before the reply is sent', async () => {
+    let released = false;
+    const typing = startIntakeTyping(() => new Promise((resolve) => {
+      setTimeout(() => {
+        released = true;
+        resolve({ ok: true });
+      }, 20);
+    }));
+    await typing.stop();
+    assert.equal(released, true);
+    await typing.stop();
+  });
+});
+
+describe('whatsapp intake media', () => {
+  it('reads a voice transcript and its language instead of the placeholder label', () => {
+    const hebrew = intakeMessageText({
+      direction: 'in',
+      message_type: 'audio',
+      voice_note: true,
+      message: 'Voice message',
+      transcript: 'שלום, אני צריך עזרה באזרחות',
+      detectedLanguage: 'he',
+    });
+    assert.match(hebrew, /Voice message transcript \(Hebrew\)/);
+    assert.match(hebrew, /אזרחות/);
+    assert.equal(/Voice message$/.test(hebrew), false);
+    assert.equal(detectTextLanguage('I need help with citizenship'), 'en');
+    assert.equal(conversationLanguage([
+      { direction: 'in', message_type: 'audio', voice_note: true, message: 'Voice message', detectedLanguage: 'he' },
+    ], {}), 'he');
+  });
+
+  it('includes an image or document reading in the intake text', () => {
+    const image = intakeMessageText({
+      direction: 'in',
+      message_type: 'image',
+      caption: 'My passport',
+      mediaAnalysis: 'Passport page. Name: Example. Issued 2020.',
+    });
+    assert.match(image, /Image reading/);
+    assert.match(image, /My passport/);
+    const document = intakeMessageText({
+      direction: 'in',
+      message_type: 'document',
+      media_filename: 'contract.pdf',
+      mediaAnalysis: 'Contract dated 1 March.',
+    });
+    assert.match(document, /Document reading \(contract.pdf\)/);
+  });
+
+  it('reads text from a docx attachment', async () => {
+    const JSZip = require('jszip');
+    const zip = new JSZip();
+    zip.file('word/document.xml', '<w:document><w:body><w:p><w:r><w:t>Citizenship request</w:t></w:r></w:p></w:body></w:document>');
+    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+    assert.equal(await extractDocxText(buffer), 'Citizenship request');
+  });
+});
+
+describe('whatsapp intake activity', () => {
+  it('prefers the client name, then the WhatsApp profile name, then the phone', () => {
+    assert.equal(pickDisplayName({
+      clientName: 'Dana Levi',
+      senderName: 'Dana',
+      phone: '972501112233',
+    }), 'Dana Levi');
+    assert.equal(pickDisplayName({
+      clientName: '',
+      senderName: 'Dana',
+      phone: '972501112233',
+    }), 'Dana');
+    assert.equal(pickDisplayName({
+      clientName: '',
+      senderName: '972501112233',
+      phone: '972501112233',
+    }), '+972501112233');
+  });
+
+  it('turns raw job errors and audit actions into admin-readable text', () => {
+    assert.equal(friendlyIntakeError('reply is required'), 'The AI answer had no WhatsApp text to send. The worker retried, then stopped.');
+    assert.equal(friendlyIntakeError('Model did not return JSON'), 'The AI did not return a usable structured reply. The worker retried, then stopped.');
+    assert.equal(
+      friendlyAuditAction('model_turn', { classification: 'matched', lifecycle: 'collecting' }),
+      'Assistant processed the inquiry · matched · collecting',
+    );
+  });
+
+  it('treats a linked WhatsApp row as an existing CRM case even when insert returns no lead id', () => {
+    const insertReturn = { id: 26457, template_id: null, whatsapp_message_id: 'wamid.ABC' };
+    assert.equal(linkFromMessageRows([insertReturn]).linked, false);
+    const savedRow = { ...insertReturn, lead_id: 'lead-1', contact_id: 88 };
+    assert.equal(linkFromMessageRows([savedRow]).linked, true);
+    assert.equal(linkFromMessageRows([savedRow]).leadId, 'lead-1');
+  });
+
+  it('matches stored CRM phones to the canonical WhatsApp number', () => {
+    assert.equal(phoneDigitsMatch('050-111-2233', '972501112233'), true);
+    assert.equal(phoneDigitsMatch('+972 50 111 2233', '972501112233'), true);
+    assert.equal(phoneDigitsMatch('0509998888', '972501112233'), false);
+  });
+
+  it('keeps one latest row per client phone', () => {
+    const rows = uniqueByClient([
+      { id: 'new', phone: '972501112233', displayName: 'Dana' },
+      { id: 'old', phone: '+97250-111-2233', displayName: 'Dana' },
+      { id: 'other', phone: '972509998887', displayName: 'Noa' },
+    ], 'turnCount');
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].id, 'new');
+    assert.equal(rows[0].turnCount, 2);
+    assert.equal(rows[1].id, 'other');
+    assert.equal(rows[1].turnCount, 1);
   });
 });

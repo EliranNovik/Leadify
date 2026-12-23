@@ -81,7 +81,6 @@ import CallOptionsModal from './CallOptionsModal';
 import LeadTagsModal from './LeadTagsModal';
 import { fetchLeadContacts } from '../lib/contactHelpers';
 import {
-    fetchActiveLeadSourceOptions,
     getSourceDisplayFromJoin,
     leadSourceIdForDb,
     lookupSourceNameById,
@@ -137,8 +136,11 @@ import { feeAmountInCurrency } from '../lib/paymentPlanTotals';
 import {
     ensureLeadCategories,
     ensureLeadLanguages,
+    ensureLeadSources,
     getCachedCategoriesSync,
     getCachedLanguagesSync,
+    getCachedLeadSourcesSync,
+    primeLeadSourcesCache,
     resolveLeadMetaChips,
     resolveLeadSourceName,
     writeResolvedLeadMeta,
@@ -2660,7 +2662,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     // Seed from the module-level cache so source names resolve synchronously on remount/navigation
     // back, instead of flashing empty and falling through to a late `leads` DB fetch.
     const [allSources, setAllSources] = useState<Array<{ id: string; name: string }>>(
-        () => cachedLeadSources ?? [],
+        () => cachedLeadSources ?? getCachedLeadSourcesSync(),
     );
     // Bumped after a background source_id fetch writes the module cache, so the memo below recomputes.
     const [sourceFetchNonce, setSourceFetchNonce] = useState(0);
@@ -2675,19 +2677,19 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         const clientId = selectedClient?.id?.toString();
         if (!clientId) return null;
 
-        const joinName = getSourceDisplayFromJoin(selectedClient);
         const propSourceId = normalizeLeadSourceId(selectedClient?.source_id);
-
-        if (joinName) return { sourceId: propSourceId, name: joinName };
-        if (propSourceId) {
-            const name = lookupSourceNameById(propSourceId, allSources);
-            if (name) return { sourceId: propSourceId, name };
+        const catalog = allSources.length > 0 ? allSources : getCachedLeadSourcesSync();
+        const name = resolveLeadSourceName(selectedClient, catalog);
+        if (name) return { sourceId: propSourceId, name };
+        if (resolvedLeadSourceCache.has(clientId)) {
+            const cached = resolvedLeadSourceCache.get(clientId)!;
+            if (cached?.name) return cached;
         }
-        if (resolvedLeadSourceCache.has(clientId)) return resolvedLeadSourceCache.get(clientId)!;
         return propSourceId ? { sourceId: propSourceId, name: null } : null;
     }, [
         selectedClient?.id,
         selectedClient?.lead_type,
+        selectedClient?.source,
         selectedClient?.source_id,
         selectedClient?.misc_leadsource,
         allSources,
@@ -2753,12 +2755,13 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                     return;
                 }
                 if (!cachedLeadSourcesPromise) {
-                    cachedLeadSourcesPromise = fetchActiveLeadSourceOptions().then((opts) =>
+                    cachedLeadSourcesPromise = ensureLeadSources().then((opts) =>
                         opts.map((o) => ({ id: o.id, name: o.name })),
                     );
                 }
                 const rows = await cachedLeadSourcesPromise;
                 cachedLeadSources = rows;
+                primeLeadSourcesCache(rows);
                 setAllSources(rows);
             } catch (error) {
                 console.error('Error fetching sources:', error);
@@ -2781,12 +2784,13 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
 
         const joinName = getSourceDisplayFromJoin(selectedClient);
         const propSourceId = normalizeLeadSourceId(selectedClient?.source_id);
-        const syncName = resolveLeadSourceName(selectedClient, allSources);
+        const catalog = allSources.length > 0 ? allSources : getCachedLeadSourcesSync();
+        const syncName = resolveLeadSourceName(selectedClient, catalog);
 
         // Already resolvable synchronously (memo handles it) or already fetched this session → no DB call.
         if (joinName || syncName) return;
-        if (propSourceId && lookupSourceNameById(propSourceId, allSources)) return;
-        if (resolvedLeadSourceCache.has(clientId)) return;
+        if (propSourceId && lookupSourceNameById(propSourceId, catalog)) return;
+        if (resolvedLeadSourceCache.has(clientId) && resolvedLeadSourceCache.get(clientId)?.name) return;
 
         let cancelled = false;
 
@@ -2794,21 +2798,20 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
             try {
                 const { data, error } = await supabase
                     .from('leads')
-                    .select('source_id, misc_leadsource!fk_leads_source_id ( id, name )')
+                    .select('source, source_id, misc_leadsource!fk_leads_source_id ( id, name )')
                     .eq('id', selectedClient.id)
                     .maybeSingle();
                 if (error) throw error;
 
                 const sourceId = normalizeLeadSourceId(data?.source_id);
-                const name =
-                    getSourceDisplayFromJoin(data) ??
-                    (sourceId ? lookupSourceNameById(sourceId, allSources) : null);
+                const name = resolveLeadSourceName(data, catalog);
                 resolvedLeadSourceCache.set(clientId, sourceId || name ? { sourceId, name } : null);
             } catch (error) {
                 console.error('Error fetching lead source_id:', error);
                 const fallbackName =
                     joinName ??
-                    (propSourceId ? lookupSourceNameById(propSourceId, allSources) : null);
+                    resolveLeadSourceName(selectedClient, catalog) ??
+                    (propSourceId ? lookupSourceNameById(propSourceId, catalog) : null);
                 resolvedLeadSourceCache.set(
                     clientId,
                     propSourceId || fallbackName ? { sourceId: propSourceId, name: fallbackName } : null,
@@ -2824,6 +2827,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     }, [
         selectedClient?.id,
         selectedClient?.lead_type,
+        selectedClient?.source,
         selectedClient?.source_id,
         selectedClient?.misc_leadsource,
         allSources,

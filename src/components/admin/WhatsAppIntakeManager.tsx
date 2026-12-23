@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
+import { Activity, BookOpen, FlaskConical, LayoutDashboard, Save, Tags } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { buildApiUrl } from '../../lib/api';
+import { fetchWhatsAppTemplates, filterTemplates, type WhatsAppTemplate } from '../../lib/whatsappTemplates';
+import WhatsAppIntakePlayground from './WhatsAppIntakePlayground';
+import WhatsAppIntakeActivity from './WhatsAppIntakeActivity';
 
 type Config = Record<string, any>;
 type IntakeTab = 'overview' | 'instructions' | 'categories' | 'testing' | 'activity';
@@ -40,14 +44,20 @@ function categoryParentName(category: any): string {
   return String(category?.misc_maincategory?.name || 'Other').trim() || 'Other';
 }
 
+function categoryTemplateIds(row: any): number[] {
+  const ids = Array.isArray(row?.partner_referral_template_ids) ? row.partner_referral_template_ids : [];
+  const next = ids.map((id: unknown) => Number(id)).filter((id: number) => Number.isFinite(id) && id > 0);
+  const legacy = Number(row?.partner_referral_template_id);
+  if (!next.length && Number.isFinite(legacy) && legacy > 0) next.push(legacy);
+  return [...new Set(next)];
+}
+
 const WhatsAppIntakeManager: React.FC = () => {
   const [config, setConfig] = useState<Config | null>(null);
   const [categories, setCategories] = useState<any[]>([]);
   const [categoryConfig, setCategoryConfig] = useState<any[]>([]);
   const [failedJobs, setFailedJobs] = useState<any[]>([]);
   const [audit, setAudit] = useState<any[]>([]);
-  const [playgroundInput, setPlaygroundInput] = useState('Hello, I need help with immigration.');
-  const [playgroundOutput, setPlaygroundOutput] = useState('');
   const [saving, setSaving] = useState(false);
   const [testPhoneDraft, setTestPhoneDraft] = useState('');
   const [activeTab, setActiveTab] = useState<IntakeTab>('overview');
@@ -56,6 +66,11 @@ const WhatsAppIntakeManager: React.FC = () => {
   const [parentFilter, setParentFilter] = useState('all');
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null);
   const [categoryDrafts, setCategoryDrafts] = useState<Record<number, string>>({});
+  const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [serviceSearch, setServiceSearch] = useState('');
+  const [serviceMenuOpen, setServiceMenuOpen] = useState(false);
 
   const load = async () => {
     const json = await adminFetch('/api/whatsapp-intake/admin/config');
@@ -97,6 +112,9 @@ const WhatsAppIntakeManager: React.FC = () => {
 
   useEffect(() => {
     load().catch((error) => toast.error(error.message));
+    fetchWhatsAppTemplates()
+      .then((rows) => setTemplates(rows.filter((row) => String(row.active) !== 'f')))
+      .catch(() => setTemplates([]));
   }, []);
 
   useEffect(() => {
@@ -108,6 +126,21 @@ const WhatsAppIntakeManager: React.FC = () => {
   const selectedCategory = filteredCategories.find((category) => Number(category.id) === Number(selectedCategoryId))
     || categories.find((category) => Number(category.id) === Number(selectedCategoryId))
     || null;
+  const selectedCategoryConfig = categoryConfig.find((row) => Number(row.category_id) === Number(selectedCategoryId)) || null;
+  const selectedTemplateIds = categoryTemplateIds(selectedCategoryConfig);
+  const selectedTemplates = selectedTemplateIds
+    .map((id) => templates.find((row) => Number(row.id) === id))
+    .filter(Boolean) as WhatsAppTemplate[];
+  const filteredTemplates = filterTemplates(templates, templateSearch)
+    .filter((template) => !selectedTemplateIds.includes(Number(template.id)));
+  const serviceQuery = serviceSearch.trim().toLowerCase();
+  const serviceOptions = filteredCategories.filter((category) => {
+    if (!serviceQuery) return true;
+    return `${categoryParentName(category)} ${category.name}`.toLowerCase().includes(serviceQuery);
+  });
+  const selectedServiceLabel = selectedCategory
+    ? `${categoryParentName(selectedCategory)} · ${selectedCategory.name}`
+    : '';
 
   if (!config) return <div className="p-6">Loading WhatsApp Intake settings…</div>;
 
@@ -146,32 +179,35 @@ const WhatsAppIntakeManager: React.FC = () => {
     }
   };
 
-  const saveCategory = async (categoryId: number, description: string) => {
+  const saveCategory = async (
+    categoryId: number,
+    patch: {
+      description?: string;
+      partner_referral?: boolean;
+      partner_referral_template_id?: number | null;
+      partner_referral_template_ids?: number[];
+    },
+  ) => {
     try {
-      await adminFetch('/api/whatsapp-intake/admin/category-config', {
+      const current = categoryConfig.find((row) => Number(row.category_id) === Number(categoryId));
+      const templateIds = patch.partner_referral_template_ids !== undefined
+        ? patch.partner_referral_template_ids
+        : categoryTemplateIds(current);
+      const json = await adminFetch('/api/whatsapp-intake/admin/category-config', {
         method: 'POST',
-        body: JSON.stringify({ category_id: categoryId, description }),
+        body: JSON.stringify({
+          category_id: categoryId,
+          description: patch.description !== undefined ? patch.description : (current?.description || categoryDrafts[categoryId] || ''),
+          partner_referral: patch.partner_referral !== undefined ? patch.partner_referral : Boolean(current?.partner_referral),
+          partner_referral_template_ids: templateIds,
+          partner_referral_template_id: templateIds[0] || null,
+        }),
       });
       toast.success('Category intake settings saved');
       setCategoryConfig((prev) => {
         const next = prev.filter((row) => Number(row.category_id) !== Number(categoryId));
-        return [...next, { category_id: categoryId, description }];
+        return [...next, json.categoryConfig];
       });
-    } catch (error) {
-      toast.error((error as Error).message);
-    }
-  };
-
-  const runPlayground = async () => {
-    try {
-      const json = await adminFetch('/api/whatsapp-intake/admin/playground', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [{ id: 1, direction: 'in', message: playgroundInput }],
-        }),
-      });
-      setPlaygroundOutput(JSON.stringify(json.output, null, 2));
-      if (json.sentWhatsApp) toast.error('Playground must never send WhatsApp');
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -182,12 +218,12 @@ const WhatsAppIntakeManager: React.FC = () => {
     ? MODEL_OPTIONS
     : [...MODEL_OPTIONS, { value: String(config.model || ''), label: String(config.model || 'Custom model') }];
 
-  const tabs: Array<{ id: IntakeTab; label: string }> = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'instructions', label: 'Instructions' },
-    { id: 'categories', label: 'Categories' },
-    { id: 'testing', label: 'Testing' },
-    { id: 'activity', label: 'Activity' },
+  const tabs: Array<{ id: IntakeTab; label: string; icon: typeof LayoutDashboard }> = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'instructions', label: 'Instructions', icon: BookOpen },
+    { id: 'categories', label: 'Categories', icon: Tags },
+    { id: 'testing', label: 'Testing', icon: FlaskConical },
+    { id: 'activity', label: 'Activity', icon: Activity },
   ];
 
   return (
@@ -197,31 +233,61 @@ const WhatsAppIntakeManager: React.FC = () => {
           <h2 className="text-2xl font-bold">WhatsApp Intake Specialist</h2>
           <p className="text-sm text-gray-500">RMQ AI worker for prospective-client WhatsApp intake.</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className={`badge ${config.enabled ? 'badge-success' : 'badge-ghost'}`}>
+        <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-base-200 bg-base-200/80 p-1.5 shadow-inner">
+          <span className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold ${
+            config.enabled ? 'bg-emerald-500 text-white shadow-sm' : 'bg-base-100 text-base-content/60'
+          }`}>
+            <span className={`h-2 w-2 rounded-full ${config.enabled ? 'bg-white' : 'bg-base-content/30'}`} />
             {config.enabled ? 'Production on' : 'Production off'}
           </span>
-          <span className="badge badge-outline capitalize">{config.mode || 'disabled'}</span>
-          <span className={`badge ${config.test_mode_enabled ? 'badge-warning' : 'badge-ghost'}`}>
+          <span className="inline-flex items-center gap-2 rounded-xl bg-base-100 px-3 py-2 text-sm font-semibold capitalize text-base-content shadow-sm">
+            <span className="h-2 w-2 rounded-full bg-primary" />
+            {config.mode || 'disabled'}
+          </span>
+          <span className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold ${
+            config.test_mode_enabled ? 'bg-amber-400 text-amber-950 shadow-sm' : 'bg-base-100 text-base-content/60'
+          }`}>
+            <span className={`h-2 w-2 rounded-full ${config.test_mode_enabled ? 'bg-amber-950/70' : 'bg-base-content/30'}`} />
             {config.test_mode_enabled ? 'Test mode on' : 'Test mode off'}
           </span>
-          <button type="button" className="btn btn-primary btn-sm" disabled={saving} onClick={() => void save()}>
+          <button
+            type="button"
+            className="inline-flex items-center gap-2 rounded-xl bg-primary px-3.5 py-2 text-sm font-semibold text-primary-content shadow-md shadow-primary/25 transition hover:brightness-110 disabled:opacity-60"
+            disabled={saving}
+            onClick={() => void save()}
+          >
+            <Save className="h-4 w-4" />
             {saving ? 'Saving…' : 'Save settings'}
           </button>
         </div>
       </div>
 
-      <div className="tabs tabs-boxed bg-base-200 p-1 w-full overflow-x-auto">
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            className={`tab flex-1 ${activeTab === tab.id ? 'tab-active' : ''}`}
-            onClick={() => setActiveTab(tab.id)}
-          >
-            {tab.label}
-          </button>
-        ))}
+      <div
+        role="tablist"
+        aria-label="WhatsApp Intake sections"
+        className="flex w-full gap-1.5 overflow-x-auto rounded-2xl border border-base-200 bg-base-200/80 p-1.5 shadow-inner"
+      >
+        {tabs.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              className={`inline-flex min-w-[8.25rem] flex-1 items-center justify-center gap-2.5 rounded-xl px-3 py-3 text-sm font-semibold transition-all duration-200 ${
+                active
+                  ? 'bg-primary text-primary-content shadow-md shadow-primary/25'
+                  : 'text-base-content/60 hover:bg-base-100 hover:text-base-content hover:shadow-sm'
+              }`}
+              onClick={() => setActiveTab(tab.id)}
+            >
+              <Icon className={`h-6 w-6 shrink-0 ${active ? 'text-primary-content' : 'text-base-content/45'}`} />
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
       {activeTab === 'overview' && (
@@ -372,24 +438,51 @@ const WhatsAppIntakeManager: React.FC = () => {
                   ))}
                 </select>
               </label>
-              <label className="form-control">
+              <label className="form-control relative">
                 <span className="label-text mb-1">Service</span>
-                <select
-                  className="select select-bordered"
-                  value={selectedCategory ? String(selectedCategory.id) : ''}
-                  onChange={(e) => setSelectedCategoryId(Number(e.target.value))}
-                >
-                  {filteredCategories.length === 0 && <option value="">No matching services</option>}
-                  {filteredCategories.map((category) => (
-                    <option key={category.id} value={category.id}>
-                      {categoryParentName(category)} · {category.name}
-                    </option>
-                  ))}
-                </select>
+                <input
+                  className="input input-bordered"
+                  placeholder="Search service"
+                  value={serviceMenuOpen ? serviceSearch : selectedServiceLabel}
+                  onFocus={() => {
+                    setServiceMenuOpen(true);
+                    setServiceSearch('');
+                  }}
+                  onChange={(e) => {
+                    setServiceSearch(e.target.value);
+                    setServiceMenuOpen(true);
+                  }}
+                  onBlur={() => {
+                    window.setTimeout(() => setServiceMenuOpen(false), 120);
+                  }}
+                />
+                {serviceMenuOpen && (
+                  <div className="absolute z-20 top-full mt-1 max-h-56 w-full overflow-auto rounded-xl border border-base-300 bg-base-100 shadow-lg">
+                    {serviceOptions.length === 0 ? (
+                      <p className="px-3 py-2 text-sm text-gray-500">No matching services</p>
+                    ) : serviceOptions.map((category) => (
+                      <button
+                        key={category.id}
+                        type="button"
+                        className={`block w-full px-3 py-2 text-left text-sm hover:bg-base-200 ${
+                          Number(category.id) === Number(selectedCategoryId) ? 'bg-base-200 font-medium' : ''
+                        }`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setSelectedCategoryId(Number(category.id));
+                          setServiceSearch('');
+                          setServiceMenuOpen(false);
+                        }}
+                      >
+                        {categoryParentName(category)} · {category.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </label>
             </div>
             {selectedCategory ? (
-              <div className="space-y-2">
+              <div className="space-y-4">
                 <div className="text-sm font-medium">
                   {categoryParentName(selectedCategory)} · {selectedCategory.name}
                 </div>
@@ -398,8 +491,101 @@ const WhatsAppIntakeManager: React.FC = () => {
                   value={categoryDrafts[Number(selectedCategory.id)] || ''}
                   placeholder="AI description, questions, required information"
                   onChange={(e) => setCategoryDrafts((prev) => ({ ...prev, [Number(selectedCategory.id)]: e.target.value }))}
-                  onBlur={(e) => void saveCategory(Number(selectedCategory.id), e.target.value)}
+                  onBlur={(e) => void saveCategory(Number(selectedCategory.id), { description: e.target.value })}
                 />
+                <label className="flex items-center justify-between gap-3 rounded-xl bg-base-200 px-3 py-2">
+                  <span>
+                    <span className="block font-medium">Refer to partners</span>
+                    <span className="block text-xs text-gray-500">Office does not handle this category directly.</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="toggle toggle-primary"
+                    checked={Boolean(selectedCategoryConfig?.partner_referral)}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      if (enabled) setTemplateMenuOpen(true);
+                      void saveCategory(Number(selectedCategory.id), {
+                        partner_referral: enabled,
+                        partner_referral_template_ids: enabled ? selectedTemplateIds : [],
+                      });
+                    }}
+                  />
+                </label>
+                {Boolean(selectedCategoryConfig?.partner_referral) && (
+                  <div className="relative space-y-2">
+                    <span className="label-text">Partner referral WhatsApp templates</span>
+                    {selectedTemplates.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {selectedTemplates.map((template) => (
+                          <span key={template.id} className="badge badge-lg gap-2 py-3">
+                            {template.title} · {template.language || 'en'}
+                            <button
+                              type="button"
+                              className="text-xs"
+                              onClick={() => {
+                                const nextIds = selectedTemplateIds.filter((id) => id !== Number(template.id));
+                                void saveCategory(Number(selectedCategory.id), {
+                                  partner_referral: true,
+                                  partner_referral_template_ids: nextIds,
+                                });
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <input
+                      className="input input-bordered w-full"
+                      placeholder="Search WhatsApp template"
+                      value={templateSearch}
+                      onFocus={() => {
+                        setTemplateMenuOpen(true);
+                      }}
+                      onChange={(e) => {
+                        setTemplateSearch(e.target.value);
+                        setTemplateMenuOpen(true);
+                      }}
+                      onBlur={() => {
+                        window.setTimeout(() => setTemplateMenuOpen(false), 120);
+                      }}
+                    />
+                    {templateMenuOpen && (
+                      <div className="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-xl border border-base-300 bg-base-100 shadow-lg">
+                        {filteredTemplates.length === 0 ? (
+                          <p className="px-3 py-2 text-sm text-gray-500">No matching templates</p>
+                        ) : filteredTemplates.map((template) => (
+                          <button
+                            key={template.id}
+                            type="button"
+                            className="block w-full px-3 py-2 text-left text-sm hover:bg-base-200"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              const sameNameIds = templates
+                                .filter((row) => row.title === template.title)
+                                .map((row) => Number(row.id));
+                              const nextIds = [...new Set([...selectedTemplateIds, ...sameNameIds])];
+                              setTemplateMenuOpen(false);
+                              setTemplateSearch('');
+                              void saveCategory(Number(selectedCategory.id), {
+                                partner_referral: true,
+                                partner_referral_template_ids: nextIds,
+                              });
+                            }}
+                          >
+                            <span className="font-medium">{template.title}</span>
+                            <span className="ml-2 text-xs text-gray-500">{template.language || 'en'}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <p className="text-xs text-gray-500">
+                      Add each language version. The agent sends the client language, or English if that language is missing, and only after it confirms the category is right. If no template is connected, the agent tells the client the office no longer handles this matter and asks about any other legal inquiry.
+                    </p>
+                  </div>
+                )}
               </div>
             ) : (
               <p className="text-sm text-gray-500">Select a service to edit its intake notes.</p>
@@ -408,57 +594,10 @@ const WhatsAppIntakeManager: React.FC = () => {
         </section>
       )}
 
-      {activeTab === 'testing' && (
-        <section className="card bg-base-100 shadow-sm border border-base-200">
-          <div className="card-body gap-4">
-            <div>
-              <h3 className="font-semibold">Testing playground</h3>
-              <p className="text-sm text-gray-500">Simulate a client message. This never sends WhatsApp.</p>
-            </div>
-            <textarea
-              className="textarea textarea-bordered w-full min-h-28"
-              value={playgroundInput}
-              onChange={(e) => setPlaygroundInput(e.target.value)}
-            />
-            <button type="button" className="btn btn-primary w-fit" onClick={() => void runPlayground()}>
-              Simulate without sending WhatsApp
-            </button>
-            {playgroundOutput && <pre className="text-xs bg-base-200 p-3 rounded-lg overflow-auto max-h-80">{playgroundOutput}</pre>}
-          </div>
-        </section>
-      )}
+      {activeTab === 'testing' && <WhatsAppIntakePlayground />}
 
       {activeTab === 'activity' && (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <section className="card bg-base-100 shadow-sm border border-base-200">
-            <div className="card-body gap-3">
-              <h3 className="font-semibold">Failed jobs</h3>
-              <div className="max-h-80 overflow-auto space-y-2">
-                {failedJobs.length === 0 ? (
-                  <p className="text-sm text-gray-500">No failed jobs</p>
-                ) : failedJobs.map((job) => (
-                  <div key={job.id} className="rounded-lg bg-base-200 px-3 py-2 text-xs">
-                    {job.last_error || job.status}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-          <section className="card bg-base-100 shadow-sm border border-base-200">
-            <div className="card-body gap-3">
-              <h3 className="font-semibold">Activity</h3>
-              <div className="max-h-80 overflow-auto space-y-2">
-                {audit.length === 0 ? (
-                  <p className="text-sm text-gray-500">No activity yet</p>
-                ) : audit.map((row) => (
-                  <div key={row.id} className="rounded-lg bg-base-200 px-3 py-2 text-xs">
-                    {row.action} · {row.model_version} · {row.prompt_version}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-        </div>
+        <WhatsAppIntakeActivity failedJobs={failedJobs} audit={audit} />
       )}
     </div>
   );

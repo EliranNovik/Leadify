@@ -5,10 +5,29 @@ const { selectCurrentIntakeMessages } = require('../lib/whatsappIntakeHistory');
 const { validateStructuredOutput, messageLooksLikeOptOut, completenessScore } = require('../lib/whatsappIntakeValidate');
 const { nextLifecycleAfterModel, canCreateCopilotSuggestion, canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
 const { evaluateIntakeEligibility } = require('../lib/whatsappIntakeEligibility');
+const { resolveIntakeCrmLink } = require('../lib/whatsappIntakeCrmLink');
 const { authorizedTestPhones, datasetForPhone, automationModeForPhone, isAuthorizedTestPhone } = require('../lib/whatsappIntakeTestMode');
 const { canonicalWhatsAppPhone } = require('../lib/whatsappPhone');
+const { intakeMessageText, isVoiceMessage } = require('../lib/whatsappIntakeMedia');
+const {
+  prepareIntakeMediaMessages,
+  detectedLanguageFromMessages,
+  transcribeVoiceRow,
+} = require('./whatsappIntakeMediaService');
 const store = require('./whatsappIntakeStore');
-const { sendIntakeText } = require('./whatsappIntakeSend');
+const { sendIntakeText, sendIntakeTemplate, loadActiveTemplates, showIntakeTyping } = require('./whatsappIntakeSend');
+const {
+  inboundWhatsAppMessageId,
+  shouldShowIntakeTyping,
+  startIntakeTyping,
+} = require('../lib/whatsappIntakeTyping');
+const {
+  shouldSendPartnerReferral,
+  shouldDeclineOfficeCategory,
+  pickPartnerReferralTemplate,
+  officeDeclineReply,
+  isOfficeDeclinedCategory,
+} = require('../lib/whatsappIntakePartnerReferral');
 const { notifyIntakeStaff } = require('./whatsappIntakeNotify');
 
 function extractJson(text) {
@@ -36,6 +55,14 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
       parent: row.misc_maincategory?.name || null,
     };
     if (extra?.description) compact.description = extra.description;
+    if (extra?.partner_referral) {
+      compact.partnerReferral = true;
+      compact.officeHandlesCategory = false;
+      compact.hasPartnerTemplates = Boolean(
+        (Array.isArray(extra.partner_referral_template_ids) && extra.partner_referral_template_ids.length)
+        || extra.partner_referral_template_id,
+      );
+    }
     if (Number(row.id) !== selectedCategoryId) return compact;
     return {
       ...compact,
@@ -54,7 +81,9 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
     wamid: row.whatsapp_message_id,
     direction: row.direction,
     sender: row.sender_name || null,
-    text: row.message || row.caption || '',
+    text: intakeMessageText(row),
+    language: row.detectedLanguage || null,
+    mediaType: row.message_type || null,
     sent_at: row.sent_at,
   }));
 
@@ -87,6 +116,13 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
       ? 'This phone number has already received the intake introduction. Do not greet again and do not introduce yourself.'
       : 'This is the first intake reply to this phone number. You may introduce yourself once, then ask the first relevant question.',
     'The conversation history below is only the current intake exchange. Do not ask about earlier office contact unless the client mentions it.',
+    'Client messages may include voice transcripts, image readings, and document text. Treat that material as the client message. Continue the conversation from what the media shows. Do not say you cannot open attachments. Do not give legal advice about a document. Reply in the client language, including a language detected from a voice message.',
+    'Some categories are marked partnerReferral. Those services are not handled by this office. First confirm the client need matches that category. Do not invent partner names or send partner details yourself.',
+    'If partnerReferral is true and hasPartnerTemplates is true, the system sends the configured WhatsApp template after the category is confirmed.',
+    'If partnerReferral is true and hasPartnerTemplates is false, this office no longer handles that category. After the category is confirmed, professionally tell the client that the office does not handle this matter, and ask whether they have any other inquiry for which they need a lawyer. Do not continue intake questions for the declined category.',
+    isOfficeDeclinedCategory(categoryConfig, selectedCategoryId)
+      ? 'The current category is no longer handled by this office and has no partner template. If the category is already confirmed, professionally say so and ask if the client has another legal inquiry.'
+      : '',
     questionState.phase === 'answering'
       ? 'Intake is already handed over. Answer the client question if they asked one. Do not ask a new intake question. Do not repeat that the inquiry was moved to the team. Stay available and professional.'
       : questionState.phase === 'handover'
@@ -106,7 +142,7 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
         { role: 'user', content: JSON.stringify({ conversation: history }) },
       ],
     },
-    { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 45000 },
+    { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 60000 },
   );
   return extractJson(response.data?.choices?.[0]?.message?.content);
 }
@@ -114,6 +150,10 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
 async function ensureSession(conversation, phone, config) {
   let session = await store.getActiveSession(conversation.id);
   if (session) return session;
+  const latest = await store.getLatestSession(conversation.id);
+  if (latest && (latest.lifecycle === 'ineligible' || latest.lifecycle === 'opted_out')) {
+    return latest;
+  }
   return store.createSession(conversation, {
     landing_source: null,
     client_name: null,
@@ -130,16 +170,40 @@ async function processInboundJob(job) {
   }
 
   const conversation = await store.getOrCreateConversation(phone, dataset);
-  const session = await ensureSession(conversation, phone, config);
+  let session = await ensureSession(conversation, phone, config);
   const messages = await store.loadConversationMessages(phone);
-  const latestInbound = [...messages].reverse().find((row) => row.direction === 'in');
-  const modelMessages = selectCurrentIntakeMessages(messages, session);
+  let latestInbound = [...messages].reverse().find((row) => row.direction === 'in');
+  if (latestInbound && isVoiceMessage(latestInbound) && !String(latestInbound.transcript || '').trim()) {
+    try {
+      const voice = await transcribeVoiceRow(latestInbound);
+      latestInbound = { ...latestInbound, transcript: voice.transcript, detectedLanguage: voice.language };
+      const match = messages.find((row) => row.id === latestInbound.id);
+      if (match) {
+        match.transcript = voice.transcript;
+        match.detectedLanguage = voice.language;
+      }
+    } catch (error) {
+      console.warn('WhatsApp intake voice transcript failed:', error.message || error);
+    }
+  }
+  let modelMessages = selectCurrentIntakeMessages(messages, session);
 
-  if (messageLooksLikeOptOut(latestInbound?.message, config.opt_out_phrases)) {
+  if (messageLooksLikeOptOut(intakeMessageText(latestInbound) || latestInbound?.message, config.opt_out_phrases)) {
     await store.updateSession(session.id, { lifecycle: 'opted_out' });
     await store.invalidatePendingSuggestions(session.id, 'opt_out');
     await store.finishJob(job.id, 'succeeded');
     return;
+  }
+
+  const crmLink = isAuthorizedTestPhone(phone, config)
+    ? { linked: false, leadId: null, legacyId: null, contactId: null, leadStage: null }
+    : await resolveIntakeCrmLink(phone, messages);
+  if (crmLink.linked && dataset === 'production') {
+    await store.attachLeadToConversation(conversation.id, {
+      lead_id: crmLink.leadId,
+      legacy_id: crmLink.legacyId,
+      contact_id: crmLink.contactId,
+    });
   }
 
   const eligibility = evaluateIntakeEligibility({
@@ -147,8 +211,8 @@ async function processInboundJob(job) {
     message: latestInbound,
     session,
     config,
-    linkedToExistingCase: Boolean(job.payload?.linkedToExistingCase) && !isAuthorizedTestPhone(phone, config),
-    leadStage: job.payload?.leadStage,
+    linkedToExistingCase: Boolean(crmLink.linked || job.payload?.linkedToExistingCase) && !isAuthorizedTestPhone(phone, config),
+    leadStage: crmLink.leadStage ?? job.payload?.leadStage,
   });
 
   if (!eligibility.eligible) {
@@ -172,105 +236,167 @@ async function processInboundJob(job) {
     return;
   }
 
-  const categories = await store.loadActiveCategories();
-  const categoryConfig = await store.loadCategoryConfig();
-  const raw = await callIntakeModel({ config, categories, categoryConfig, messages: modelMessages, session });
-  const questionState = intakeQuestionState(modelMessages, session);
-  const validated = validateStructuredOutput(raw, {
-    activeCategoryIds: categories.map((row) => row.id),
-    conversationMessageIds: modelMessages.map((row) => row.id),
-    alreadyIntroduced: conversationAlreadyIntroduced(messages),
-    alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
-    phase: questionState.phase,
-    remainingQuestions: questionState.remainingQuestions,
-    language: questionState.language,
-  });
-  if (!validated.ok) throw new Error(validated.error);
+  const typingMessageId = inboundWhatsAppMessageId(
+    latestInbound?.whatsapp_message_id || job.payload?.whatsappMessageId,
+  );
+  const typing = shouldShowIntakeTyping({
+    mode,
+    lifecycle: session.lifecycle,
+    automationPaused: eligibility.automationPaused,
+    messageId: typingMessageId,
+  })
+    ? startIntakeTyping(() => showIntakeTyping(typingMessageId))
+    : { stop: async () => {} };
 
-  const output = validated.value;
-  const overrideId = session.category_override_id;
-  const categoryId = overrideId || output.classification.categoryId;
-  const required = [
-    ...(config.completion_required_fields || []),
-    ...((categoryConfig.find((row) => Number(row.category_id) === Number(categoryId)) || {}).required_information || []),
-  ];
+  try {
+    const categories = await store.loadActiveCategories();
+    const categoryConfig = await store.loadCategoryConfig();
+    modelMessages = await prepareIntakeMediaMessages(modelMessages, { model: config.model });
+    const detectedLanguage = detectedLanguageFromMessages(modelMessages);
+    if (detectedLanguage && !session.language) {
+      session = { ...session, language: detectedLanguage };
+    }
+    const raw = await callIntakeModel({ config, categories, categoryConfig, messages: modelMessages, session });
+    const questionState = intakeQuestionState(modelMessages, session);
+    const validated = validateStructuredOutput(raw, {
+      activeCategoryIds: categories.map((row) => row.id),
+      conversationMessageIds: modelMessages.map((row) => row.id),
+      alreadyIntroduced: conversationAlreadyIntroduced(messages),
+      alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
+      phase: questionState.phase,
+      remainingQuestions: questionState.remainingQuestions,
+      language: questionState.language,
+    });
+    if (!validated.ok) throw new Error(validated.error);
 
-  const nextLifecycle = nextLifecycleAfterModel(session.lifecycle, output);
-  const updated = await store.updateSession(session.id, {
-    lifecycle: nextLifecycle,
-    classification_status: overrideId ? 'matched' : output.classification.status,
-    category_id: categoryId,
-    confidence: output.classification.confidence,
-    client_name: output.intake.clientName || session.client_name,
-    language: output.intake.language || session.language,
-    inquiry_summary: output.intake.summary || session.inquiry_summary,
-    desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
-    jurisdiction: output.intake.jurisdiction || session.jurisdiction,
-    confirmed_facts: output.intake.confirmedFacts,
-    assumed_facts: output.intake.assumedFacts,
-    missing_information: output.intake.missingInformation,
-    important_dates: output.intake.importantDates,
-    urgency: output.urgency,
-    requires_human: output.requiresHuman,
-    handover_reason: output.handoverReason,
-    last_inbound_at: latestInbound?.sent_at || session.last_inbound_at,
-    last_processed_wamid: latestInbound?.whatsapp_message_id || session.last_processed_wamid,
-    completeness: completenessScore({
-      inquiry_summary: output.intake.summary,
-      desired_outcome: output.intake.desiredOutcome,
-      jurisdiction: output.intake.jurisdiction,
-      client_name: output.intake.clientName,
-    }, required),
-    generation: Number(session.generation || 1) + 1,
-  });
+    const output = validated.value;
+    const overrideId = session.category_override_id;
+    const categoryId = overrideId || output.classification.categoryId;
+    const required = [
+      ...(config.completion_required_fields || []),
+      ...((categoryConfig.find((row) => Number(row.category_id) === Number(categoryId)) || {}).required_information || []),
+    ];
 
-  await store.invalidatePendingSuggestions(session.id, 'newer_model_turn');
+    const nextLifecycle = nextLifecycleAfterModel(session.lifecycle, output);
+    const updated = await store.updateSession(session.id, {
+      lifecycle: nextLifecycle,
+      classification_status: overrideId ? 'matched' : output.classification.status,
+      category_id: categoryId,
+      confidence: output.classification.confidence,
+      client_name: output.intake.clientName || session.client_name,
+      language: output.intake.language || detectedLanguage || session.language,
+      inquiry_summary: output.intake.summary || session.inquiry_summary,
+      desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
+      jurisdiction: output.intake.jurisdiction || session.jurisdiction,
+      confirmed_facts: output.intake.confirmedFacts,
+      assumed_facts: output.intake.assumedFacts,
+      missing_information: output.intake.missingInformation,
+      important_dates: output.intake.importantDates,
+      urgency: output.urgency,
+      requires_human: output.requiresHuman,
+      handover_reason: output.handoverReason,
+      last_inbound_at: latestInbound?.sent_at || session.last_inbound_at,
+      last_processed_wamid: latestInbound?.whatsapp_message_id || session.last_processed_wamid,
+      completeness: completenessScore({
+        inquiry_summary: output.intake.summary,
+        desired_outcome: output.intake.desiredOutcome,
+        jurisdiction: output.intake.jurisdiction,
+        client_name: output.intake.clientName,
+      }, required),
+      generation: Number(session.generation || 1) + 1,
+    });
 
-  if (canCreateCopilotSuggestion(updated.lifecycle) && (mode === 'copilot' || updated.lifecycle === 'paused')) {
-    await require('../config/supabase').from('whatsapp_intake_suggestions').insert({
-      session_id: updated.id,
+    await store.invalidatePendingSuggestions(session.id, 'newer_model_turn');
+
+    const referralDecision = {
+      session: updated,
+      classification: {
+        status: updated.classification_status,
+        categoryId: updated.category_id,
+        confidence: updated.confidence,
+      },
+      overrideId,
+      categoryId,
+      categoryConfig,
+    };
+    const partnerReferral = shouldSendPartnerReferral(referralDecision);
+    const officeDeclined = shouldDeclineOfficeCategory(referralDecision);
+    if (officeDeclined) {
+      output.reply = output.reply && /lawyer|עורך דין|פנייה אחרת|another inquiry|other inquiry/i.test(output.reply)
+        ? output.reply
+        : officeDeclineReply(updated.language || output.intake.language);
+    }
+    let partnerPreview = null;
+    let partnerTemplateId = null;
+    if (partnerReferral) {
+      const templates = await loadActiveTemplates(partnerReferral.templateIds);
+      const chosen = pickPartnerReferralTemplate(templates, updated.language || output.intake.language);
+      partnerTemplateId = chosen?.id || null;
+      partnerPreview = chosen?.content || chosen?.name || 'Partner referral template';
+    }
+
+    if (canCreateCopilotSuggestion(updated.lifecycle) && (mode === 'copilot' || updated.lifecycle === 'paused')) {
+      await require('../config/supabase').from('whatsapp_intake_suggestions').insert({
+        session_id: updated.id,
+        conversation_id: conversation.id,
+        dataset,
+        generation: updated.generation,
+        reply_text: partnerPreview || output.reply,
+        structured_output: partnerTemplateId
+          ? { ...output, partnerReferralTemplateId: partnerTemplateId }
+          : output,
+        status: 'pending',
+        source_message_ids: modelMessages.map((row) => row.id),
+      });
+    }
+
+    if (mode === 'autopilot' && canSendAutomatedReply(updated.lifecycle) && !eligibility.automationPaused) {
+      await typing.stop();
+      if (partnerReferral && partnerTemplateId) {
+        await sendIntakeTemplate({
+          conversation,
+          session: updated,
+          phone,
+          templateId: partnerTemplateId,
+          sendKind: 'autopilot',
+          config,
+        });
+      } else if (!partnerReferral || officeDeclined) {
+        await sendIntakeText({
+          conversation,
+          session: updated,
+          phone,
+          reply: output.reply,
+          sendKind: 'autopilot',
+          config,
+        });
+      }
+    }
+
+    if (updated.lifecycle === 'ready_for_review' || updated.urgency === 'urgent' || updated.urgency === 'high') {
+      await notifyIntakeStaff({
+        config,
+        session: updated,
+        conversation,
+        urgent: updated.urgency === 'urgent' || updated.urgency === 'high',
+      });
+    }
+
+    await store.writeAudit({
       conversation_id: conversation.id,
+      session_id: updated.id,
       dataset,
-      generation: updated.generation,
-      reply_text: output.reply,
-      structured_output: output,
-      status: 'pending',
-      source_message_ids: modelMessages.map((row) => row.id),
+      action: 'model_turn',
+      detail: { mode, classification: updated.classification_status, lifecycle: updated.lifecycle },
+      model_version: config.model,
+      prompt_version: config.prompt_version,
+      config_version: config.config_version,
     });
+
+    await store.finishJob(job.id, 'succeeded');
+  } finally {
+    await typing.stop();
   }
-
-  if (mode === 'autopilot' && canSendAutomatedReply(updated.lifecycle) && !eligibility.automationPaused) {
-    await sendIntakeText({
-      conversation,
-      session: updated,
-      phone,
-      reply: output.reply,
-      sendKind: 'autopilot',
-      config,
-    });
-  }
-
-  if (updated.lifecycle === 'ready_for_review' || updated.urgency === 'urgent' || updated.urgency === 'high') {
-    await notifyIntakeStaff({
-      config,
-      session: updated,
-      conversation,
-      urgent: updated.urgency === 'urgent' || updated.urgency === 'high',
-    });
-  }
-
-  await store.writeAudit({
-    conversation_id: conversation.id,
-    session_id: updated.id,
-    dataset,
-    action: 'model_turn',
-    detail: { mode, classification: updated.classification_status, lifecycle: updated.lifecycle },
-    model_version: config.model,
-    prompt_version: config.prompt_version,
-    config_version: config.config_version,
-  });
-
-  await store.finishJob(job.id, 'succeeded');
 }
 
 async function processClaimedJob(job) {
@@ -298,8 +424,18 @@ async function enqueueInboundIntake({ phone, whatsappMessageId, leadId, legacyId
   const idempotencyKey = `inbound:${dataset}:${whatsappMessageId || `${canonical}:${Date.now()}`}`;
   if (whatsappMessageId && await store.findJobByKey(idempotencyKey)) return null;
   const conversation = await store.getOrCreateConversation(canonical, dataset);
+  const crmLink = dataset === 'production'
+    ? await resolveIntakeCrmLink(canonical)
+    : { linked: false, leadId: null, legacyId: null, contactId: null, leadStage: null };
+  const linkedLeadId = leadId || crmLink.leadId || null;
+  const linkedLegacyId = legacyId || crmLink.legacyId || null;
+  const linkedContactId = contactId || crmLink.contactId || null;
   if (dataset === 'production') {
-    await store.attachLeadToConversation(conversation.id, { lead_id: leadId, legacy_id: legacyId, contact_id: contactId });
+    await store.attachLeadToConversation(conversation.id, {
+      lead_id: linkedLeadId,
+      legacy_id: linkedLegacyId,
+      contact_id: linkedContactId,
+    });
   }
   const session = await ensureSession(conversation, canonical, config);
   await store.invalidatePendingSuggestions(session.id, 'newer_inbound');
@@ -317,7 +453,8 @@ async function enqueueInboundIntake({ phone, whatsappMessageId, leadId, legacyId
     payload: {
       phone: canonical,
       whatsappMessageId,
-      linkedToExistingCase: Boolean(leadId || legacyId || contactId),
+      linkedToExistingCase: Boolean(linkedLeadId || linkedLegacyId || linkedContactId || crmLink.linked),
+      leadStage: crmLink.leadStage,
     },
     availableAt: new Date(Date.now() + debounceMs).toISOString(),
     retryLimit: config.job_retry_limit,

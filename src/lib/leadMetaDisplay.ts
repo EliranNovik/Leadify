@@ -6,9 +6,11 @@
 
 import { supabase } from './supabase';
 import {
+  fetchActiveLeadSourceOptions,
   getSourceDisplayFromJoin,
   lookupSourceNameById,
   normalizeLeadSourceId,
+  type LeadSourceOption,
 } from './leadSourceId';
 import { clientsTabCacheLeadKey, readClientsTabCache, writeClientsTabCache } from './clientsTabCache';
 
@@ -49,7 +51,23 @@ let cachedLanguagesPromise: Promise<LeadLanguageRow[]> | null = null;
 let cachedCategories: LeadCategoryRow[] | null = null;
 let cachedCategoriesPromise: Promise<LeadCategoryRow[]> | null = null;
 
+let cachedSources: LeadSourceOption[] | null = null;
+let cachedSourcesPromise: Promise<LeadSourceOption[]> | null = null;
+
 let hydratedFromSession = false;
+
+function usableSourceRows(rows: unknown): LeadSourceOption[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((row): row is LeadSourceOption => {
+    if (!row || typeof row !== 'object') return false;
+    const rec = row as { id?: unknown; name?: unknown };
+    return !!trimName(rec.id) && !!trimName(rec.name);
+  }).map((row) => ({
+    id: String(row.id).trim(),
+    name: String(row.name).trim(),
+    code: row.code != null && String(row.code).trim() !== '' ? String(row.code).trim() : String(row.id).trim(),
+  }));
+}
 
 function hydrateCatalogsFromSession(): void {
   if (hydratedFromSession || typeof window === 'undefined') return;
@@ -63,6 +81,10 @@ function hydrateCatalogsFromSession(): void {
     }
     if (!cachedLanguages && Array.isArray(data.languageObjects) && data.languageObjects.length > 0) {
       cachedLanguages = data.languageObjects.filter((row: LeadLanguageRow) => row?.name);
+    }
+    if (!cachedSources) {
+      const fromOptions = usableSourceRows(data.sourceOptions);
+      if (fromOptions.length > 0) cachedSources = fromOptions;
     }
   } catch {
     /* ignore */
@@ -187,8 +209,9 @@ export function resolveLeadSourceName(
   const sourceId =
     normalizeLeadSourceId(lead?.source_id) ??
     (raw && looksLikeNumericId(raw) ? normalizeLeadSourceId(raw) : null);
-  if (sourceId && sources?.length) {
-    return lookupSourceNameById(sourceId, sources);
+  const catalog = sources?.length ? sources : getCachedLeadSourcesSync();
+  if (sourceId && catalog.length) {
+    return lookupSourceNameById(sourceId, catalog);
   }
   return null;
 }
@@ -250,12 +273,22 @@ export function getCachedCategoriesSync(): LeadCategoryRow[] {
   return cachedCategories ?? [];
 }
 
+export function getCachedLeadSourcesSync(): LeadSourceOption[] {
+  hydrateCatalogsFromSession();
+  return cachedSources ?? [];
+}
+
 export function primeLeadLanguagesCache(rows: LeadLanguageRow[] | null | undefined): void {
   if (rows && rows.length > 0) cachedLanguages = rows.filter((row) => row?.name);
 }
 
 export function primeLeadCategoriesCache(rows: LeadCategoryRow[] | null | undefined): void {
   if (rows && rows.length > 0) cachedCategories = rows;
+}
+
+export function primeLeadSourcesCache(rows: Array<{ id?: unknown; name?: unknown; code?: unknown }> | null | undefined): void {
+  const usable = usableSourceRows(rows);
+  if (usable.length > 0) cachedSources = usable;
 }
 
 export async function ensureLeadLanguages(): Promise<LeadLanguageRow[]> {
@@ -304,5 +337,19 @@ export async function ensureLeadCategories(): Promise<LeadCategoryRow[]> {
   }
   const rows = await cachedCategoriesPromise;
   cachedCategories = rows;
+  return rows;
+}
+
+export async function ensureLeadSources(): Promise<LeadSourceOption[]> {
+  hydrateCatalogsFromSession();
+  if (cachedSources && cachedSources.length > 0) return cachedSources;
+  if (!cachedSourcesPromise) {
+    cachedSourcesPromise = fetchActiveLeadSourceOptions().catch((err) => {
+      cachedSourcesPromise = null;
+      throw err;
+    });
+  }
+  const rows = await cachedSourcesPromise;
+  if (rows.length > 0) cachedSources = rows;
   return rows;
 }

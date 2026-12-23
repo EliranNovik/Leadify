@@ -133,7 +133,7 @@ async function insertWhatsAppMessage(messageData) {
   const { data, error } = await supabase
     .from('whatsapp_messages')
     .insert([messageData])
-    .select('id, template_id, whatsapp_message_id');
+    .select('id, template_id, whatsapp_message_id, lead_id, legacy_id, contact_id, business_phone_number_id');
 
   return { data: normalizeInsertedRows(data), error };
 }
@@ -1707,15 +1707,17 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
     scheduleVoiceTranscripts(insertedRows);
 
     if (!quietSync) {
-      const firstInserted = insertedRows[0] || {};
+      const linkedInsert = (messagesToInsert || []).find((row) => row.lead_id || row.legacy_id || row.contact_id)
+        || insertedRows.find((row) => row.lead_id || row.legacy_id || row.contact_id)
+        || {};
       setImmediate(() => {
         enqueueInboundIntake({
           phone: phoneNumber,
           whatsappMessageId,
-          leadId: firstInserted.lead_id || null,
-          legacyId: firstInserted.legacy_id || null,
-          contactId: firstInserted.contact_id || null,
-          businessPhoneNumberId: firstInserted.business_phone_number_id || baseMessageData.business_phone_number_id || null,
+          leadId: linkedInsert.lead_id || null,
+          legacyId: linkedInsert.legacy_id || null,
+          contactId: linkedInsert.contact_id || matchingContacts[0] || null,
+          businessPhoneNumberId: linkedInsert.business_phone_number_id || baseMessageData.business_phone_number_id || null,
         }).then((job) => {
           if (job) requestTickSoon(1200);
         }).catch((error) => {

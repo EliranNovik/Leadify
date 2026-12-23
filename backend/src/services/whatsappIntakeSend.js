@@ -1,14 +1,18 @@
 const crypto = require('crypto');
 const axios = require('axios');
 const supabase = require('../config/supabase');
-const { canonicalWhatsAppPhone, collectWhatsAppPhoneVariants } = require('../lib/whatsappPhone');
+const { canonicalWhatsAppPhone, collectWhatsAppPhoneVariants, toWhatsAppApiLanguageCode } = require('../lib/whatsappPhone');
 const store = require('./whatsappIntakeStore');
 const { canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
 const { automationModeForPhone } = require('../lib/whatsappIntakeTestMode');
 const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, formatIntakeWhatsAppReply, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
 const { selectCurrentIntakeMessages } = require('../lib/whatsappIntakeHistory');
+const { TYPING_GRAPH_VERSION, typingIndicatorPayload } = require('../lib/whatsappIntakeTyping');
+const { resolveIntakeCrmLink } = require('../lib/whatsappIntakeCrmLink');
+const { isAuthorizedTestPhone } = require('../lib/whatsappIntakeTestMode');
 
 const WHATSAPP_API_URL = 'https://graph.facebook.com/v19.0';
+const WHATSAPP_TYPING_API_URL = `https://graph.facebook.com/${TYPING_GRAPH_VERSION}`;
 
 function replyHash(text) {
   return crypto.createHash('sha256').update(String(text || '')).digest('hex');
@@ -31,7 +35,7 @@ async function companyLineWindowOpen(phone) {
   return Array.isArray(data) && data.length > 0;
 }
 
-async function authorizeAutomatedSend({ config, conversation, session, phone, generation, reply, sendKind }) {
+async function authorizeAutomatedSend({ config, conversation, session, phone, generation, reply, sendKind, requireOpenWindow = true }) {
   const mode = automationModeForPhone(phone, config);
   if (mode === 'disabled') return { ok: false, error: 'Worker disabled' };
   if (sendKind === 'autopilot' && mode !== 'autopilot') {
@@ -40,13 +44,19 @@ async function authorizeAutomatedSend({ config, conversation, session, phone, ge
   if (!session || !canSendAutomatedReply(session.lifecycle)) {
     return { ok: false, error: 'Lifecycle does not allow an automated reply' };
   }
+  if (!isAuthorizedTestPhone(phone, config)) {
+    const crmLink = await resolveIntakeCrmLink(phone);
+    if (crmLink.linked) {
+      return { ok: false, error: 'Existing CRM case' };
+    }
+  }
   if (Number(session.generation) !== Number(generation)) {
     return { ok: false, error: 'Suggestion is stale' };
   }
   if (Number(session.ai_reply_count || 0) >= Number(config.max_ai_replies || 20)) {
     return { ok: false, error: 'Reply limit reached' };
   }
-  if (!(await companyLineWindowOpen(phone))) {
+  if (requireOpenWindow && !(await companyLineWindowOpen(phone))) {
     return { ok: false, error: 'WhatsApp 24-hour window is closed' };
   }
   const hash = replyHash(reply);
@@ -61,6 +71,23 @@ async function authorizeAutomatedSend({ config, conversation, session, phone, ge
     return { ok: false, error: 'Duplicate send blocked', duplicate: true };
   }
   return { ok: true, hash };
+}
+
+async function showIntakeTyping(messageId) {
+  const payload = typingIndicatorPayload(messageId);
+  const phoneNumberId = process.env.PHONE_NUMBER_ID;
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  if (!payload || !phoneNumberId || !token) return { ok: false };
+  try {
+    const response = await axios.post(
+      `${WHATSAPP_TYPING_API_URL}/${phoneNumberId}/messages`,
+      payload,
+      { headers: { Authorization: `Bearer ${token}` }, timeout: 8000 },
+    );
+    return { ok: response.data?.success === true };
+  } catch {
+    return { ok: false };
+  }
 }
 
 async function sendIntakeText({ conversation, session, suggestion, phone, reply, sendKind, config }) {
@@ -176,9 +203,170 @@ async function sendIntakeText({ conversation, session, suggestion, phone, reply,
   }
 }
 
+async function loadActiveTemplate(templateId) {
+  const id = Number(templateId);
+  if (!Number.isFinite(id) || id <= 0) return { error: 'Template is required' };
+  const { data, error } = await supabase
+    .from('whatsapp_templates_v2')
+    .select('id, name, language, content, params, active')
+    .eq('id', id)
+    .maybeSingle();
+  if (error) return { error: error.message };
+  if (!data) return { error: 'WhatsApp template was not found' };
+  if (data.active === false) return { error: 'WhatsApp template is not active' };
+  if (!data.name) return { error: 'WhatsApp template has no name' };
+  return { template: data };
+}
+
+async function loadActiveTemplates(templateIds) {
+  const ids = [...new Set((templateIds || []).map(Number).filter((id) => Number.isFinite(id) && id > 0))];
+  if (!ids.length) return [];
+  const { data, error } = await supabase
+    .from('whatsapp_templates_v2')
+    .select('id, name, language, content, params, active')
+    .in('id', ids);
+  if (error) throw error;
+  return (data || []).filter((row) => row.active !== false && row.name);
+}
+
+function templateBodyParameters(template, session) {
+  const count = Number(template?.params) || 0;
+  if (count <= 0) return [];
+  const clientName = String(session?.client_name || '').trim() || 'Client';
+  return Array.from({ length: count }, (_, index) => ({
+    type: 'text',
+    text: index === 0 ? clientName : 'N/A',
+  }));
+}
+
+async function sendIntakeTemplate({ conversation, session, suggestion, phone, templateId, sendKind, config }) {
+  const loaded = await loadActiveTemplate(templateId);
+  if (loaded.error) return { ok: false, error: loaded.error };
+  const template = loaded.template;
+  const preview = String(template.content || template.name || 'Partner referral').trim();
+  const owner = `intake-${sendKind}-${session.id}`;
+  const locked = await store.acquireSendLock(conversation.id, owner, 25);
+  if (!locked) {
+    return { ok: false, error: 'Conversation send lock is held' };
+  }
+
+  const localKey = `${conversation.id}:${session.generation}:template:${template.id}:${sendKind}`;
+  try {
+    const authz = await authorizeAutomatedSend({
+      config,
+      conversation,
+      session,
+      phone,
+      generation: session.generation,
+      reply: preview,
+      sendKind,
+      requireOpenWindow: false,
+    });
+    if (!authz.ok) return authz;
+
+    const { data: attempt, error: attemptError } = await supabase
+      .from('whatsapp_intake_send_attempts')
+      .insert({
+        conversation_id: conversation.id,
+        session_id: session.id,
+        suggestion_id: suggestion?.id || null,
+        dataset: conversation.dataset,
+        send_kind: sendKind,
+        local_idempotency_key: localKey,
+        reply_hash: authz.hash,
+        delivery_state: 'pending',
+      })
+      .select('*')
+      .single();
+    if (attemptError) {
+      return { ok: false, error: 'Send attempt already recorded' };
+    }
+
+    const phoneNumberId = process.env.PHONE_NUMBER_ID;
+    const token = process.env.WHATSAPP_ACCESS_TOKEN;
+    const sendTo = canonicalWhatsAppPhone(phone);
+    let deliveryState = 'failed';
+    let whatsappMessageId = null;
+    let errorText = null;
+    const parameters = templateBodyParameters(template, session);
+
+    try {
+      if (!phoneNumberId || !token) {
+        throw new Error('WhatsApp credentials are not configured');
+      }
+      const payload = {
+        messaging_product: 'whatsapp',
+        to: sendTo,
+        type: 'template',
+        template: {
+          name: template.name,
+          language: { code: toWhatsAppApiLanguageCode(template.language) },
+        },
+      };
+      if (parameters.length) {
+        payload.template.components = [{ type: 'body', parameters }];
+      }
+      const response = await axios.post(
+        `${WHATSAPP_API_URL}/${phoneNumberId}/messages`,
+        payload,
+        { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 },
+      );
+      whatsappMessageId = response.data?.messages?.[0]?.id || null;
+      deliveryState = whatsappMessageId ? 'sent' : 'uncertain';
+    } catch (error) {
+      const status = error.response?.status;
+      deliveryState = status && status >= 400 && status < 500 ? 'failed' : 'uncertain';
+      errorText = error.response?.data?.error?.message || error.message;
+    }
+
+    await supabase
+      .from('whatsapp_intake_send_attempts')
+      .update({
+        delivery_state: deliveryState,
+        whatsapp_message_id: whatsappMessageId,
+        error_text: errorText,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', attempt.id);
+
+    if (deliveryState === 'sent') {
+      await supabase.from('whatsapp_messages').insert({
+        lead_id: conversation.dataset === 'test' ? null : conversation.lead_id || null,
+        legacy_id: conversation.dataset === 'test' ? null : conversation.legacy_id || null,
+        contact_id: conversation.dataset === 'test' ? null : conversation.contact_id || null,
+        phone_number: sendTo,
+        sender_name: 'Intake Assistant',
+        direction: 'out',
+        message: preview,
+        sent_at: new Date().toISOString(),
+        whatsapp_message_id: whatsappMessageId,
+        whatsapp_status: 'pending',
+        message_type: 'template',
+        business_phone_number_id: phoneNumberId,
+      });
+      await store.updateSession(session.id, {
+        ai_reply_count: Number(session.ai_reply_count || 0) + 1,
+        partner_referral_sent_at: new Date().toISOString(),
+        partner_referral_template_id: template.id,
+        lifecycle: 'ready_for_review',
+        requires_human: true,
+        handover_reason: 'partner_referral',
+      });
+    }
+
+    return { ok: deliveryState === 'sent', deliveryState, whatsappMessageId, error: errorText, preview };
+  } finally {
+    await store.releaseSendLock(conversation.id, owner);
+  }
+}
+
 module.exports = {
   replyHash,
   companyLineWindowOpen,
   authorizeAutomatedSend,
   sendIntakeText,
+  sendIntakeTemplate,
+  showIntakeTyping,
+  loadActiveTemplate,
+  loadActiveTemplates,
 };

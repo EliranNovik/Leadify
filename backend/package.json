@@ -24,11 +24,13 @@
     "helmet": "^8.1.0",
     "jimp": "^0.22.12",
     "jsonwebtoken": "^9.0.2",
+    "jszip": "^3.10.2",
     "luxon": "^3.7.2",
     "morgan": "^1.10.1",
     "multer": "^2.0.2",
     "passkit-generator": "^3.5.7",
     "pdf-lib": "^1.17.1",
+    "pdf-parse": "^2.4.5",
     "socket.io": "^4.8.1",
     "web-push": "^3.6.7"
   },

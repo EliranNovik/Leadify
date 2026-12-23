@@ -5,8 +5,10 @@ const LEGAL_REVIEW_RE = /(legal team will (need to )?review|our (legal )?team wi
 const HANDOVER_CLOSE_RE = /(get back to you|move this inquiry to|pass this inquiry to|moved? (your |this |the )?inquiry to|i will now (pass|move|transfer)|our team will (review|contact|get back)|יחזרו אלי|אעביר.{0,40}(פנייה|פניה|לצוות)|הצוות יחזור)/i;
 const MAX_INTAKE_QUESTIONS = 5;
 
+const { intakeMessageText } = require('./whatsappIntakeMedia');
+
 function messageText(row) {
-  return String(row?.message || row?.text || row?.caption || '');
+  return intakeMessageText(row) || String(row?.message || row?.text || row?.caption || '');
 }
 
 function isIntakeAssistantOutbound(row) {
@@ -58,8 +60,12 @@ function conversationAlreadyHandedOver(messages, session) {
 function conversationLanguage(messages, session) {
   const stored = String(session?.language || '').trim().toLowerCase();
   if (stored.startsWith('he') || stored.includes('hebrew')) return 'he';
+  if (stored.startsWith('en') || stored.includes('english')) return 'en';
   for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
     if (String(messages[index]?.direction || '') !== 'in') continue;
+    const detected = String(messages[index]?.detectedLanguage || '').trim().toLowerCase();
+    if (detected.startsWith('he')) return 'he';
+    if (detected.startsWith('en')) return 'en';
     if (/[\u0590-\u05FF]/.test(messageText(messages[index]))) return 'he';
     break;
   }
@@ -256,6 +262,7 @@ module.exports = {
   conversationAlreadyMentionedLegalReview,
   conversationAlreadyHandedOver,
   countIntakeQuestionsAsked,
+  conversationLanguage,
   intakeQuestionState,
   formatIntakeWhatsAppReply,
   limitFollowUpQuestions,

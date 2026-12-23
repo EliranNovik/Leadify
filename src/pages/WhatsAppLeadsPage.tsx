@@ -1108,33 +1108,65 @@ const WhatsAppLeadsPage: React.FC = () => {
     },
   });
 
-  // Auto-select lead from URL parameter (when navigating from bell icon)
+  // Auto-select lead from URL parameter (when navigating from bell icon or intake activity)
   useEffect(() => {
     const phoneParam = searchParams.get('phone');
-    if (phoneParam && leads.length > 0 && !selectedLead) {
-      // Try to find the lead by phone number
-      const normalizedPhoneParam = decodeURIComponent(phoneParam);
-      const matchingLead = leads.find((lead) => {
-        if (whatsAppPhonesMatch(lead.phone_number, normalizedPhoneParam)) return true;
-        const extracted = extractPhoneNumber(lead.sender_name) || extractPhoneFromMessage(lead.message);
-        if (extracted && whatsAppPhonesMatch(extracted, normalizedPhoneParam)) return true;
-        return false;
-      });
-
-      if (matchingLead) {
-        console.log('✅ Auto-selecting lead from URL parameter:', normalizedPhoneParam, matchingLead);
-        setSelectedLead({ ...matchingLead, unread_count: 0 });
-        clearUnreadForPhone(matchingLead.phone_number);
-        if (isMobile) {
-          setShowChat(true);
-        }
-        // Clear the URL parameter after selecting
-        setSearchParams({});
-      } else {
-        console.log('⚠️ Could not find lead with phone number:', normalizedPhoneParam);
-      }
+    if (!phoneParam) return;
+    const normalizedPhoneParam = decodeURIComponent(phoneParam);
+    if (selectedLead && whatsAppPhonesMatch(selectedLead.phone_number, normalizedPhoneParam)) {
+      setSearchParams({});
+      return;
     }
-  }, [leads, searchParams, selectedLead, isMobile, setSearchParams]);
+
+    const matchingLead = leads.find((lead) => {
+      if (whatsAppPhonesMatch(lead.phone_number, normalizedPhoneParam)) return true;
+      const extracted = extractPhoneNumber(lead.sender_name) || extractPhoneFromMessage(lead.message);
+      if (extracted && whatsAppPhonesMatch(extracted, normalizedPhoneParam)) return true;
+      return false;
+    });
+
+    if (matchingLead) {
+      setSelectedLead({ ...matchingLead, unread_count: 0 });
+      clearUnreadForPhone(matchingLead.phone_number);
+      if (isMobile) {
+        setShowChat(true);
+      }
+      setSearchParams({});
+      return;
+    }
+
+    if (loading) return;
+    let cancelled = false;
+    void fetchWhatsAppLeadThreadByPhone(normalizedPhoneParam)
+      .then((rows) => {
+        if (cancelled || !rows.length) return;
+        const latest = rows[0];
+        const inbound = rows.find((row) => row.direction === 'in') || latest;
+        const phone = canonicalWhatsAppPhone(normalizedPhoneParam) || normalizedPhoneParam;
+        const syntheticLead: WhatsAppLead = {
+          ...latest,
+          phone_number: phone,
+          stored_phone_number: latest.phone_number,
+          sender_name: inbound.sender_name || phone,
+          message_count: rows.length,
+          unread_count: 0,
+          last_message_at: latest.sent_at,
+          is_connected: Boolean(latest.lead_id || latest.legacy_id || latest.contact_id),
+        };
+        setLeads((prev) => (
+          prev.some((lead) => whatsAppPhonesMatch(lead.phone_number, phone) || whatsAppPhonesMatch(lead.stored_phone_number, phone))
+            ? prev
+            : [syntheticLead, ...prev]
+        ));
+        setSelectedLead(syntheticLead);
+        if (isMobile) setShowChat(true);
+        setSearchParams({});
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [leads, searchParams, selectedLead, isMobile, setSearchParams, loading]);
 
   // Helper function to extract phone number from sender name
   const extractPhoneNumber = (senderName: string): string | null => {

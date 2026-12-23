@@ -4,10 +4,7 @@ import { useLocation, useNavigate, useParams, useNavigationType } from 'react-ro
 import { supabase, type Lead, isAuthError, tryRefreshThenExpire, authRetryQueryOnce } from '../lib/supabase';
 import {
   applyLeadSourceIdUpdate,
-  fetchActiveLeadSourceOptions,
-  getSourceDisplayFromJoin as getSourceDisplayFromJoinLib,
   leadSourceIdForDb,
-  lookupSourceNameById,
   normalizeLeadSourceId,
   resolveSourceFromInputValue,
   resolveSourceIdForEditSave,
@@ -33,11 +30,14 @@ import { parseLeadCurrencyId, resolveLeadCurrencyName } from '../lib/leadCurrenc
 import {
   ensureLeadCategories,
   ensureLeadLanguages,
+  ensureLeadSources,
   getCachedCategoriesSync,
   getCachedLanguagesSync,
+  getCachedLeadSourcesSync,
   lookupLanguageNameById,
   primeLeadCategoriesCache,
   primeLeadLanguagesCache,
+  primeLeadSourcesCache,
   resolveLeadCategoryName,
   resolveLeadLanguageName,
   resolveLeadMetaChips,
@@ -1054,13 +1054,6 @@ const Clients: React.FC<ClientsProps> = ({
     return main?.name ? `${cat.name} (${main.name})` : (cat.name || null);
   }, []);
 
-  // Format source display from joined misc_leadsource (used when lead is fetched with source join — avoids waiting for sources fetch)
-  const getSourceDisplayFromJoin = useCallback((lead: any): string | null => {
-    const src = lead?.misc_leadsource;
-    if (!src || !src.name) return null;
-    return typeof src.name === 'string' ? src.name.trim() || null : null;
-  }, []);
-
   // Format language display from joined misc_language (used when lead is fetched with language join)
   const getLanguageDisplayFromJoin = useCallback((lead: any): string | null => {
     const lang = lead?.misc_language;
@@ -1589,7 +1582,10 @@ const Clients: React.FC<ClientsProps> = ({
   // Helper function to get category display name for edit lead drawer
   // Main categories for Edit Lead drawer
   const [mainCategories, setMainCategories] = useState<string[]>([]);
-  const [sourceOptions, setSourceOptions] = useState<LeadSourceOption[]>([]);
+  const [sourceOptions, setSourceOptions] = useState<LeadSourceOption[]>(() => getCachedLeadSourcesSync());
+  const resolveClientSourceDisplay = useCallback((lead: any): string => {
+    return resolveLeadSourceName(lead, sourceOptions.length > 0 ? sourceOptions : getCachedLeadSourcesSync()) || '';
+  }, [sourceOptions]);
   const [languagesList, setLanguagesList] = useState<string[]>([]);
   const [currencies, setCurrencies] = useState<Array<{ id: string, front_name: string, iso_code: string, name: string }>>([]);
   const [allTags, setAllTags] = useState<any[]>([]);
@@ -3407,7 +3403,7 @@ const Clients: React.FC<ClientsProps> = ({
             stage_changed_by: data.stage_changed_by ?? null,
             stage_name: stageNameFromJoin || undefined,
             stage_colour: stageColourFromJoin || undefined,
-            source: getSourceDisplayFromJoin(data) ?? String(data.source_id ?? ''),
+            source: resolveClientSourceDisplay(data),
             source_id: data.source_id ?? null,
             misc_leadsource: data.misc_leadsource ?? null,
             created_at: data.cdate,
@@ -3830,6 +3826,10 @@ const Clients: React.FC<ClientsProps> = ({
 
               // Use persisted data - this will prevent the fetch
               const normalizedPersistedData = normalizeClientStage(parsedData);
+              const persistedSourceName = resolveClientSourceDisplay(normalizedPersistedData);
+              if (persistedSourceName) {
+                normalizedPersistedData.source = persistedSourceName;
+              }
               // Update route ref first to prevent duplicate checks
               lastRouteRef.current = currentRoute;
               // Update fetching refs to prevent any subsequent fetches
@@ -4318,7 +4318,7 @@ const Clients: React.FC<ClientsProps> = ({
                   clientData = {
                     ...chosenLead,
                     category: categoryName,
-                    source: getSourceDisplayFromJoin(chosenLead) ?? String(chosenLead.source_id ?? ''),
+                    source: resolveClientSourceDisplay(chosenLead),
                     language: getLanguageDisplayFromJoin(chosenLead) ?? chosenLead.language ?? '',
                     stage: chosenStageId ?? (typeof chosenLead.stage === 'number' ? chosenLead.stage : null),
                     emails: [],
@@ -4392,7 +4392,7 @@ const Clients: React.FC<ClientsProps> = ({
                   stage_changed_by: legacyLead.stage_changed_by ?? null,
                   stage_name: stageNameFromJoin || undefined,
                   stage_colour: stageColourFromJoin || undefined,
-                  source: getSourceDisplayFromJoin(legacyLead) ?? String(legacyLead.source_id || ''),
+                  source: resolveClientSourceDisplay(legacyLead),
                   source_id: legacyLead.source_id ?? null,
                   misc_leadsource: legacyLead.misc_leadsource ?? null,
                   created_at: legacyLead.cdate,
@@ -4487,7 +4487,7 @@ const Clients: React.FC<ClientsProps> = ({
                   lead_type: 'new',
                   linked_master_lead: (newLead as any).linked_master_lead ?? null,
                   category: categoryName,
-                  source: getSourceDisplayFromJoin(newLead) ?? String(newLead.source_id ?? ''),
+                  source: resolveClientSourceDisplay(newLead),
                   language: getLanguageDisplayFromJoin(newLead) ?? newLead.language ?? '',
                   stage: newStageId ?? (typeof newLead.stage === 'number' ? newLead.stage : null),
                   // Kept on the row so later merges can date it; without it every refresh ties.
@@ -4553,7 +4553,7 @@ const Clients: React.FC<ClientsProps> = ({
                   lead_type: 'new',
                   linked_master_lead: (leadByManualId as any).linked_master_lead ?? null,
                   category: categoryName,
-                  source: getSourceDisplayFromJoin(leadByManualId) ?? String(leadByManualId.source_id ?? ''),
+                  source: resolveClientSourceDisplay(leadByManualId),
                   language: getLanguageDisplayFromJoin(leadByManualId) ?? leadByManualId.language ?? '',
                   stage: manualStageId ?? (typeof leadByManualId.stage === 'number' ? leadByManualId.stage : null),
                   // Kept on the row so later merges can date it; without it every refresh ties.
@@ -4943,12 +4943,7 @@ const Clients: React.FC<ClientsProps> = ({
             }
             if (Array.isArray(data.sourceOptions) && data.sourceOptions.length > 0) {
               setSourceOptions(data.sourceOptions);
-            } else if (Array.isArray(data.sources)) {
-              setSourceOptions(
-                data.sources
-                  .filter((name: string) => name)
-                  .map((name: string) => ({ id: '', name: String(name) })),
-              );
+              primeLeadSourcesCache(data.sourceOptions);
             }
             setLanguagesList(data.languages || []);
             setCurrencies(data.currencies || []);
@@ -4985,7 +4980,7 @@ const Clients: React.FC<ClientsProps> = ({
         // Fetch all non-essential data in parallel for better performance
         const [categoriesData, sourcesResult, languagesData, currenciesResult, meetingLocationsResult, tagsResult] = await Promise.all([
           ensureLeadCategories(),
-          fetchActiveLeadSourceOptions(),
+          ensureLeadSources(),
           ensureLeadLanguages(),
           // Fetch currencies (try both tables)
           Promise.all([
@@ -5017,6 +5012,7 @@ const Clients: React.FC<ClientsProps> = ({
 
         if (Array.isArray(sourcesResult) && sourcesResult.length > 0) {
           setSourceOptions(sourcesResult);
+          primeLeadSourcesCache(sourcesResult);
         }
 
         if (Array.isArray(languagesData) && languagesData.length > 0) {
