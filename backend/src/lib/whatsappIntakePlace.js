@@ -196,13 +196,16 @@ function extractPlaceHint(text) {
 function looksLikeCurrentLocationAnswer(text) {
   const value = String(text || '').trim();
   if (!value) return false;
-  if (/(i am in|i'm in|i live in|currently in|based in|located in|אני ב|אני נמצא|אני נמצאת|גר ב|גרה ב|נמצא ב|נמצאת ב)/i.test(value)) {
+  if (/(i am in|i'm in|i live in|i am from|i'm from|currently in|based in|located in|אני ב|אני מ|אני נמצא|אני נמצאת|גר ב|גרה ב|נמצא ב|נמצאת ב)/i.test(value)) {
     return true;
   }
-  if (value.length <= 60 && !/\d/.test(value) && !/[?؟]/.test(value) && (findPlaceInText(value) || countryIsoFromAlias(value))) {
-    return true;
-  }
-  return false;
+  if (value.length > 40 || /\d/.test(value) || /[?؟]/.test(value)) return false;
+  if (countryIsoFromAlias(value)) return true;
+  const place = findPlaceInText(value);
+  if (!place) return false;
+  const normalized = normalizePlaceText(value);
+  const city = normalizePlaceText(place.city);
+  return normalized === city || normalized.split(' ').length <= 3;
 }
 
 function collectPlaceTexts({ session, output, inboundText, messages }) {

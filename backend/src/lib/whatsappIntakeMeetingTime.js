@@ -116,8 +116,18 @@ function intervalSlotTimes(slots, intervalMinutes = 30) {
   });
 }
 
+function clientFriendlySlotTimes(slots) {
+  return (slots || []).filter((time) => {
+    const hour = Number(String(time).slice(0, 2));
+    const minute = Number(String(time).slice(3, 5));
+    if (!Number.isFinite(hour) || !Number.isFinite(minute)) return false;
+    const total = hour * 60 + minute;
+    return total >= 8 * 60 && total <= 20 * 60;
+  });
+}
+
 function pickOfferedSlotTimes(slots, limit = 6) {
-  const intervalTimes = intervalSlotTimes(slots);
+  const intervalTimes = intervalSlotTimes(clientFriendlySlotTimes(slots));
   if (intervalTimes.length <= limit) return intervalTimes;
   const picks = [];
   const lastIndex = intervalTimes.length - 1;
@@ -135,4 +145,5 @@ module.exports = {
   resolveMeetingWhen,
   intervalSlotTimes,
   pickOfferedSlotTimes,
+  clientFriendlySlotTimes,
 };

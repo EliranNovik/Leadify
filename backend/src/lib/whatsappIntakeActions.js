@@ -1,5 +1,10 @@
 const { DateTime } = require('luxon');
 const { isOfficeDeclinedCategory, partnerReferralConfig } = require('./whatsappIntakePartnerReferral');
+const {
+  BUSINESS_TZ,
+  jerusalemToClientLocal,
+  formatTimezonePlaceName,
+} = require('./bookingTimezone');
 
 const ELIGIBILITY_MIN_CONFIDENCE = 0.75;
 
@@ -115,8 +120,41 @@ function formatMeetingDate(date, language) {
   return `${weekday}, ${parsed.toFormat('dd/MM/yyyy')}`;
 }
 
+function formatMeetingTimePair({ date, time, timezone, language }) {
+  const israelTime = String(time || '').slice(0, 5);
+  const israelDate = formatMeetingDate(date, language);
+  const zone = String(timezone || '').trim();
+  if (!zone || zone === BUSINESS_TZ) {
+    return {
+      dateLabel: israelDate,
+      timeLabel: israelTime,
+    };
+  }
+  const local = jerusalemToClientLocal(date, israelTime, zone);
+  if (!local) {
+    return {
+      dateLabel: israelDate,
+      timeLabel: israelTime,
+    };
+  }
+  const place = formatTimezonePlaceName(zone);
+  const localDate = formatMeetingDate(local.date, language);
+  const israelSuffix = isHebrewLanguage(language) ? 'שעון ישראל' : 'Israel time';
+  const localSuffix = isHebrewLanguage(language) ? `שעון ${place}` : `${place} time`;
+  return {
+    dateLabel: localDate === israelDate ? localDate : `${localDate} / ${israelDate}`,
+    timeLabel: `${local.time} ${localSuffix} / ${israelTime} ${israelSuffix}`,
+  };
+}
+
 function formatMeetingSlotOffers(offers, language) {
-  return (offers || []).flatMap((offer) => (offer?.times || []).map((slot) => `${formatMeetingDate(offer.date, language)} ${slot}`));
+  return (offers || []).flatMap((offer) => (offer?.times || []).map((slot) => {
+    const zone = offer?.timezone;
+    if (!zone || zone === BUSINESS_TZ) return `${formatMeetingDate(offer.date, language)} ${slot}`;
+    const place = formatTimezonePlaceName(zone);
+    const suffix = isHebrewLanguage(language) ? `שעון ${place}` : `${place} time`;
+    return `${formatMeetingDate(offer.date, language)} ${slot} ${suffix}`;
+  }));
 }
 
 function meetingPlaceLabel(location, language) {
@@ -127,9 +165,10 @@ function meetingPlaceLabel(location, language) {
   return isHebrewLanguage(language) ? 'Microsoft Teams' : 'Microsoft Teams';
 }
 
-function meetingBookedReply(language, { date, time, location }) {
-  const dateLabel = formatMeetingDate(date, language);
-  const timeLabel = String(time || '').slice(0, 5);
+function meetingBookedReply(language, { date, time, location, timezone }) {
+  const when = formatMeetingTimePair({ date, time, timezone, language });
+  const dateLabel = when.dateLabel;
+  const timeLabel = when.timeLabel;
   const place = meetingPlaceLabel(location, language);
   if (isHebrewLanguage(language)) {
     return [
@@ -193,9 +232,9 @@ function meetingCountryQuestion(language) {
 
 function meetingPlaceQuestion(language) {
   if (isHebrewLanguage(language)) {
-    return 'באיזו *עיר ומדינה* אתם נמצאים כעת, כדי שנוכל לקבוע את הפגישה בשעה המקומית הנכונה?';
+    return 'באיזו *עיר* אתם נמצאים כעת, כדי שנוכל לקבוע את הפגישה בשעה המקומית הנכונה?';
   }
-  return 'Which *city and country* are you currently in, so we can book the meeting at the correct local time?';
+  return 'Which *city* are you currently in, so we can book the meeting at the correct local time?';
 }
 
 function meetingCityQuestion(language, countryIso) {
@@ -208,9 +247,13 @@ function meetingCityQuestion(language, countryIso) {
   return 'Which *city* are you currently in?';
 }
 
-function meetingUnavailableReply(language, { date, time, offers }) {
+function meetingUnavailableReply(language, { date, time, offers, timezone }) {
+  const zone = String(timezone || '').trim();
+  const requestedIsLocal = Boolean(zone && zone !== BUSINESS_TZ);
   const dateLabel = formatMeetingDate(date, language);
-  const timeLabel = String(time || '').slice(0, 5);
+  const timeLabel = requestedIsLocal
+    ? `${String(time || '').slice(0, 5)} ${isHebrewLanguage(language) ? `שעון ${formatTimezonePlaceName(zone)}` : `${formatTimezonePlaceName(zone)} time`}`
+    : String(time || '').slice(0, 5);
   const offerText = (offers || []).filter(Boolean).join(', ');
   if (isHebrewLanguage(language)) {
     return [
@@ -391,7 +434,7 @@ function ensureMeetingCountryQuestion(reply, language) {
 
 function ensureMeetingPlaceQuestion(reply, language) {
   const text = stripTimezoneAsk(reply);
-  if (/(city and country|עיר ומדינה)/i.test(text)) return text;
+  if (/(which \*?city\*?|city and country|באיזו \*?עיר\*?|עיר ומדינה)/i.test(text)) return text;
   return [stripPlaceAsk(text), meetingPlaceQuestion(language)].filter(Boolean).join('\n\n');
 }
 

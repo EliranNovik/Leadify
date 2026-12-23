@@ -2435,7 +2435,7 @@ async function createOfficeMeeting(payload) {
     teams_meeting_url: teamsMeetingUrl,
     helper: '---',
     expert: '---',
-    scheduler: 'WhatsApp intake',
+    scheduler: schedulerEmployee.display_name || String(schedulerEmployee.id),
     calendar_type: calendarType,
     status: 'scheduled',
     client_booking_timezone: clientTimezone,
@@ -2451,12 +2451,33 @@ async function createOfficeMeeting(payload) {
   if (insertError) throw insertError;
 
   try {
+    if (leadInfo.is_legacy) {
+      const { error } = await supabase
+        .from('leads_lead')
+        .update({ meeting_scheduler_id: schedulerEmployee.id })
+        .eq('id', leadInfo.legacy_lead_id);
+      if (error) throw error;
+    } else {
+      const { error } = await supabase
+        .from('leads')
+        .update({
+          scheduler: schedulerEmployee.display_name || String(schedulerEmployee.id),
+          meeting_scheduler_id: schedulerEmployee.id,
+        })
+        .eq('id', leadInfo.new_lead_id);
+      if (error) throw error;
+    }
+  } catch (schedulerErr) {
+    notificationWarnings.push(`Scheduler: ${schedulerErr.message}`);
+  }
+
+  try {
     const currentStage = await readLeadStage(leadInfo);
     const stageId = stageForPartnerBooking(currentStage);
     if (stageId != null && currentStage !== stageId) {
       await writePartnerLeadStage(leadInfo, schedulerEmployee, {
         stageId,
-        assignScheduler: false,
+        assignScheduler: true,
       });
     }
   } catch (stageErr) {

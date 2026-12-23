@@ -503,7 +503,8 @@ describe('whatsapp intake partner referral', () => {
       ensureMeetingCountryQuestion('What date and time would work best for your meeting? Please include your time zone.', 'en'),
       meetingPlaceQuestion('en'),
     );
-    assert.match(meetingPlaceQuestion('en'), /city and country/);
+    assert.match(meetingPlaceQuestion('en'), /city/);
+    assert.equal(/country/i.test(meetingPlaceQuestion('en')), false);
     assert.match(meetingCityQuestion('en', 'US'), /city or state/);
     assert.match(meetingCityQuestion('en', 'RU'), /city/);
     assert.equal(
@@ -538,6 +539,14 @@ describe('whatsapp intake partner referral', () => {
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Date:\* Thursday, 24\/12\/2026/);
     assert.match(meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*תאריך:\* יום חמישי, 24\/12\/2026/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Time:\* 11:00/);
+    assert.match(
+      meetingBookedReply('en', { date: '2026-12-27', time: '09:00', location: 'Teams', timezone: 'America/New_York' }),
+      /\*Time:\* 02:00 New York time \/ 09:00 Israel time/,
+    );
+    assert.match(
+      meetingBookedReply('en', { date: '2026-12-27', time: '15:30', location: 'Teams', timezone: 'America/New_York' }),
+      /\*Time:\* 08:30 New York time \/ 15:30 Israel time/,
+    );
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /Microsoft Teams/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Ramat Gan Office' }), /Ramat Gan office/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Ramat Gan Office' }), /follow-up questions/);
@@ -607,6 +616,10 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(later.date, '2026-12-24');
     assert.equal(later.time, '20:00');
     assert.deepEqual(pickOfferedSlotTimes(['08:00', '08:01', '08:30', '09:00', '09:15']), ['08:00', '08:30', '09:00']);
+    assert.deepEqual(
+      pickOfferedSlotTimes(['02:00', '04:00', '06:30', '08:30', '11:00', '13:00', '21:00']),
+      ['08:30', '11:00', '13:00'],
+    );
   });
 
   it('can read office slots after the intake worker has loaded', async () => {
@@ -679,6 +692,28 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(movedToTelAviv?.iso, 'IL');
     assert.equal(movedToTelAviv?.city, 'Tel Aviv');
     assert.equal(movedToTelAviv?.timezone, 'Asia/Jerusalem');
+
+    const conversionCity = await resolveClientPlace({
+      session: {},
+      output: { meeting: { country: 'USA' } },
+      inboundText: 'I did conversion in New York',
+      messages: [{ direction: 'in', message: 'I did conversion in New York' }],
+    });
+    assert.equal(conversionCity?.iso, 'US');
+    assert.equal(conversionCity?.city, null);
+    assert.equal(conversionCity?.needsCity, true);
+    assert.equal(conversionCity?.timezone, null);
+
+    const namedNewYork = await resolveClientPlace({
+      session: {},
+      output: { meeting: { country: 'USA' } },
+      inboundText: 'New York',
+      messages: [{ direction: 'in', message: 'New York' }],
+    });
+    assert.equal(namedNewYork?.iso, 'US');
+    assert.equal(namedNewYork?.city, 'New York');
+    assert.equal(namedNewYork?.timezone, 'America/New_York');
+    assert.equal(namedNewYork?.needsCity, false);
   });
 
   it('tells the client which other meeting times are available', () => {
@@ -689,6 +724,15 @@ describe('whatsapp intake partner referral', () => {
     });
     assert.match(withOffers, /Thursday, 24\/12\/2026/);
     assert.match(withOffers, /Other available times include Thursday, 24\/12\/2026 15:00, Thursday, 24\/12\/2026 16:30/);
+    const newYorkOffers = meetingUnavailableReply('en', {
+      date: '2026-12-27',
+      time: '20:00',
+      timezone: 'America/New_York',
+      offers: ['Sunday, 27/12/2026 08:30 New York time', 'Sunday, 27/12/2026 11:00 New York time'],
+    });
+    assert.match(newYorkOffers, /\*20:00 New York time\*/);
+    assert.match(newYorkOffers, /08:30 New York time/);
+    assert.equal(/02:00|04:00|06:30/.test(newYorkOffers), false);
     const withoutOffers = meetingUnavailableReply('en', {
       date: '2026-12-24',
       time: '18:00',

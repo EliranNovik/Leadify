@@ -1,5 +1,6 @@
 const { DateTime } = require('luxon');
 const { pickOfferedSlotTimes } = require('../lib/whatsappIntakeMeetingTime');
+const { clientLocalToJerusalem } = require('../lib/bookingTimezone');
 const store = require('./whatsappIntakeStore');
 
 function bookingApi() {
@@ -46,7 +47,7 @@ async function loadMeetingById(meetingId) {
   const supabase = require('../config/supabase');
   const { data } = await supabase
     .from('meetings')
-    .select('id, meeting_date, meeting_time, meeting_location, status, client_id, legacy_lead_id')
+    .select('id, meeting_date, meeting_time, meeting_location, status, client_id, legacy_lead_id, client_booking_timezone')
     .eq('id', meetingId)
     .maybeSingle();
   if (!data || String(data.status || '').toLowerCase() === 'canceled') return null;
@@ -59,7 +60,7 @@ async function findLeadMeetingAt({ leadId, date, time }) {
   const wanted = normalizeSlotTime(time);
   const { data } = await supabase
     .from('meetings')
-    .select('id, meeting_date, meeting_time, meeting_location, status, client_id')
+    .select('id, meeting_date, meeting_time, meeting_location, status, client_id, client_booking_timezone')
     .eq('client_id', leadId)
     .eq('meeting_date', date)
     .or('status.is.null,status.neq.canceled')
@@ -78,10 +79,14 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
       meeting: existing,
     };
   }
-  const existing = await findLeadMeetingAt({
-    leadId,
+  const storedWhen = clientLocalToJerusalem(meeting?.date, meeting?.time, meeting?.timezone) || {
     date: meeting?.date,
     time: meeting?.time,
+  };
+  const existing = await findLeadMeetingAt({
+    leadId,
+    date: storedWhen.date,
+    time: storedWhen.time,
   });
   if (existing) {
     try {
@@ -115,8 +120,8 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
   } catch (error) {
     const created = await findLeadMeetingAt({
       leadId,
-      date: meeting?.date,
-      time: meeting?.time,
+      date: storedWhen.date,
+      time: storedWhen.time,
     });
     if (!created) throw error;
     try {

@@ -35,6 +35,7 @@ const { resolveClientPlace } = require('../lib/whatsappIntakePlace');
 const { createIntakeLead } = require('./whatsappIntakeLeadService');
 const { bookIntakeMeeting, upcomingOfficeSlots, clientSlotAvailable, offeredSlotsForDate, loadMeetingById, findLeadMeetingAt } = require('./whatsappIntakeMeetingService');
 const { resolveMeetingWhen, normalizeMeetingTime, normalizeMeetingDate } = require('../lib/whatsappIntakeMeetingTime');
+const { clientLocalToJerusalem } = require('../lib/bookingTimezone');
 const store = require('./whatsappIntakeStore');
 const { conversationLanguage } = require('../lib/whatsappIntakeFormat');
 
@@ -115,11 +116,30 @@ function clientAnsweredNo(text) {
   return /^(no|nope|not now|לא|לא כרגע)[\s!.]*$/i.test(String(text || '').trim());
 }
 
+function jerusalemMeetingWhen(date, time, timezone) {
+  return clientLocalToJerusalem(date, time, timezone) || { date, time };
+}
+
 function bookedMeetingReply(language, meeting, fallback) {
+  const timezone = fallback?.timezone || meeting?.client_booking_timezone || meeting?.timezone || null;
+  const storedJerusalem = Boolean(
+    meeting?.meeting_date
+    || meeting?.meeting_time
+    || meeting?.client_booking_timezone
+    || (meeting?.id && meeting?.date && meeting?.time),
+  );
+  let date = meeting?.meeting_date || meeting?.date || fallback?.date;
+  let time = String(meeting?.meeting_time || meeting?.time || fallback?.time || '').slice(0, 5);
+  if (!storedJerusalem) {
+    const jerusalem = jerusalemMeetingWhen(date, time, timezone);
+    date = jerusalem.date;
+    time = jerusalem.time;
+  }
   return meetingBookedReply(language, {
-    date: meeting?.meeting_date || meeting?.date || fallback?.date,
-    time: String(meeting?.meeting_time || meeting?.time || fallback?.time || '').slice(0, 5),
+    date,
+    time,
     location: meeting?.meeting_location || meeting?.location || fallback?.location,
+    timezone,
   });
 }
 
@@ -332,6 +352,7 @@ async function runIntakeCrmActions({
           date: meetingRequest.date,
           time: meetingRequest.time,
           location: location || nextSession.meeting_location,
+          timezone: country?.timezone || nextSession.client_timezone || existing?.client_booking_timezone || null,
         });
       }
     }
@@ -341,13 +362,14 @@ async function runIntakeCrmActions({
 
   if (meetingRequest.confirmed && eligible && leadId && (country?.timezone || location === 'Ramat Gan Office') && location) {
     if (persist) {
+      const bookingTimezone = country?.timezone || meetingRequest.timezone || nextSession.client_timezone || 'Asia/Jerusalem';
+      const storedWhen = jerusalemMeetingWhen(meetingRequest.date, meetingRequest.time, bookingTimezone);
       try {
         const leadRef = leadNumber || leadId;
-        const bookingTimezone = country?.timezone || meetingRequest.timezone || nextSession.client_timezone || 'Asia/Jerusalem';
         const alreadyCreated = await findLeadMeetingAt({
           leadId,
-          date: meetingRequest.date,
-          time: meetingRequest.time,
+          date: storedWhen.date,
+          time: storedWhen.time,
         });
         if (alreadyCreated) {
           nextSession.intake_meeting_id = alreadyCreated.id;
@@ -366,6 +388,7 @@ async function runIntakeCrmActions({
             date: meetingRequest.date,
             time: meetingRequest.time,
             offers: formatSlotOffers(result.slots, language),
+            timezone: bookingTimezone,
           });
           result.session = nextSession;
           return result;
@@ -383,14 +406,15 @@ async function runIntakeCrmActions({
             date: meetingRequest.date,
             time: meetingRequest.time,
             location,
+            timezone: bookingTimezone,
           });
         }
       } catch (error) {
         console.warn('WhatsApp intake meeting booking failed:', error.message);
         const created = await findLeadMeetingAt({
           leadId,
-          date: meetingRequest.date,
-          time: meetingRequest.time,
+          date: storedWhen.date,
+          time: storedWhen.time,
         }).catch(() => null);
         if (created) {
           nextSession.intake_meeting_id = created.id;
@@ -407,6 +431,7 @@ async function runIntakeCrmActions({
           date: meetingRequest.date,
           time: meetingRequest.time,
           offers: formatSlotOffers(offers, language),
+          timezone: country?.timezone || meetingRequest.timezone || nextSession.client_timezone || null,
         });
       }
     } else {
