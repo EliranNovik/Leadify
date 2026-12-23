@@ -31,8 +31,11 @@ function normalizeMeetingDate(value, { timezone = 'Asia/Jerusalem', now = null }
   if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
 
   const lower = raw.toLowerCase();
-  if (/\b(today|היום)\b/i.test(raw)) return current.toFormat('yyyy-MM-dd');
-  if (/\b(tomorrow|tmrw|מחר)\b/i.test(raw)) return current.plus({ days: 1 }).toFormat('yyyy-MM-dd');
+  const today = mentionsToday(raw);
+  const tomorrow = mentionsTomorrow(raw);
+  if (today && tomorrow) return null;
+  if (today) return current.toFormat('yyyy-MM-dd');
+  if (tomorrow) return current.plus({ days: 1 }).toFormat('yyyy-MM-dd');
 
   const iso = DateTime.fromISO(raw, { zone });
   if (iso.isValid && /^\d{4}-\d{2}-\d{2}/.test(raw)) return iso.toFormat('yyyy-MM-dd');
@@ -54,30 +57,115 @@ function normalizeMeetingDate(value, { timezone = 'Asia/Jerusalem', now = null }
   const dayMonth = DateTime.fromFormat(`${raw.replace(/,/g, '')} ${current.year}`, 'd LLLL yyyy', { zone, locale: 'en' });
   if (dayMonth.isValid) return dayMonth.toFormat('yyyy-MM-dd');
 
-  if (/\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/.test(lower)) {
-    const weekday = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
-      .findIndex((day) => lower.includes(day));
-    if (weekday >= 0) {
-      const target = weekday === 0 ? 7 : weekday;
-      let candidate = current.startOf('day');
-      const delta = (target - candidate.weekday + 7) % 7;
-      candidate = candidate.plus({ days: delta === 0 ? 7 : delta });
-      return candidate.toFormat('yyyy-MM-dd');
-    }
+  const weekdayNames = [
+    ['sunday', 'воскресенье', 'неділя', 'الأحد', 'dimanche', 'domingo', 'sonntag'],
+    ['monday', 'понедельник', 'понеділок', 'الاثنين', 'lundi', 'lunes', 'montag', 'segunda'],
+    ['tuesday', 'вторник', 'вівторок', 'الثلاثاء', 'mardi', 'martes', 'dienstag', 'terça'],
+    ['wednesday', 'среда', 'середа', 'الأربعاء', 'mercredi', 'miércoles', 'mittwoch', 'quarta'],
+    ['thursday', 'четверг', 'четвер', 'الخميس', 'jeudi', 'jueves', 'donnerstag', 'quinta'],
+    ['friday', 'пятница', 'пʼятниця', "п'ятниця", 'الجمعة', 'vendredi', 'viernes', 'freitag', 'sexta'],
+    ['saturday', 'суббота', 'субота', 'السبت', 'samedi', 'sábado', 'samstag'],
+  ];
+  const weekday = weekdayNames.findIndex((names) => names.some((name) => (
+    /[a-z]/i.test(name) ? new RegExp(`\\b${name}\\b`, 'i').test(raw) : raw.includes(name)
+  )));
+  if (weekday >= 0) {
+    const target = weekday === 0 ? 7 : weekday;
+    let candidate = current.startOf('day');
+    const delta = (target - candidate.weekday + 7) % 7;
+    candidate = candidate.plus({ days: delta === 0 ? 7 : delta });
+    return candidate.toFormat('yyyy-MM-dd');
   }
 
   return null;
 }
 
-function collectMeetingTexts({ output, inboundText, messages }) {
-  const texts = [
-    inboundText,
-    output?.meeting?.date && output?.meeting?.time
-      ? `${output.meeting.date} ${output.meeting.time}`
-      : null,
-    output?.meeting?.date,
-    output?.meeting?.time,
-  ];
+function mentionsAny(value, latinWords, otherWords) {
+  const raw = String(value || '');
+  if (latinWords.length && new RegExp(`\\b(?:${latinWords.join('|')})\\b`, 'i').test(raw)) return true;
+  return otherWords.some((word) => raw.includes(word));
+}
+
+function mentionsToday(value) {
+  return mentionsAny(
+    value,
+    ['today', 'hoy', 'hoje', 'heute'],
+    ['היום', 'сегодня', 'сьогодні', 'اليوم', "aujourd'hui", 'aujourd’hui'],
+  );
+}
+
+function mentionsTomorrow(value) {
+  const raw = String(value || '');
+  if (/\bmorgen\b/i.test(raw) && !/(guten morgen|am morgen|morgen früh)/i.test(raw)) return true;
+  if (/\bmañana\b/i.test(raw) && !/(por la mañana|de la mañana)/i.test(raw)) return true;
+  return mentionsAny(
+    raw,
+    ['tomorrow', 'tmrw', 'demain'],
+    ['מחר', 'завтра', 'غدا', 'غداً', 'بكرة', 'بكره', 'amanhã'],
+  );
+}
+
+function parseAfterTime(value) {
+  const raw = String(value || '');
+  const match = raw.match(/(?:after|אחרי|после|після|después de|depois de|après|nach|بعد)\s*(?:the\s+)?(?:hour|hora|heure|uhr|שעה|השעה|часа|години|الساعة)?\s*(\d{1,2})(?:[:.]([0-5]\d))?/i);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2] || 0);
+  if (!Number.isFinite(hour) || hour > 23) return null;
+  return padTime(hour, minute);
+}
+
+function parseMeetingAvailability(value, { timezone = 'Asia/Jerusalem', now = null } = {}) {
+  const raw = String(value || '').trim();
+  const zone = timezone || 'Asia/Jerusalem';
+  const current = now ? DateTime.fromISO(now, { zone }) : DateTime.now().setZone(zone);
+  const dates = [];
+  if (current.isValid) {
+    if (mentionsToday(raw)) dates.push(current.toFormat('yyyy-MM-dd'));
+    if (mentionsTomorrow(raw)) dates.push(current.plus({ days: 1 }).toFormat('yyyy-MM-dd'));
+    const exactDate = normalizeMeetingDate(raw, { timezone: zone, now });
+    if (exactDate && !dates.includes(exactDate)) dates.push(exactDate);
+  }
+  const afterTime = parseAfterTime(raw);
+  const evening = /(evening|tonight|בערב|הערב|שעות הערב|вечером|вечер|ввечері|مساء|soir|noche|abend|noite)/i.test(raw);
+  const nextWeek = /(next week|שבוע הבא|следующ\w*\s+недел|наступн\w*\s+тижн|الأسبوع القادم|semaine prochaine|próxima semana|nächste woche|proxima semana)/i.test(raw);
+  const exactTime = afterTime ? null : normalizeMeetingTime(raw);
+  const window = Boolean(
+    dates.length > 1
+    || afterTime
+    || nextWeek
+    || (evening && !exactTime)
+    || (dates.length === 1 && !exactTime)
+    || (afterTime && !dates.length),
+  );
+  return {
+    dates,
+    afterTime,
+    exactTime,
+    evening,
+    nextWeek,
+    window,
+  };
+}
+
+function filterSlotsForAvailability(offers, availability) {
+  if (!availability?.window) return offers || [];
+  return (offers || [])
+    .map((offer) => ({
+      ...offer,
+      times: (offer.times || []).filter((time) => {
+        const clock = String(time || '').slice(0, 5);
+        if (availability.dates?.length && !availability.dates.includes(offer.date)) return false;
+        if (availability.afterTime && clock < availability.afterTime) return false;
+        if (availability.evening && !availability.afterTime && clock < '17:00') return false;
+        return true;
+      }),
+    }))
+    .filter((offer) => offer.times.length);
+}
+
+function collectMeetingTexts({ inboundText, messages }) {
+  const texts = [inboundText];
   for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
     if (String(messages[index]?.direction || '') !== 'in') continue;
     texts.push(messages[index]?.message || messages[index]?.text || messages[index]?.transcript);
@@ -86,25 +174,39 @@ function collectMeetingTexts({ output, inboundText, messages }) {
 }
 
 function resolveMeetingWhen({ output, inboundText, messages, timezone, now = null } = {}) {
-  const meeting = output?.meeting && typeof output.meeting === 'object' ? output.meeting : {};
-  let date = normalizeMeetingDate(meeting.date, { timezone, now });
-  let time = normalizeMeetingTime(meeting.time);
-  const texts = collectMeetingTexts({ output, inboundText, messages });
-
-  if (!date || !time) {
-    for (const text of texts) {
-      if (!date) date = normalizeMeetingDate(text, { timezone, now });
-      if (!time) time = normalizeMeetingTime(text);
-      if (date && time) break;
-    }
+  const availability = parseMeetingAvailability(inboundText, { timezone, now });
+  if (availability.window) {
+    return {
+      date: availability.dates.length === 1 ? availability.dates[0] : null,
+      time: availability.exactTime,
+      clientGaveDate: availability.dates.length === 1,
+      clientGaveTime: Boolean(availability.exactTime),
+      confirmed: false,
+      availability,
+    };
   }
 
-  const clientGaveWhen = Boolean(normalizeMeetingTime(inboundText) || normalizeMeetingDate(inboundText, { timezone, now }));
-  const modelConfirmed = meeting.confirmed === true || meeting.book === true || meeting.requested === true;
+  let date = null;
+  let time = null;
+  const texts = collectMeetingTexts({ inboundText, messages });
+
+  for (const text of texts) {
+    const parsed = parseMeetingAvailability(text, { timezone, now });
+    if (parsed.window) continue;
+    if (!date) date = normalizeMeetingDate(text, { timezone, now });
+    if (!time) time = parsed.exactTime || normalizeMeetingTime(text);
+    if (date && time) break;
+  }
+
+  const clientGaveDate = Boolean(date);
+  const clientGaveTime = Boolean(time);
   return {
     date,
     time,
-    confirmed: Boolean(date && time && (modelConfirmed || clientGaveWhen || (meeting.date && meeting.time))),
+    clientGaveDate,
+    clientGaveTime,
+    confirmed: Boolean(clientGaveDate && clientGaveTime),
+    availability,
   };
 }
 
@@ -142,6 +244,8 @@ function pickOfferedSlotTimes(slots, limit = 6) {
 module.exports = {
   normalizeMeetingTime,
   normalizeMeetingDate,
+  parseMeetingAvailability,
+  filterSlotsForAvailability,
   resolveMeetingWhen,
   intervalSlotTimes,
   pickOfferedSlotTimes,

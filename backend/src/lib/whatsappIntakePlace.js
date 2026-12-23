@@ -177,7 +177,7 @@ function findPlaceInText(text, { countryIso = null } = {}) {
   for (const key of PLACE_KEYS) {
     if (!textHasPlace(normalized, key)) continue;
     const place = PLACE_TIMEZONES[key];
-    if (expectedIso && place.iso !== expectedIso && countryHasMultipleTimezones(expectedIso)) continue;
+    if (expectedIso && place.iso !== expectedIso) continue;
     if (key === 'washington' && /washington state/.test(normalized)) continue;
     return { ...place };
   }
@@ -193,8 +193,14 @@ function extractPlaceHint(text) {
   return extractCountryHint(value);
 }
 
+function normalizeLocationText(text) {
+  return String(text || '')
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .trim();
+}
+
 function looksLikeCurrentLocationAnswer(text) {
-  const value = String(text || '').trim();
+  const value = normalizeLocationText(text);
   if (!value) return false;
   if (/(i am in|i'm in|i live in|i am from|i'm from|currently in|based in|located in|אני ב|אני מ|אני נמצא|אני נמצאת|גר ב|גרה ב|נמצא ב|נמצאת ב)/i.test(value)) {
     return true;
@@ -208,21 +214,17 @@ function looksLikeCurrentLocationAnswer(text) {
   return normalized === city || normalized.split(' ').length <= 3;
 }
 
-function collectPlaceTexts({ session, output, inboundText, messages }) {
+function collectPlaceTexts({ session, inboundText, messages }) {
   const texts = [];
-  if (looksLikeCurrentLocationAnswer(inboundText)) texts.push(inboundText);
+  if (looksLikeCurrentLocationAnswer(inboundText)) texts.push(normalizeLocationText(inboundText));
   for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
     if (String(messages[index]?.direction || '') !== 'in') continue;
     const text = messages[index]?.message || messages[index]?.text || messages[index]?.transcript;
-    if (looksLikeCurrentLocationAnswer(text)) texts.push(text);
+    if (looksLikeCurrentLocationAnswer(text)) texts.push(normalizeLocationText(text));
   }
-  texts.push(
-    output?.meeting?.city,
-    output?.meeting?.place,
-    output?.meeting?.country,
-    session?.client_city,
-    session?.client_country,
-  );
+  if (!texts.length) {
+    texts.push(session?.client_city, session?.client_country);
+  }
   return texts.filter(Boolean);
 }
 
@@ -261,7 +263,7 @@ async function resolveClientPlace({ session, output, inboundText, messages }) {
     };
   }
 
-  const texts = collectPlaceTexts({ session, output, inboundText, messages });
+  const texts = collectPlaceTexts({ session, inboundText, messages });
   let country = null;
   let cityPlace = null;
 

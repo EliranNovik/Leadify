@@ -35,9 +35,15 @@ function detectTextLanguage(text) {
   const value = String(text || '');
   const hebrew = (value.match(/[\u0590-\u05FF]/g) || []).length;
   const latin = (value.match(/[A-Za-z]/g) || []).length;
-  if (hebrew >= 2 && hebrew >= latin) return 'he';
+  const cyrillic = (value.match(/[\u0400-\u04FF]/g) || []).length;
+  const arabic = (value.match(/[\u0600-\u06FF]/g) || []).length;
+  if (hebrew >= 2 && hebrew >= latin && hebrew >= cyrillic && hebrew >= arabic) return 'he';
+  if (cyrillic >= 2 && cyrillic >= latin && cyrillic >= arabic) return 'ru';
+  if (arabic >= 2 && arabic >= latin) return 'ar';
   if (latin >= 2 && latin > hebrew) return 'en';
   if (hebrew > 0) return 'he';
+  if (cyrillic > 0) return 'ru';
+  if (arabic > 0) return 'ar';
   if (latin > 0) return 'en';
   return null;
 }
@@ -45,6 +51,8 @@ function detectTextLanguage(text) {
 function languageLabel(code) {
   if (code === 'he') return 'Hebrew';
   if (code === 'en') return 'English';
+  if (code === 'ru') return 'Russian';
+  if (code === 'ar') return 'Arabic';
   return code || '';
 }
 

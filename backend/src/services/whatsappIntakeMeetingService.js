@@ -1,5 +1,5 @@
 const { DateTime } = require('luxon');
-const { pickOfferedSlotTimes } = require('../lib/whatsappIntakeMeetingTime');
+const { pickOfferedSlotTimes, filterSlotsForAvailability } = require('../lib/whatsappIntakeMeetingTime');
 const { clientLocalToJerusalem } = require('../lib/bookingTimezone');
 const store = require('./whatsappIntakeStore');
 
@@ -45,6 +45,51 @@ async function offeredSlotsForDate(leadRef, date, timezone) {
   const sameDayTimes = pickOfferedSlotTimes((sameDay.slots || []).map(normalizeSlotTime), MAX_OFFERED_SLOTS);
   if (sameDayTimes.length) return [{ date, times: sameDayTimes, timezone: sameDay.timezone || timezone }];
   return upcomingOfficeSlots(leadRef, timezone, 5);
+}
+
+function nextWeekDates(timezone, now = null) {
+  const zone = timezone || 'Asia/Jerusalem';
+  const current = now ? DateTime.fromISO(now, { zone }) : DateTime.now().setZone(zone);
+  const daysUntilSunday = current.weekday === 7 ? 7 : 7 - current.weekday;
+  const start = current.plus({ days: daysUntilSunday }).startOf('day');
+  return Array.from({ length: 5 }, (_, index) => start.plus({ days: index }).toFormat('yyyy-MM-dd'));
+}
+
+async function officeSlotsForAvailability(leadRef, timezone, availability, now = null) {
+  const zone = timezone || 'Asia/Jerusalem';
+  const dates = availability?.nextWeek
+    ? nextWeekDates(zone, now)
+    : (availability?.dates || []);
+  const offers = [];
+  let remaining = MAX_OFFERED_SLOTS;
+  const lookupDates = dates.length
+    ? dates
+    : Array.from({ length: 7 }, (_, index) => DateTime.now().setZone(zone).plus({ days: index }).toFormat('yyyy-MM-dd'));
+
+  for (const date of lookupDates) {
+    if (remaining <= 0) break;
+    try {
+      const result = await bookingApi().getOfficeAvailableSlots(leadRef, date, zone);
+      const times = pickOfferedSlotTimes((result.slots || []).map(normalizeSlotTime), remaining);
+      if (times.length) {
+        offers.push({ date, times, timezone: result.timezone || zone });
+        remaining -= times.length;
+      }
+    } catch (error) {
+      console.warn('WhatsApp intake slot lookup failed:', error.message);
+    }
+  }
+
+  const filtered = filterSlotsForAvailability(offers, { ...availability, dates: dates.length ? dates : availability?.dates });
+  if (filtered.length) {
+    let used = 0;
+    return filtered.map((offer) => {
+      const times = offer.times.slice(0, Math.max(0, MAX_OFFERED_SLOTS - used));
+      used += times.length;
+      return { ...offer, times };
+    }).filter((offer) => offer.times.length);
+  }
+  return upcomingOfficeSlots(leadRef, zone, 7);
 }
 
 async function loadMeetingById(meetingId) {
@@ -143,6 +188,7 @@ module.exports = {
   upcomingOfficeSlots,
   clientSlotAvailable,
   offeredSlotsForDate,
+  officeSlotsForAvailability,
   bookIntakeMeeting,
   loadMeetingById,
   findLeadMeetingAt,

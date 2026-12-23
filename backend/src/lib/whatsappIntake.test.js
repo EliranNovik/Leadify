@@ -78,6 +78,9 @@ const { countryIsoFromAlias, extractCountryHint } = require('./whatsappIntakeCou
 const {
   resolveMeetingWhen,
   pickOfferedSlotTimes,
+  normalizeMeetingDate,
+  parseMeetingAvailability,
+  filterSlotsForAvailability,
 } = require('./whatsappIntakeMeetingTime');
 const {
   countryHasMultipleTimezones,
@@ -538,6 +541,18 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(extractCountryHint('I am from Canada'), 'Canada');
     assert.equal(parseMeetingLocationChoice('Ramat Gan please'), 'Ramat Gan Office');
     assert.equal(parseMeetingLocationChoice('Teams'), 'Teams');
+    assert.equal(parseMeetingLocationChoice('In the meantime, would you like to book a meeting with the office to discuss the case?', { allowOfficeAlias: true }), null);
+    assert.equal(resolveMeetingLocation({
+      session: {},
+      output: {},
+      inboundText: 'Yes',
+      countryIso: null,
+      language: 'en',
+      messages: [
+        { direction: 'out', message: 'In the meantime, would you like to book a meeting with the office to discuss the case?' },
+        { direction: 'in', message: 'Yes' },
+      ],
+    }), null);
     assert.match(meetingLocationQuestion('en'), /Ramat Gan/);
     assert.match(meetingLocationQuestion('en'), /online/);
     assert.match(meetingLocationQuestion('he'), /רמת גן/);
@@ -550,7 +565,7 @@ describe('whatsapp intake partner referral', () => {
       ensureMeetingLocationQuestion('Would you prefer the meeting at our office in *Ramat Gan*, or *online*?', 'en'),
       meetingLocationQuestion('en'),
     );
-    assert.equal(meetingLocationStep({ language: 'en', countryIso: null, location: null }), 'israel_presence');
+    assert.equal(meetingLocationStep({ language: 'en', countryIso: null, location: null }), null);
     assert.equal(meetingLocationStep({ language: 'he', countryIso: null, location: null }), 'office_or_online');
     assert.equal(meetingLocationStep({ language: 'en', countryIso: 'IL', location: null }), 'office_or_online');
     assert.equal(meetingLocationStep({ language: 'en', countryIso: 'CH', location: null }), null);
@@ -647,6 +662,60 @@ describe('whatsapp intake partner referral', () => {
     });
     assert.equal(later.date, '2026-12-24');
     assert.equal(later.time, '20:00');
+
+    const timeOnly = resolveMeetingWhen({
+      output: { meeting: { date: '2026-12-27', time: '13:00', confirmed: true } },
+      inboundText: 'At 1pm',
+      messages: [{ direction: 'in', message: 'At 1pm' }],
+      timezone: 'Europe/Berlin',
+      now: '2026-12-23T13:16:00',
+    });
+    assert.equal(timeOnly.time, '13:00');
+    assert.equal(timeOnly.date, null);
+    assert.equal(timeOnly.confirmed, false);
+
+    assert.equal(normalizeMeetingDate('מחר', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
+    assert.equal(normalizeMeetingDate('היום', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-23');
+    assert.equal(normalizeMeetingDate('היום ומחר', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), null);
+
+    const hebrewWindow = resolveMeetingWhen({
+      output: { meeting: { requested: true } },
+      inboundText: 'בשעות הערב היום ומחר במידה וצריך את שנינו במידה ורק אותי ניתן גם מחר אחרי השעה 12:00',
+      messages: [{ direction: 'in', message: 'בשעות הערב היום ומחר במידה וצריך את שנינו במידה ורק אותי ניתן גם מחר אחרי השעה 12:00' }],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-23T13:19:00',
+    });
+    assert.equal(hebrewWindow.confirmed, false);
+    assert.equal(hebrewWindow.availability.window, true);
+    assert.deepEqual(hebrewWindow.availability.dates, ['2026-12-23', '2026-12-24']);
+    assert.equal(hebrewWindow.availability.afterTime, '12:00');
+    assert.equal(hebrewWindow.availability.evening, true);
+    assert.deepEqual(
+      filterSlotsForAvailability([
+        { date: '2026-12-23', times: ['16:00', '17:00', '18:00'] },
+        { date: '2026-12-24', times: ['11:00', '12:00', '17:30'] },
+        { date: '2026-12-27', times: ['10:00'] },
+      ], hebrewWindow.availability),
+      [
+        { date: '2026-12-23', times: ['16:00', '17:00', '18:00'] },
+        { date: '2026-12-24', times: ['12:00', '17:30'] },
+      ],
+    );
+    assert.equal(parseMeetingAvailability('next week', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }).nextWeek, true);
+    assert.equal(normalizeMeetingDate('завтра', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
+    assert.equal(normalizeMeetingDate('demain', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
+    assert.equal(normalizeMeetingDate('mañana', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
+    const russianWhen = resolveMeetingWhen({
+      inboundText: 'завтра в 15:00',
+      messages: [{ direction: 'in', message: 'завтра в 15:00' }],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-23T13:19:00',
+    });
+    assert.equal(russianWhen.date, '2026-12-24');
+    assert.equal(russianWhen.time, '15:00');
+    assert.equal(russianWhen.confirmed, true);
+    assert.equal(clientAskedForMeeting('Хочу встречу онлайн'), true);
+    assert.equal(parseMeetingLocationChoice('онлайн'), 'Teams');
     assert.deepEqual(pickOfferedSlotTimes(['08:00', '08:01', '08:30', '09:00', '09:15']), ['08:00', '08:30', '09:00']);
     assert.deepEqual(
       pickOfferedSlotTimes(['02:00', '04:00', '06:30', '08:30', '11:00', '13:00', '21:00']),
@@ -711,6 +780,19 @@ describe('whatsapp intake partner referral', () => {
     });
     assert.equal(familyOrigin, null);
 
+    const germanyAfterJerusalem = await resolveClientPlace({
+      session: { client_country: 'IL', client_city: 'Jerusalem', client_timezone: 'Asia/Jerusalem' },
+      output: { meeting: { city: 'Jerusalem', country: 'IL' } },
+      inboundText: 'At 1pm',
+      messages: [
+        { direction: 'in', message: "I'm in germany" },
+        { direction: 'in', message: 'At 1pm' },
+      ],
+    });
+    assert.equal(germanyAfterJerusalem?.iso, 'DE');
+    assert.equal(germanyAfterJerusalem?.timezone, 'Europe/Berlin');
+    assert.equal(germanyAfterJerusalem?.city, null);
+
     const movedToTelAviv = await resolveClientPlace({
       session: { client_country: 'DE', client_city: 'Berlin', client_timezone: 'Europe/Berlin' },
       output: { meeting: { city: 'Berlin', country: 'DE' } },
@@ -731,10 +813,7 @@ describe('whatsapp intake partner referral', () => {
       inboundText: 'I did conversion in New York',
       messages: [{ direction: 'in', message: 'I did conversion in New York' }],
     });
-    assert.equal(conversionCity?.iso, 'US');
-    assert.equal(conversionCity?.city, null);
-    assert.equal(conversionCity?.needsCity, true);
-    assert.equal(conversionCity?.timezone, null);
+    assert.equal(conversionCity, null);
 
     const namedNewYork = await resolveClientPlace({
       session: {},
@@ -883,6 +962,8 @@ describe('whatsapp intake media', () => {
     assert.match(hebrew, /אזרחות/);
     assert.equal(/Voice message$/.test(hebrew), false);
     assert.equal(detectTextLanguage('I need help with citizenship'), 'en');
+    assert.equal(detectTextLanguage('Хочу встречу завтра'), 'ru');
+    assert.equal(detectTextLanguage('أريد موعدا غدا'), 'ar');
     assert.equal(conversationLanguage([
       { direction: 'in', message_type: 'audio', voice_note: true, message: 'Voice message', detectedLanguage: 'he' },
     ], {}), 'he');
