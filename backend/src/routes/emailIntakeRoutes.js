@@ -1,0 +1,29 @@
+const express = require('express');
+const controller = require('../controllers/emailIntakeController');
+const { requireStaff, requireSuperuser } = require('../lib/adminAuth');
+
+const router = express.Router();
+
+router.use((req, res, next) => {
+  delete req.headers['if-none-match'];
+  delete req.headers['if-modified-since'];
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.set('Pragma', 'no-cache');
+  next();
+});
+
+router.get('/runtime', requireStaff, controller.getRuntime);
+router.get('/session', requireStaff, controller.getSession);
+router.post('/takeover', requireStaff, controller.takeover);
+router.post('/pause', requireStaff, controller.pause);
+router.post('/resume', requireStaff, controller.resume);
+router.post('/override-category', requireStaff, controller.overrideCategory);
+router.post('/release-override', requireStaff, controller.releaseOverride);
+router.post('/approve-suggestion', requireStaff, controller.approveSuggestion);
+router.post('/staff-send', requireStaff, controller.staffSend);
+
+router.get('/admin/config', requireSuperuser, controller.getAdminConfig);
+router.post('/admin/config', requireSuperuser, controller.saveAdminConfig);
+router.post('/admin/playground', requireSuperuser, controller.playground);
+
+module.exports = router;

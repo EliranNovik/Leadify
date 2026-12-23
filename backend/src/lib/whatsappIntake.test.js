@@ -259,6 +259,12 @@ describe('whatsapp intake send and takeover guards', () => {
     ];
     assert.equal(countIntakeQuestionsAsked(asked), 5);
     assert.equal(intakeQuestionState(asked).phase, 'handover');
+    const emailRounds = [
+      { direction: 'out', sender_name: 'Intake Assistant', message: '1. Which family member?\n2. Did they hold citizenship?\n3. When did they leave?' },
+      { direction: 'out', sender_name: 'Intake Assistant', message: 'Which city are you currently in?\n1. Why did he leave in 1934?' },
+    ];
+    assert.equal(intakeQuestionState(emailRounds, null, { channel: 'email' }).phase, 'handover');
+    assert.equal(intakeQuestionState(emailRounds.slice(0, 1), null, { channel: 'email' }).phase, 'collecting');
     const formatted = formatIntakeWhatsAppReply(
       'Thank you.\n\nWhich other documents do you have?',
       { alreadyIntroduced: true, phase: 'handover', language: 'en' },
@@ -500,6 +506,20 @@ describe('whatsapp intake partner referral', () => {
       categoryConfig: [],
       handedOver: false,
     }), false);
+    assert.equal(shouldCreateIntakeLead({
+      session: { ...session, lifecycle: 'collecting' },
+      output: { ...output, intakeStatus: 'collecting' },
+      categoryConfig: [],
+      handedOver: false,
+      allowBeforeHandover: true,
+    }), true);
+    assert.equal(shouldOfferIntakeMeeting({
+      session: { ...session, lifecycle: 'collecting' },
+      output: { ...output, intakeStatus: 'collecting' },
+      categoryConfig: [],
+      handedOver: false,
+      allowBeforeHandover: true,
+    }), true);
     assert.deepEqual(parseMeetingRequest({
       meeting: { requested: true, confirmed: true, date: '2026-12-28', time: '10:00' },
     }, 'Yes, please book it'), {
@@ -869,6 +889,7 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(clientAskedMeetingCost('האם הפגישה בחינם או בתשלום?'), true);
     assert.equal(clientAskedForMeeting('Is the meeting free or paid?'), false);
     assert.equal(clientAskedForMeeting('I would like to book a meeting'), true);
+    assert.equal(clientAskedForMeeting('Can we book a meeting?'), true);
     assert.equal(clientAskedMeetingCost('Is it free?', { meeting_offer_asked_at: '2026-12-23T09:00:00.000Z' }), true);
     assert.match(meetingCostReply('en'), /mostly free/);
     assert.match(meetingCostReply('en'), /before the meeting/);

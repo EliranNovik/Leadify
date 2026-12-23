@@ -66,16 +66,16 @@ function meetingBookingInProgress({ session, inboundText, meetingRequest, reply,
   return Boolean(session?.meeting_offer_asked_at && clientAcceptedMeeting(inboundText));
 }
 
-async function persistClientCountry(session, countryIso, persist) {
+async function persistClientCountry(session, countryIso, persist, sessionStore = store) {
   if (!persist || !session?.id || !countryIso || session.client_country === countryIso) return;
   try {
-    await store.updateSession(session.id, { client_country: countryIso });
+    await sessionStore.updateSession(session.id, { client_country: countryIso });
   } catch (error) {
-    console.warn('WhatsApp intake could not store client country:', error.message);
+    console.warn('Intake could not store client country:', error.message);
   }
 }
 
-async function persistClientPlace(session, place, persist) {
+async function persistClientPlace(session, place, persist, sessionStore = store) {
   if (!persist || !session?.id || !place) return;
   const patch = {};
   if (place.city && session.client_city !== place.city) patch.client_city = place.city;
@@ -85,18 +85,18 @@ async function persistClientPlace(session, place, persist) {
   if (place.timezone && session.client_timezone !== place.timezone) patch.client_timezone = place.timezone;
   if (!Object.keys(patch).length) return;
   try {
-    await store.updateSession(session.id, patch);
+    await sessionStore.updateSession(session.id, patch);
   } catch (error) {
-    console.warn('WhatsApp intake could not store client place:', error.message);
+    console.warn('Intake could not store client place:', error.message);
   }
 }
 
-async function persistMeetingLocation(session, location, persist) {
+async function persistMeetingLocation(session, location, persist, sessionStore = store) {
   if (!persist || !session?.id || !location || session.meeting_location === location) return;
   try {
-    await store.updateSession(session.id, { meeting_location: location });
+    await sessionStore.updateSession(session.id, { meeting_location: location });
   } catch (error) {
-    console.warn('WhatsApp intake could not store meeting location:', error.message);
+    console.warn('Intake could not store meeting location:', error.message);
   }
 }
 
@@ -162,8 +162,12 @@ async function runIntakeCrmActions({
   categoryName,
   persist = true,
   prepareOnly = false,
+  channel = 'whatsapp',
+  sessionStore = store,
+  createLead = createIntakeLead,
 }) {
   const optionsPrepareOnly = prepareOnly;
+  const allowBeforeHandover = channel === 'email';
   const language = conversationLanguage(messages, {
     ...session,
     language: session?.language || output?.intake?.language,
@@ -172,7 +176,14 @@ async function runIntakeCrmActions({
   const eligible = categoryLooksEligible({ session, output, categoryConfig, messages, categoryName });
   const meetingRequest = parseMeetingRequest(output, inboundText);
   const askedCost = clientAskedMeetingCost(inboundText, session);
-  const askedToBook = clientAskedToBookMeeting(inboundText) || (meetingRequest.requested && !askedCost);
+  const earlierEmailAskedToBook = channel === 'email' && (messages || []).some((row) => {
+    if (String(row?.direction || '') !== 'in') return false;
+    const text = row.transcript || row.message || row.text || '';
+    return clientAskedToBookMeeting(text) || clientAskedForMeeting(text);
+  });
+  const askedToBook = clientAskedToBookMeeting(inboundText)
+    || (meetingRequest.requested && !askedCost)
+    || earlierEmailAskedToBook;
   let reply = stripTimezoneAsk(String(output?.reply || '').trim());
   let nextSession = { ...session };
   const result = {
@@ -206,8 +217,8 @@ async function runIntakeCrmActions({
     if (country.city) nextSession.client_city = country.city;
     else if (previousCountry && previousCountry !== country.iso) nextSession.client_city = null;
     if (country.timezone) nextSession.client_timezone = country.timezone;
-    await persistClientCountry(session, country.iso, persist && !optionsPrepareOnly);
-    await persistClientPlace(session, country, persist && !optionsPrepareOnly);
+    await persistClientCountry(session, country.iso, persist && !optionsPrepareOnly, sessionStore);
+    await persistClientPlace(session, country, persist && !optionsPrepareOnly, sessionStore);
   }
 
   const meetingWhen = resolveMeetingWhen({
@@ -242,7 +253,7 @@ async function runIntakeCrmActions({
   if (location) {
     nextSession.meeting_location = location;
     meetingRequest.location = location;
-    await persistMeetingLocation(session, location, persist && !optionsPrepareOnly);
+    await persistMeetingLocation(session, location, persist && !optionsPrepareOnly, sessionStore);
   }
   const locationStep = meetingLocationStep({
     language,
@@ -264,7 +275,7 @@ async function runIntakeCrmActions({
     return result;
   }
 
-  if (!handedOver) {
+  if (!handedOver && !allowBeforeHandover) {
     result.reply = withCostAnswer(reply);
     result.session = nextSession;
     return result;
@@ -282,9 +293,13 @@ async function runIntakeCrmActions({
   } else if (bookingInProgress && locationStep === 'israel_presence') {
     reply = ensureIsraelPresenceQuestion(reply, language);
   } else if (bookingInProgress && !country?.iso && location !== 'Ramat Gan Office') {
-    reply = ensureMeetingPlaceQuestion(reply, language);
+    reply = channel === 'email'
+      ? require('../lib/emailIntakeFormat').ensureEmailMeetingPlaceAndTime(reply, language)
+      : ensureMeetingPlaceQuestion(reply, language);
   } else if (bookingInProgress && country?.needsCity) {
-    reply = ensureMeetingCityQuestion(reply, language, country.iso);
+    reply = channel === 'email'
+      ? require('../lib/emailIntakeFormat').ensureEmailMeetingPlaceAndTime(reply, language)
+      : ensureMeetingCityQuestion(reply, language, country.iso);
   } else if (bookingInProgress && (country?.timezone || location === 'Ramat Gan Office') && location && meetingRequest.clientGaveTime && !meetingRequest.clientGaveDate) {
     reply = ensureMeetingDateQuestion(reply, language, meetingRequest.time);
   } else if (bookingInProgress && (country?.timezone || location === 'Ramat Gan Office') && location && meetingRequest.clientGaveDate && !meetingRequest.clientGaveTime) {
@@ -295,7 +310,7 @@ async function runIntakeCrmActions({
   result.reply = reply;
 
   if (optionsPrepareOnly) {
-    if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName })) {
+    if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
       result.reply = ensureMeetingOffer(reply, language);
       result.offeredMeeting = true;
     }
@@ -303,9 +318,9 @@ async function runIntakeCrmActions({
     return result;
   }
 
-  if (persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName })) {
+  if (persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
     try {
-      result.lead = await createIntakeLead({
+      result.lead = await createLead({
         conversation,
         session: nextSession,
         phone,
@@ -317,7 +332,7 @@ async function runIntakeCrmActions({
     } catch (error) {
       console.warn('WhatsApp intake lead create failed:', error.message);
     }
-  } else if (!persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName })) {
+  } else if (!persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
     nextSession.intake_created_lead_id = nextSession.intake_created_lead_id || 'playground';
     result.lead = { created: true, leadId: 'playground', simulated: true };
   }
@@ -434,7 +449,8 @@ async function runIntakeCrmActions({
           leadNumber,
           leadId,
           meeting: meetingRequest,
-          notes: nextSession.inquiry_summary,
+          notes: nextSession.inquiry_summary || (channel === 'email' ? 'Booked via Email intake' : 'Booked via WhatsApp intake'),
+          sessionStore,
         });
         if (result.meeting?.booked) {
           nextSession.intake_meeting_id = result.meeting.meeting?.id || nextSession.intake_meeting_id;
@@ -491,12 +507,12 @@ async function runIntakeCrmActions({
     return result;
   }
 
-  if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName })) {
+  if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
     result.reply = ensureMeetingOffer(reply, language);
     result.offeredMeeting = true;
     if (persist) {
       try {
-        await store.updateSession(session.id, { meeting_offer_asked_at: new Date().toISOString() });
+        await sessionStore.updateSession(session.id, { meeting_offer_asked_at: new Date().toISOString() });
       } catch (error) {
         console.warn('WhatsApp intake could not store meeting offer:', error.message);
       }

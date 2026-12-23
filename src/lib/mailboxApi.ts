@@ -130,6 +130,8 @@ export interface BackendSendEmailPayload {
   replyMode?: 'reply' | 'replyAll' | null;
   attachments?: BackendAttachmentPayload[];
   importance?: 'low' | 'normal' | 'high';
+  sendAsMailbox?: string;
+  sendAsName?: string;
   context?: {
     clientId?: string | number | null;
     legacyLeadId?: number | null;

@@ -1,4 +1,6 @@
 const graphMailboxSyncService = require('../services/graphMailboxSyncService');
+const emailIntakeStore = require('../services/emailIntakeStore');
+const { OFFICE_EMAIL } = require('../lib/emailIntakeRelevance');
 
 const emailController = {
   async list(req, res) {
@@ -97,7 +99,13 @@ const emailController = {
         return res.status(400).json({ success: false, error: 'userId is required' });
       }
 
-      const result = await graphMailboxSyncService.sendEmail(userId, message);
+      let sendUserId = userId;
+      if (String(message.sendAsMailbox || '').trim().toLowerCase() === OFFICE_EMAIL) {
+        const officeUserId = await emailIntakeStore.resolveOfficeMailboxUserId();
+        if (officeUserId) sendUserId = officeUserId;
+      }
+
+      const result = await graphMailboxSyncService.sendEmail(sendUserId, message);
       res.status(200).json({ success: true, data: result });
     } catch (error) {
       console.error('❌ Send email error:', error);

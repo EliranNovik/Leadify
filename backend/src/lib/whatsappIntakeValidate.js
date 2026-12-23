@@ -32,18 +32,26 @@ function validateStructuredOutput(raw, {
   phase = 'collecting',
   remainingQuestions = 2,
   language = 'en',
+  channel = 'whatsapp',
 } = {}) {
   if (!raw || typeof raw !== 'object') {
     return { ok: false, error: 'Structured output must be an object' };
   }
-  const reply = typeof raw.reply === 'string' ? formatIntakeWhatsAppReply(raw.reply, {
-    alreadyIntroduced,
-    alreadyMentionedLegalReview,
-    phase,
-    remainingQuestions,
-    language,
-  }) : '';
-  if (!reply) return { ok: false, error: 'reply is required' };
+  const shouldReply = raw.shouldReply ?? raw.should_reply;
+  const classificationStatus = String(raw.classification?.status || '');
+  const skipReply = channel === 'email' && (shouldReply === false || classificationStatus === 'unrelated');
+  const reply = typeof raw.reply === 'string'
+    ? (channel === 'email'
+      ? String(raw.reply || '').trim()
+      : formatIntakeWhatsAppReply(raw.reply, {
+        alreadyIntroduced,
+        alreadyMentionedLegalReview,
+        phase,
+        remainingQuestions,
+        language,
+      }))
+    : '';
+  if (!reply && !skipReply) return { ok: false, error: 'reply is required' };
   if (FORBIDDEN_REPLY.test(reply)) {
     return { ok: false, error: 'reply violates legal intake limits' };
   }
@@ -115,6 +123,8 @@ function validateStructuredOutput(raw, {
       eligibilityPlausible: raw.eligibilityPlausible ?? raw.eligibility_plausible ?? null,
       meeting: raw.meeting && typeof raw.meeting === 'object' ? raw.meeting : null,
       clientEmail: raw.clientEmail || raw.client_email || raw.intake?.clientEmail || null,
+      shouldReply: skipReply ? false : (shouldReply !== false),
+      skipReason: raw.skipReason || raw.skip_reason || (skipReply ? 'unrelated' : null),
     },
   };
 }

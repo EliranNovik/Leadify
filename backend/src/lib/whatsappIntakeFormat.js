@@ -43,6 +43,15 @@ function countIntakeQuestionsAsked(messages) {
   return count;
 }
 
+function countEmailCollectingReplies(messages) {
+  let count = 0;
+  for (const row of messages || []) {
+    if (!isIntakeAssistantOutbound(row)) continue;
+    if (/[?؟]/.test(messageText(row))) count += 1;
+  }
+  return count;
+}
+
 function lastIntakeAssistantText(messages) {
   for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
     if (isIntakeAssistantOutbound(messages[index])) return messageText(messages[index]);
@@ -72,17 +81,20 @@ function conversationLanguage(messages, session) {
   return 'en';
 }
 
-function intakeQuestionState(messages, session) {
+function intakeQuestionState(messages, session, { channel = 'whatsapp' } = {}) {
   const questionsAsked = countIntakeQuestionsAsked(messages);
+  const collectingReplies = channel === 'email' ? countEmailCollectingReplies(messages) : 0;
   const handoverSent = conversationAlreadyHandedOver(messages, session);
   const readyForHandover = handoverSent
     || questionsAsked >= MAX_INTAKE_QUESTIONS
+    || (channel === 'email' && collectingReplies >= 2)
     || String(session?.lifecycle || '') === 'ready_for_review';
   const phase = handoverSent ? 'answering' : readyForHandover ? 'handover' : 'collecting';
   return {
     questionsAsked,
     maxQuestions: MAX_INTAKE_QUESTIONS,
     remainingQuestions: Math.max(0, MAX_INTAKE_QUESTIONS - questionsAsked),
+    collectingReplies,
     handoverSent,
     phase,
     language: conversationLanguage(messages, session),
@@ -262,6 +274,7 @@ module.exports = {
   conversationAlreadyMentionedLegalReview,
   conversationAlreadyHandedOver,
   countIntakeQuestionsAsked,
+  countEmailCollectingReplies,
   conversationLanguage,
   intakeQuestionState,
   formatIntakeWhatsAppReply,

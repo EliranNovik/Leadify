@@ -119,7 +119,7 @@ async function findLeadMeetingAt({ leadId, date, time }) {
   return (data || []).find((row) => !wanted || normalizeSlotTime(row.meeting_time) === wanted) || null;
 }
 
-async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }) {
+async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes, sessionStore = store }) {
   if (session?.intake_meeting_id) {
     const existing = await loadMeetingById(session.intake_meeting_id);
     return {
@@ -140,7 +140,7 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
   });
   if (existing) {
     try {
-      await store.updateSession(session.id, { intake_meeting_id: existing.id });
+      await sessionStore.updateSession(session.id, { intake_meeting_id: existing.id });
     } catch (error) {
       console.warn('WhatsApp intake could not store meeting id:', error.message);
     }
@@ -163,7 +163,7 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
       language: session?.language || null,
     });
     try {
-      await store.updateSession(session.id, { intake_meeting_id: result.meeting?.id || null });
+      await sessionStore.updateSession(session.id, { intake_meeting_id: result.meeting?.id || null });
     } catch (error) {
       console.warn('WhatsApp intake could not store meeting id:', error.message);
     }
@@ -176,7 +176,7 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
     });
     if (!created) throw error;
     try {
-      await store.updateSession(session.id, { intake_meeting_id: created.id });
+      await sessionStore.updateSession(session.id, { intake_meeting_id: created.id });
     } catch (storeError) {
       console.warn('WhatsApp intake could not store meeting id:', storeError.message);
     }

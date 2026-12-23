@@ -5,10 +5,12 @@ import { supabase } from '../../lib/supabase';
 import { buildApiUrl } from '../../lib/api';
 import { fetchWhatsAppTemplates, filterTemplates, type WhatsAppTemplate } from '../../lib/whatsappTemplates';
 import WhatsAppIntakePlayground from './WhatsAppIntakePlayground';
+import EmailIntakePlayground from './EmailIntakePlayground';
 import WhatsAppIntakeActivity from './WhatsAppIntakeActivity';
 
 type Config = Record<string, any>;
 type IntakeTab = 'overview' | 'instructions' | 'categories' | 'testing' | 'activity';
+type IntakeChannel = 'whatsapp' | 'email';
 
 const INSTRUCTION_FIELDS: Array<{ key: string; label: string; hint: string }> = [
   { key: 'system_prompt', label: 'System instructions', hint: 'Core role, legal limits, and reply format.' },
@@ -53,7 +55,12 @@ function categoryTemplateIds(row: any): number[] {
 }
 
 const WhatsAppIntakeManager: React.FC = () => {
+  const [channel, setChannel] = useState<IntakeChannel>('whatsapp');
   const [config, setConfig] = useState<Config | null>(null);
+  const [emailConfig, setEmailConfig] = useState<Config | null>(null);
+  const [emailFailedJobs, setEmailFailedJobs] = useState<any[]>([]);
+  const [emailAudit, setEmailAudit] = useState<any[]>([]);
+  const [testEmailDraft, setTestEmailDraft] = useState('');
   const [categories, setCategories] = useState<any[]>([]);
   const [categoryConfig, setCategoryConfig] = useState<any[]>([]);
   const [failedJobs, setFailedJobs] = useState<any[]>([]);
@@ -86,6 +93,14 @@ const WhatsAppIntakeManager: React.FC = () => {
     setCategoryDrafts(drafts);
     if (!selectedCategoryId && (json.categories || []).length) {
       setSelectedCategoryId(Number(json.categories[0].id));
+    }
+    try {
+      const emailJson = await adminFetch('/api/email-intake/admin/config');
+      setEmailConfig(emailJson.config);
+      setEmailFailedJobs(emailJson.failedJobs || []);
+      setEmailAudit(emailJson.audit || []);
+    } catch {
+      setEmailConfig(null);
     }
   };
 
@@ -159,19 +174,39 @@ const WhatsAppIntakeManager: React.FC = () => {
     setTestPhoneDraft('');
   };
 
+  const testEmails: string[] = Array.isArray(emailConfig?.test_emails)
+    ? emailConfig.test_emails
+    : String(emailConfig?.test_email || '')
+        .split(/[\s,;]+/)
+        .map((email) => email.trim().toLowerCase())
+        .filter(Boolean);
+
   const save = async () => {
     setSaving(true);
     try {
-      const json = await adminFetch('/api/whatsapp-intake/admin/config', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...config,
-          test_phones: testPhoneDraft.trim() ? [...testPhones, testPhoneDraft.trim()] : testPhones,
-          test_phone: (testPhoneDraft.trim() ? [...testPhones, testPhoneDraft.trim()] : testPhones).join('\n'),
-        }),
-      });
-      setConfig(json.config);
-      toast.success('WhatsApp Intake settings saved');
+      if (channel === 'email' && emailConfig && activeTab !== 'instructions') {
+        const json = await adminFetch('/api/email-intake/admin/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...emailConfig,
+            test_emails: testEmailDraft.trim() ? [...testEmails, testEmailDraft.trim()] : testEmails,
+            test_email: (testEmailDraft.trim() ? [...testEmails, testEmailDraft.trim()] : testEmails).join('\n'),
+          }),
+        });
+        setEmailConfig(json.config);
+        toast.success('Email Intake settings saved');
+      } else {
+        const json = await adminFetch('/api/whatsapp-intake/admin/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...config,
+            test_phones: testPhoneDraft.trim() ? [...testPhones, testPhoneDraft.trim()] : testPhones,
+            test_phone: (testPhoneDraft.trim() ? [...testPhones, testPhoneDraft.trim()] : testPhones).join('\n'),
+          }),
+        });
+        setConfig(json.config);
+        toast.success('WhatsApp Intake settings saved');
+      }
     } catch (error) {
       toast.error((error as Error).message);
     } finally {
@@ -230,25 +265,39 @@ const WhatsAppIntakeManager: React.FC = () => {
     <div className="p-4 md:p-6 space-y-4">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
         <div>
-          <h2 className="text-2xl font-bold">WhatsApp Intake Specialist</h2>
-          <p className="text-sm text-gray-500">RMQ AI worker for prospective-client WhatsApp intake.</p>
+          <h2 className="text-2xl font-bold">Intake Specialist</h2>
+          <p className="text-sm text-gray-500">RMQ AI worker for prospective-client WhatsApp and office-email intake.</p>
+          <div className="mt-3 flex w-fit gap-1 rounded-full border border-base-200 bg-base-200/80 p-1">
+            {(['whatsapp', 'email'] as IntakeChannel[]).map((item) => (
+              <button
+                key={item}
+                type="button"
+                className={`rounded-full px-4 py-1.5 text-sm font-semibold ${
+                  channel === item ? 'bg-primary text-primary-content shadow-sm' : 'text-base-content/60'
+                }`}
+                onClick={() => setChannel(item)}
+              >
+                {item === 'whatsapp' ? 'WhatsApp' : 'Email'}
+              </button>
+            ))}
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-base-200 bg-base-200/80 p-1.5 shadow-inner">
           <span className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold ${
-            config.enabled ? 'bg-emerald-500 text-white shadow-sm' : 'bg-base-100 text-base-content/60'
+            (channel === 'email' ? emailConfig?.enabled : config.enabled) ? 'bg-emerald-500 text-white shadow-sm' : 'bg-base-100 text-base-content/60'
           }`}>
-            <span className={`h-2 w-2 rounded-full ${config.enabled ? 'bg-white' : 'bg-base-content/30'}`} />
-            {config.enabled ? 'Production on' : 'Production off'}
+            <span className={`h-2 w-2 rounded-full ${(channel === 'email' ? emailConfig?.enabled : config.enabled) ? 'bg-white' : 'bg-base-content/30'}`} />
+            {(channel === 'email' ? emailConfig?.enabled : config.enabled) ? 'Production on' : 'Production off'}
           </span>
           <span className="inline-flex items-center gap-2 rounded-xl bg-base-100 px-3 py-2 text-sm font-semibold capitalize text-base-content shadow-sm">
             <span className="h-2 w-2 rounded-full bg-primary" />
-            {config.mode || 'disabled'}
+            {(channel === 'email' ? emailConfig?.mode : config.mode) || 'disabled'}
           </span>
           <span className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold ${
-            config.test_mode_enabled ? 'bg-amber-400 text-amber-950 shadow-sm' : 'bg-base-100 text-base-content/60'
+            (channel === 'email' ? emailConfig?.test_mode_enabled : config.test_mode_enabled) ? 'bg-amber-400 text-amber-950 shadow-sm' : 'bg-base-100 text-base-content/60'
           }`}>
-            <span className={`h-2 w-2 rounded-full ${config.test_mode_enabled ? 'bg-amber-950/70' : 'bg-base-content/30'}`} />
-            {config.test_mode_enabled ? 'Test mode on' : 'Test mode off'}
+            <span className={`h-2 w-2 rounded-full ${(channel === 'email' ? emailConfig?.test_mode_enabled : config.test_mode_enabled) ? 'bg-amber-950/70' : 'bg-base-content/30'}`} />
+            {(channel === 'email' ? emailConfig?.test_mode_enabled : config.test_mode_enabled) ? 'Test mode on' : 'Test mode off'}
           </span>
           <button
             type="button"
@@ -290,7 +339,126 @@ const WhatsAppIntakeManager: React.FC = () => {
         })}
       </div>
 
-      {activeTab === 'overview' && (
+      {activeTab === 'overview' && channel === 'email' && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <section className="card bg-base-100 shadow-sm border border-base-200">
+            <div className="card-body gap-4">
+              <h3 className="font-semibold">Email settings</h3>
+              {!emailConfig ? (
+                <p className="text-sm text-amber-700">Run the email intake SQL, then refresh this page.</p>
+              ) : (
+                <>
+                  <p className={`text-sm ${emailConfig.office_mailbox_connected ? 'text-emerald-700' : 'text-amber-700'}`}>
+                    {emailConfig.office_mailbox_connected
+                      ? 'Office mailbox is connected. Replies can be sent from the office email.'
+                      : 'Office mailbox is not connected yet. Connect office@ as a CRM mailbox before enabling replies.'}
+                  </p>
+                  <label className="flex items-center justify-between gap-3 rounded-xl bg-base-200 px-3 py-2">
+                    <span>Enable production automation</span>
+                    <input
+                      type="checkbox"
+                      className="toggle toggle-primary"
+                      checked={Boolean(emailConfig.enabled)}
+                      onChange={(e) => setEmailConfig({ ...emailConfig, enabled: e.target.checked })}
+                    />
+                  </label>
+                  <label className="form-control">
+                    <span className="label-text mb-1">Production mode</span>
+                    <select className="select select-bordered" value={emailConfig.mode} onChange={(e) => setEmailConfig({ ...emailConfig, mode: e.target.value })}>
+                      <option value="disabled">Disabled</option>
+                      <option value="copilot">Copilot</option>
+                      <option value="autopilot">Autopilot</option>
+                    </select>
+                  </label>
+                  <p className="text-xs text-gray-500">
+                    Instructions and categories stay shared with WhatsApp. The email assistant replies only when the message is a real office inquiry.
+                  </p>
+                </>
+              )}
+            </div>
+          </section>
+          <section className="card bg-base-100 shadow-sm border border-base-200">
+            <div className="card-body gap-4">
+              <h3 className="font-semibold">Test Mode</h3>
+              {emailConfig && (
+                <>
+                  <label className="flex items-center justify-between gap-3 rounded-xl bg-base-200 px-3 py-2">
+                    <span>Enable test emails</span>
+                    <input
+                      type="checkbox"
+                      className="toggle toggle-warning"
+                      checked={Boolean(emailConfig.test_mode_enabled)}
+                      onChange={(e) => setEmailConfig({ ...emailConfig, test_mode_enabled: e.target.checked })}
+                    />
+                  </label>
+                  <label className="form-control">
+                    <span className="label-text mb-1">Test automation</span>
+                    <select className="select select-bordered" value={emailConfig.test_mode} onChange={(e) => setEmailConfig({ ...emailConfig, test_mode: e.target.value })}>
+                      <option value="disabled">Test automation disabled</option>
+                      <option value="copilot">Test Copilot</option>
+                      <option value="autopilot">Test Autopilot</option>
+                    </select>
+                  </label>
+                  <div className="space-y-2">
+                    <span className="label-text">Test emails</span>
+                    {testEmails.length === 0 ? (
+                      <p className="text-sm text-gray-500">No test emails added yet.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {testEmails.map((email) => (
+                          <span key={email} className="badge badge-lg gap-2 py-3">
+                            {email}
+                            <button
+                              type="button"
+                              className="text-xs"
+                              onClick={() => setEmailConfig({
+                                ...emailConfig,
+                                test_emails: testEmails.filter((item) => item !== email),
+                                test_email: testEmails.filter((item) => item !== email).join('\n'),
+                              })}
+                            >
+                              Remove
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <input
+                        className="input input-bordered w-full"
+                        placeholder="Add test email"
+                        value={testEmailDraft}
+                        onChange={(e) => setTestEmailDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          const next = testEmailDraft.trim().toLowerCase();
+                          if (!next || testEmails.includes(next)) {
+                            setTestEmailDraft('');
+                            return;
+                          }
+                          setEmailConfig({
+                            ...emailConfig,
+                            test_emails: [...testEmails, next],
+                            test_email: [...testEmails, next].join('\n'),
+                          });
+                          setTestEmailDraft('');
+                        }}
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {activeTab === 'overview' && channel === 'whatsapp' && (
         <div className="grid gap-4 lg:grid-cols-2">
           <section className="card bg-base-100 shadow-sm border border-base-200">
             <div className="card-body gap-4">
@@ -594,10 +762,32 @@ const WhatsAppIntakeManager: React.FC = () => {
         </section>
       )}
 
-      {activeTab === 'testing' && <WhatsAppIntakePlayground />}
+      {activeTab === 'testing' && channel === 'email' && <EmailIntakePlayground />}
+      {activeTab === 'testing' && channel === 'whatsapp' && <WhatsAppIntakePlayground />}
 
-      {activeTab === 'activity' && (
+      {activeTab === 'activity' && channel === 'whatsapp' && (
         <WhatsAppIntakeActivity failedJobs={failedJobs} audit={audit} />
+      )}
+
+      {activeTab === 'activity' && channel === 'email' && (
+        <div className="space-y-3">
+          {emailFailedJobs.length === 0 ? (
+            <p className="text-sm text-gray-500">No failed email intake jobs.</p>
+          ) : (
+            emailFailedJobs.map((job) => (
+              <div key={job.id} className="rounded-xl border border-base-200 bg-base-100 p-3">
+                <p className="text-sm font-semibold">{job.payload?.senderEmail || 'Unknown sender'}</p>
+                <p className="text-xs text-gray-500">{job.last_error || 'Failed'}</p>
+              </div>
+            ))
+          )}
+          {emailAudit.slice(0, 20).map((row) => (
+            <div key={row.id} className="rounded-xl border border-base-200 bg-base-100 p-3">
+              <p className="text-sm font-semibold">{row.action}</p>
+              <p className="text-xs text-gray-500">{row.detail?.reason || row.detail?.classification || ''}</p>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );

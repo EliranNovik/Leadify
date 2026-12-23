@@ -63,14 +63,30 @@ function categoryLooksEligible({ session, output, categoryConfig, messages, cate
   return true;
 }
 
-function shouldCreateIntakeLead({ session, output, categoryConfig, handedOver, messages, categoryName }) {
+function shouldCreateIntakeLead({
+  session,
+  output,
+  categoryConfig,
+  handedOver,
+  messages,
+  categoryName,
+  allowBeforeHandover = false,
+}) {
   if (session?.intake_created_lead_id) return false;
-  if (!handedOver) return false;
+  if (!handedOver && !allowBeforeHandover) return false;
   return categoryLooksEligible({ session, output, categoryConfig, messages, categoryName });
 }
 
-function shouldOfferIntakeMeeting({ session, output, categoryConfig, handedOver, messages, categoryName }) {
-  if (!handedOver) return false;
+function shouldOfferIntakeMeeting({
+  session,
+  output,
+  categoryConfig,
+  handedOver,
+  messages,
+  categoryName,
+  allowBeforeHandover = false,
+}) {
+  if (!handedOver && !allowBeforeHandover) return false;
   if (session?.intake_meeting_id) return false;
   if (session?.meeting_offer_asked_at) return false;
   return categoryLooksEligible({ session, output, categoryConfig, messages, categoryName });

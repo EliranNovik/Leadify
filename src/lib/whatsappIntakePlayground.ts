@@ -6,6 +6,8 @@ export type PlaygroundMessage = {
   message: string;
   sender_name?: string;
   sent_at: string;
+  subject?: string;
+  system?: boolean;
 };
 
 export type PlaygroundSession = {

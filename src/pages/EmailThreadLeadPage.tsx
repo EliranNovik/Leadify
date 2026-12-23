@@ -7,7 +7,6 @@ import { buildOutgoingHtmlWithSignature } from '../lib/emailSignature';
 import { convertBodyToHtml } from '../lib/emailBodyHtml';
 import { sendEmailViaBackend, downloadAttachmentFromBackend, fetchEmailBodyFromBackend } from '../lib/mailboxApi';
 import EmailSentSuccessModal from '../components/EmailSentSuccessModal';
-import { ComposeSignaturePreview } from '../components/signature/ComposeSignaturePreview';
 import { ComposeAttachmentPreviews } from '../components/signature/ComposeAttachmentPreviews';
 import { fetchHeaderOfficeInboxUnreadEmails } from '../lib/headerEmailNotifications';
 import { isUsableEmployeePhotoUrl, resolveEmployeePhotoUrl } from '../lib/employeePhotoUrl';
@@ -24,7 +23,14 @@ import {
   writeEmailSidepanelCache,
   invalidateEmailSidepanelCache,
 } from '../lib/interactions/emailSidepanelCache';
+import { applyCachedEmailBody, readCachedEmailBody, rememberEmailBody } from '../lib/emailBodyCache';
 import WhatsAppDoubleCheckIcon from '../components/whatsapp/WhatsAppDoubleCheckIcon';
+import EmailIntakeChrome from '../components/email/EmailIntakeChrome';
+import {
+  fetchEmailIntakeRuntime,
+  postEmailIntakeAction,
+  type EmailIntakeRuntime,
+} from '../lib/emailIntakeApi';
 import {
   MagnifyingGlassIcon,
   XMarkIcon,
@@ -45,16 +51,39 @@ import {
   InboxIcon,
 } from '@heroicons/react/24/outline';
 import {
+  EmailContentWithErrorHandling,
+  fileAttachmentsForUi,
   formatEmailHtmlForReadingPane,
   sanitizeEmailHtml,
 } from '../components/client-tabs/interactionsEmailViewUtils';
+import { dedupeEmailsForSidepanel } from '../lib/interactions/emailFilters';
+import {
+  ALWAYS_VISIBLE_TEST_EMAILS,
+  isAlwaysVisibleEmailLeadsSender,
+  keepAlwaysVisibleTestEmailRow,
+  keepEmailLeadsThreadItem,
+  startOfTodayOfficeIso,
+} from '../lib/emailLeadsTestSenders';
 
 type EmailReadFilter = 'all' | 'unread' | 'read';
 
 const OFFICE_INBOX_EMAIL = 'office@lawoffice.org.il';
 const OFFICE_INBOX_CACHE_KEY = 'office-inbox:leads';
+const THREAD_CACHE_TTL_MS = 30 * 60 * 1000;
 const officeThreadCacheKey = (senderEmail: string) =>
   `office-thread:${String(senderEmail || '').toLowerCase().trim()}`;
+
+function readOfficeThreadCache(senderEmail: string): EmailMessage[] | null {
+  return readEmailSidepanelCache<EmailMessage[]>(officeThreadCacheKey(senderEmail), THREAD_CACHE_TTL_MS);
+}
+
+function withCachedThreadBodies(messages: EmailMessage[]): EmailMessage[] {
+  return messages.map((message) => applyCachedEmailBody(message));
+}
+
+function persistOfficeThreadCache(senderEmail: string, messages: EmailMessage[]): void {
+  writeEmailSidepanelCache(officeThreadCacheKey(senderEmail), withCachedThreadBodies(messages));
+}
 
 function leadMatchesReadFilter(lead: { unread_count?: number }, filter: EmailReadFilter): boolean {
   if (filter === 'all') return true;
@@ -118,6 +147,8 @@ interface EmailMessage {
   sent_at: string;
   direction: 'incoming' | 'outgoing';
   attachments?: any[];
+  fullBodyLoaded?: boolean;
+  bodyLoadFailed?: boolean;
 }
 
 /** Hebrew + common Hebrew presentation forms in HTML email */
@@ -155,6 +186,168 @@ function senderEmailLookupValues(email: string | null | undefined): string[] {
   if (!raw) return [];
   const lower = raw.toLowerCase();
   return Array.from(new Set([raw, lower]));
+}
+
+function normalizeSenderEmail(email: string | null | undefined): string {
+  return String(email || '')
+    .toLowerCase()
+    .trim();
+}
+
+function emailRowLinkedToLead(row: {
+  client_id?: unknown;
+  legacy_id?: unknown;
+  contact_id?: unknown;
+} | null | undefined): boolean {
+  if (!row) return false;
+  if (row.client_id != null && String(row.client_id).trim() !== '') return true;
+  if (row.legacy_id != null && String(row.legacy_id).trim() !== '') return true;
+  if (row.contact_id != null && String(row.contact_id).trim() !== '') return true;
+  return false;
+}
+
+function emailEnteredOfficeInbox(row: {
+  recipient_list?: unknown;
+  direction?: unknown;
+} | null | undefined): boolean {
+  if (!row) return false;
+  if (String(row.direction || 'incoming').toLowerCase() === 'outgoing') return false;
+  return String(row.recipient_list || '')
+    .toLowerCase()
+    .includes(OFFICE_INBOX_EMAIL);
+}
+
+async function findSenderEmailsAlreadyInCrm(senderEmails: string[]): Promise<Set<string>> {
+  const unique = Array.from(new Set(senderEmails.map(normalizeSenderEmail).filter(Boolean)));
+  const matched = new Set<string>();
+  if (!unique.length) return matched;
+
+  const absorb = (rows: Array<{ email?: string | null }> | null | undefined) => {
+    (rows || []).forEach((row) => {
+      const email = normalizeSenderEmail(row?.email);
+      if (email) matched.add(email);
+    });
+  };
+
+  for (let i = 0; i < unique.length; i += 40) {
+    const chunk = unique.slice(i, i + 40);
+    const { data: rpcData, error: rpcError } = await supabase.rpc('sync_lookup_addresses', {
+      p_emails: chunk,
+    });
+    if (!rpcError && rpcData) {
+      const parsed = typeof rpcData === 'string' ? JSON.parse(rpcData) : rpcData;
+      absorb(parsed?.leads);
+      absorb(parsed?.legacy);
+      absorb(parsed?.contacts);
+      continue;
+    }
+
+    const lookupValues = Array.from(new Set(chunk.flatMap((email) => senderEmailLookupValues(email))));
+    const [newLeads, legacyLeads, contacts] = await Promise.all([
+      supabase.from('leads').select('email').in('email', lookupValues),
+      supabase.from('leads_lead').select('email').in('email', lookupValues),
+      supabase.from('leads_contact').select('email').in('email', lookupValues),
+    ]);
+    absorb(newLeads.data);
+    absorb(legacyLeads.data);
+    absorb(contacts.data);
+  }
+
+  return matched;
+}
+
+async function filterPotentialNewClientOfficeEmails<T extends {
+  sender_email?: string | null;
+  recipient_list?: unknown;
+  direction?: unknown;
+  sent_at?: string | null;
+  client_id?: unknown;
+  legacy_id?: unknown;
+  contact_id?: unknown;
+}>(rows: T[]): Promise<T[]> {
+  const officeRows = (rows || []).filter((row) => (
+    emailEnteredOfficeInbox(row)
+    && keepAlwaysVisibleTestEmailRow(row)
+    && (isAlwaysVisibleEmailLeadsSender(row.sender_email) || !emailRowLinkedToLead(row))
+  ));
+  const linkedSenders = new Set(
+    (rows || [])
+      .filter((row) => emailRowLinkedToLead(row) && !isAlwaysVisibleEmailLeadsSender(row.sender_email))
+      .map((row) => normalizeSenderEmail(row.sender_email))
+      .filter(Boolean),
+  );
+  const crmSenders = await findSenderEmailsAlreadyInCrm(
+    officeRows
+      .map((row) => String(row.sender_email || ''))
+      .filter((email) => !isAlwaysVisibleEmailLeadsSender(email)),
+  );
+  return officeRows.filter((row) => {
+    const sender = normalizeSenderEmail(row.sender_email);
+    if (isAlwaysVisibleEmailLeadsSender(sender)) {
+      return Boolean(sender) && keepAlwaysVisibleTestEmailRow(row);
+    }
+    return sender && !linkedSenders.has(sender) && !crmSenders.has(sender);
+  });
+}
+
+async function fetchAlwaysVisibleTestOfficeEmails(): Promise<any[]> {
+  const sinceIso = startOfTodayOfficeIso();
+  const rows: any[] = [];
+  for (const sender of ALWAYS_VISIBLE_TEST_EMAILS) {
+    const { data, error } = await supabase
+      .from('emails')
+      .select(
+        'id, message_id, sender_name, sender_email, recipient_list, subject, body_preview, sent_at, direction, is_read, client_id, legacy_id, contact_id',
+      )
+      .eq('sender_email', sender)
+      .eq('direction', 'incoming')
+      .gte('sent_at', sinceIso)
+      .order('sent_at', { ascending: false })
+      .limit(40);
+    if (error) {
+      console.warn('Test email lead lookup failed:', error.message);
+      continue;
+    }
+    rows.push(...(data || []).filter((row) => (
+      keepAlwaysVisibleTestEmailRow(row)
+      && (emailEnteredOfficeInbox(row) || isAlwaysVisibleEmailLeadsSender(row.sender_email))
+    )));
+  }
+  return rows;
+}
+
+function groupOfficeEmailsIntoLeads(emailsData: any[], isEmailBlocked: (email: string) => boolean): EmailLead[] {
+  const leadsMap = new Map<string, EmailLead>();
+  (emailsData || []).forEach((email: any) => {
+    const senderEmail = normalizeSenderEmail(email.sender_email);
+    if (!senderEmail || isEmailBlocked(senderEmail)) return;
+    if (!leadsMap.has(senderEmail)) {
+      leadsMap.set(senderEmail, {
+        id: senderEmail,
+        sender_name: email.sender_name || senderEmail.split('@')[0],
+        sender_email: email.sender_email || senderEmail,
+        message_count: 0,
+        unread_count: 0,
+        last_message_at: email.sent_at,
+        last_subject: email.subject || 'No Subject',
+        last_message_preview: email.body_preview || '',
+        recentEmails: [],
+      });
+    }
+    const lead = leadsMap.get(senderEmail)!;
+    lead.recentEmails = lead.recentEmails || [];
+    lead.recentEmails.push(email);
+    lead.message_count++;
+    if (!email.is_read) lead.unread_count++;
+    if (new Date(email.sent_at) > new Date(lead.last_message_at)) {
+      lead.last_message_at = email.sent_at;
+      lead.last_subject = email.subject || 'No Subject';
+      lead.last_message_preview = email.body_preview || email.body_html || '';
+    }
+  });
+  return Array.from(leadsMap.values()).sort(
+    (a, b) => new Date(b.last_message_at).getTime() - new Date(a.last_message_at).getTime(),
+  );
 }
 
 function plainEmailText(value: string | null | undefined): string {
@@ -254,6 +447,87 @@ function looksLikeEmailHtml(value: string | null | undefined): boolean {
   return /<\/?[a-z][\s\S]*>/i.test(s) || /&lt;\/?[a-z]/i.test(s);
 }
 
+const EMAIL_THREAD_PREVIEW_CHARS = 500;
+
+function emailPlainLength(value: string | null | undefined): number {
+  return plainEmailText(value).length;
+}
+
+function messageNeedsFullBody(message: {
+  body_html?: string | null;
+  body_preview?: string | null;
+  fullBodyLoaded?: boolean;
+  bodyLoadFailed?: boolean;
+}): boolean {
+  if (message.fullBodyLoaded || message.bodyLoadFailed) return false;
+  if (readCachedEmailBody(message)?.fullBodyLoaded) return false;
+  return !String(message.body_html || '').trim();
+}
+
+function storedBodyLooksComplete(html: string, _preview?: string | null): boolean {
+  return Boolean(String(html || '').trim());
+}
+
+function preferHydratedMessage(current: EmailMessage, incoming: EmailMessage): EmailMessage {
+  const currentHasBody = Boolean(String(current.body_html || '').trim());
+  const incomingHasBody = Boolean(String(incoming.body_html || '').trim());
+  if ((current.fullBodyLoaded || currentHasBody) && !incoming.fullBodyLoaded && !incomingHasBody) {
+    return {
+      ...incoming,
+      body_html: current.body_html,
+      body_preview: current.body_preview || incoming.body_preview,
+      fullBodyLoaded: true,
+      attachments: current.attachments?.length ? current.attachments : incoming.attachments,
+    };
+  }
+  const currentLen = emailPlainLength(current.body_html || current.body_preview);
+  const incomingLen = emailPlainLength(incoming.body_html || incoming.body_preview);
+  if (currentLen > incomingLen + 20) {
+    return {
+      ...incoming,
+      body_html: current.body_html || incoming.body_html,
+      body_preview: current.body_preview || incoming.body_preview,
+      fullBodyLoaded: current.fullBodyLoaded || incoming.fullBodyLoaded,
+      attachments: current.attachments?.length ? current.attachments : incoming.attachments,
+    };
+  }
+  return incoming;
+}
+
+function mergeMessagesPreservingBodies(incoming: EmailMessage[], current: EmailMessage[]): EmailMessage[] {
+  if (!current.length) return incoming;
+  const byKey = new Map<string, EmailMessage>();
+  current.forEach((message) => {
+    byKey.set(String(message.message_id || message.db_id || message.id), message);
+  });
+  return incoming.map((message) => {
+    const existing = byKey.get(String(message.message_id || message.db_id || message.id));
+    return existing ? preferHydratedMessage(existing, message) : message;
+  });
+}
+
+function keepSelectedLead(prev: EmailLead | null, leadsList: EmailLead[]): EmailLead | null {
+  if (!prev) return prev;
+  const next = leadsList.find((lead) => lead.id === prev.id);
+  if (!next) return null;
+  if (
+    prev.last_message_at === next.last_message_at &&
+    prev.unread_count === next.unread_count &&
+    prev.message_count === next.message_count &&
+    prev.last_subject === next.last_subject &&
+    prev.sender_name === next.sender_name
+  ) {
+    return prev;
+  }
+  return next;
+}
+
+function dedupeThreadMessages(rows: EmailMessage[]): EmailMessage[] {
+  return dedupeEmailsForSidepanel(rows).sort(
+    (a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime(),
+  );
+}
+
 function decodeBasicHtmlEntities(text: string): string {
   return String(text || '')
     .replace(/&nbsp;/gi, ' ')
@@ -274,6 +548,26 @@ function htmlOrTextToPlainLines(content: string): string {
   s = s.replace(/<[^>]+>/g, '');
   s = decodeBasicHtmlEntities(s);
   return s.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** Keep only the client's new text in a received email, without the quoted office reply. */
+function stripQuotedEmailReply(content: string): string {
+  let html = String(content || '');
+  html = html.replace(/<blockquote\b[\s\S]*$/i, '');
+  html = html.replace(
+    /<div\b[^>]*(?:gmail_quote|gmail_extra|yahoo_quoted|moz-cite-prefix|OutlookMessageHeader|divRplyFwdMsg)[^>]*>[\s\S]*$/i,
+    '',
+  );
+
+  const plain = htmlOrTextToPlainLines(html);
+  const cutAt = plain.search(
+    /(?:^|\n)\s*(?:On\s.+wrote:|בתאריך\s.+כתב|-----Original Message-----|-----Ursprüngliche Nachricht-----|From:\s.+\nSent:\s|De\s*:\s.+\nEnvoyé\s*:)/i,
+  );
+  const clientText = (cutAt >= 0 ? plain.slice(0, cutAt) : plain)
+    .replace(/\n(?:&gt;|>).*/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return clientText || plain;
 }
 
 /** Clean breaklines for sent/outgoing reading pane (collapse junk <br>, keep real paragraphs). */
@@ -315,72 +609,105 @@ function linkifyPlainUrls(text: string): string {
   );
 }
 
+const SIGNATURE_HTML_MARKER_RE =
+  /<(?:div|table)\b[^>]*(?:data-email-signature=["']?1["']?|class=["'][^"']*\bemail-signature-(?:split|block)\b)/i;
+
+function isWhatsAppCtaLine(line: string): boolean {
+  return /whatsapp/i.test(line) || /wa\.me\//i.test(line) || /55-278-0162/.test(line);
+}
+
+function isDisclaimerLine(line: string): boolean {
+  return /confidential|attorney-client privilege|intended recipient|unauthorized|privileged and confidential/i.test(
+    line,
+  );
+}
+
+function isSignatureContactLine(line: string): boolean {
+  const text = String(line || '').trim();
+  if (!text) return false;
+  return (
+    /(?:www\.)?lawoffice\.org\.il(?:\/\S*)?/i.test(text) ||
+    /[A-Z0-9._%+-]+@lawoffice\.org\.il/i.test(text) ||
+    /\b(Paralegal|Attorney|Advocate|Lawyer|Partner|Legal Assistant|Case Manager|Intake Assistant)\b/i.test(
+      text,
+    ) ||
+    /^Ai Agent$/i.test(text) ||
+    /Rogovin Tidhar|Menachem Begin/i.test(text) ||
+    isDisclaimerLine(text)
+  );
+}
+
+function isShortSignatureHeaderLine(line: string): boolean {
+  const text = String(line || '').trim();
+  if (!text || text.length > 70) return false;
+  if (/[.!?]$/.test(text)) return false;
+  if (isWhatsAppCtaLine(text)) return false;
+  return true;
+}
+
+/** Peel the trailing office/employee signature, including the disclaimer, from plain lines. */
+function peelTrailingSignatureFromPlain(plain: string): { body: string; signature: string | null } {
+  const lines = String(plain || '').split('\n');
+  let end = lines.length - 1;
+  while (end >= 0 && !lines[end].trim()) end -= 1;
+  if (end < 0) return { body: String(plain || '').trim(), signature: null };
+
+  let markerIdx = -1;
+  for (let i = end; i >= 0; i -= 1) {
+    if (isSignatureContactLine(lines[i])) {
+      markerIdx = i;
+      break;
+    }
+  }
+  if (markerIdx < 0) return { body: String(plain || '').trim(), signature: null };
+
+  let start = markerIdx;
+  for (let i = markerIdx - 1; i >= 0; i -= 1) {
+    const text = lines[i].trim();
+    if (!text) {
+      start = i;
+      continue;
+    }
+    if (isWhatsAppCtaLine(text)) break;
+    if (isSignatureContactLine(text) || isShortSignatureHeaderLine(text)) {
+      start = i;
+      continue;
+    }
+    break;
+  }
+  while (start < markerIdx && !lines[start].trim()) start += 1;
+
+  const body = lines.slice(0, start).join('\n').trim();
+  const signature = lines.slice(start, end + 1).join('\n').trim();
+  if (!body || !signature) return { body: String(plain || '').trim(), signature: null };
+  return { body, signature };
+}
+
 /** Split free-text body from employee signature for reading-pane layout. */
 function splitMessageBodyAndSignature(content: string): { body: string; signature: string | null } {
   const raw = String(content || '').trim();
   if (!raw) return { body: '', signature: null };
 
-  const markerMatch = raw.match(
-    /^([\s\S]*?)<div[^>]*data-email-signature=["']?1["']?[^>]*>([\s\S]*?)<\/div>\s*$/i,
-  );
-  if (markerMatch) {
-    return {
-      body: markerMatch[1].replace(/(?:<br\s*\/?>\s*)+$/i, '').trim(),
-      signature: markerMatch[2].trim() || null,
-    };
-  }
-
-  const plain = htmlOrTextToPlainLines(raw);
-  const lines = plain.split('\n');
-  let sigIdx = -1;
-
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim();
-    if (!line) {
-      if (sigIdx !== -1) continue;
-      break;
-    }
-    const looksLikeSigLine =
-      /www\.lawoffice\.org\.il/i.test(line) ||
-      /\+972[\d\s\-()]+/.test(line) ||
-      /\b(Paralegal|Attorney|Advocate|Lawyer|Partner|Legal Assistant|Case Manager)\b/i.test(line) ||
-      (/[-–—]/.test(line) && line.length < 70);
-
-    if (looksLikeSigLine) {
-      sigIdx = i;
-      continue;
-    }
-    if (sigIdx !== -1) {
-      // Include a short name line immediately above the signature block
-      if (i >= sigIdx - 1 && line.length <= 60 && !/[.!?]$/.test(line)) {
-        sigIdx = i;
-        continue;
-      }
-      break;
+  const markerIdx = raw.search(SIGNATURE_HTML_MARKER_RE);
+  if (markerIdx >= 0) {
+    const bodySource = raw
+      .slice(0, markerIdx)
+      .replace(/(?:<div>\s*<br\s*\/?>\s*<\/div>\s*)+$/i, '')
+      .replace(/(?:<br\s*\/?>\s*)+$/i, '')
+      .trim();
+    const signatureSource = raw.slice(markerIdx).trim();
+    const peeledBody = peelTrailingSignatureFromPlain(htmlOrTextToPlainLines(bodySource));
+    const signature = [peeledBody.signature, htmlOrTextToPlainLines(signatureSource)]
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+    if (signature) {
+      return { body: peeledBody.body || htmlOrTextToPlainLines(bodySource) || bodySource, signature };
     }
   }
 
-  if (sigIdx > 0) {
-    const body = lines.slice(0, sigIdx).join('\n').trim();
-    const signature = lines.slice(sigIdx).join('\n').trim();
-    if (body && signature) return { body, signature };
-  }
-
-  const parts = plain.split(/\n\s*\n/);
-  if (parts.length >= 2) {
-    const signature = parts[parts.length - 1].trim();
-    const body = parts.slice(0, -1).join('\n\n').trim();
-    if (
-      body &&
-      signature &&
-      (/www\.lawoffice\.org\.il/i.test(signature) ||
-        /\+972/.test(signature) ||
-        /\b(Paralegal|Attorney|Advocate|Lawyer)\b/i.test(signature))
-    ) {
-      return { body, signature };
-    }
-  }
-
+  const peeled = peelTrailingSignatureFromPlain(htmlOrTextToPlainLines(raw));
+  if (peeled.signature) return peeled;
   return { body: raw, signature: null };
 }
 
@@ -550,7 +877,8 @@ const EmailAttachmentMediaPreview: React.FC<{
 
 const EmailThreadLeadPage: React.FC = () => {
   const [leads, setLeads] = useState<EmailLead[]>(() => {
-    return readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY)?.leads || [];
+    const cachedLeads = readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY)?.leads || [];
+    return cachedLeads.filter((lead) => keepEmailLeadsThreadItem(lead.sender_email, lead.last_message_at));
   });
   const [loading, setLoading] = useState(() => {
     const cached = readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY);
@@ -559,6 +887,7 @@ const EmailThreadLeadPage: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [readFilter, setReadFilter] = usePersistedState<EmailReadFilter>('email_leads_readFilter', 'all');
   const [selectedLead, setSelectedLead] = useState<EmailLead | null>(null);
+  const [emailIntakeRuntime, setEmailIntakeRuntime] = useState<EmailIntakeRuntime | null>(null);
   const [messages, setMessages] = useState<EmailMessage[]>([]);
   const [isMobile, setIsMobile] = useState(false);
   const [showChat, setShowChat] = useState(false);
@@ -567,9 +896,15 @@ const EmailThreadLeadPage: React.FC = () => {
   const stickToBottomRef = useRef(true);
   /** Recent office inbox rows from the sidepanel fetch — reuse so thread/open doesn't re-scan emails. */
   const inboxEmailsCacheRef = useRef<any[]>(
-    readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY)?.emails || [],
+    (readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY)?.emails || []).filter((row) =>
+      keepAlwaysVisibleTestEmailRow(row),
+    ),
   );
   const selectedLeadEmailRef = useRef<string | null>(null);
+  const selectedLeadRef = useRef<EmailLead | null>(null);
+  selectedLeadRef.current = selectedLead;
+  const threadFetchGenRef = useRef(0);
+  const hydrateInFlightRef = useRef<Set<string>>(new Set());
   const fetchEmailLeadsRef = useRef<
     ((options?: { quiet?: boolean; bypassCache?: boolean }) => Promise<void>) | null
   >(null);
@@ -743,6 +1078,20 @@ const EmailThreadLeadPage: React.FC = () => {
     checkMobile();
     window.addEventListener('resize', checkMobile);
     return () => window.removeEventListener('resize', checkMobile);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadRuntime = async () => {
+      const runtime = await fetchEmailIntakeRuntime();
+      if (!cancelled) setEmailIntakeRuntime(runtime);
+    };
+    void loadRuntime();
+    const timer = window.setInterval(() => void loadRuntime(), 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -975,20 +1324,20 @@ const EmailThreadLeadPage: React.FC = () => {
       if (!bypassCache) {
         const cached = readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY);
         if (cached?.leads?.length) {
-          setLeads(cached.leads);
-          inboxEmailsCacheRef.current = cached.emails || [];
+          const cachedEmails = await filterPotentialNewClientOfficeEmails(cached.emails || []);
+          const cachedLeads = groupOfficeEmailsIntoLeads(cachedEmails, isEmailBlocked);
+          setLeads(cachedLeads);
+          inboxEmailsCacheRef.current = cachedEmails;
           setLoading(false);
-          setSelectedLead((prev) => {
-            if (!prev) return prev;
-            return cached.leads.find((l) => l.id === prev.id) || prev;
-          });
-          void checkConnectionsForAllLeads(cached.leads, cached.emails || []);
-          return;
+          setSelectedLead((prev) => keepSelectedLead(prev, cachedLeads));
         }
       }
 
       try {
-        if (!quiet) setLoading(true);
+        const hadCachedLeads = Boolean(
+          !bypassCache && (readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY)?.leads || []).length,
+        );
+        if (!quiet && !hadCachedLeads) setLoading(true);
 
         // Prefer sent_at-first RPC (no driving ILIKE). Also seed from Header unread office
         // RPC so senders visible in the bell are never missing from this page.
@@ -1088,89 +1437,25 @@ const EmailThreadLeadPage: React.FC = () => {
           return;
         }
 
-        // Log summary to verify we're getting all emails
-        const linkedCount = (emailsData || []).filter(e => e.client_id || e.legacy_id || e.contact_id).length;
-        const unlinkedCount = (emailsData || []).filter(e => !e.client_id && !e.legacy_id && !e.contact_id).length;
-        console.log(`📧 Fetched ${emailsData?.length || 0} emails to ${OFFICE_INBOX_EMAIL} (${linkedCount} linked, ${unlinkedCount} unlinked)`);
-
-        // Group emails by sender_email
-        const leadsMap = new Map<string, EmailLead>();
-        let blockedCount = 0;
-        let noSenderCount = 0;
-        const blockedSenders = new Map<string, number>(); // Track which senders are being blocked
-
-        (emailsData || []).forEach((email: any) => {
-          const senderEmail = email.sender_email?.toLowerCase() || '';
-          if (!senderEmail) {
-            noSenderCount++;
-            return;
-          }
-
-          // Skip blocked sender emails and domains
-          if (isEmailBlocked(senderEmail)) {
-            blockedCount++;
-            const domain = senderEmail.split('@')[1] || 'unknown';
-            blockedSenders.set(domain, (blockedSenders.get(domain) || 0) + 1);
-            return;
-          }
-
-          if (!leadsMap.has(senderEmail)) {
-            leadsMap.set(senderEmail, {
-              id: senderEmail,
-              sender_name: email.sender_name || senderEmail.split('@')[0],
-              sender_email: email.sender_email || senderEmail,
-              message_count: 0,
-              unread_count: 0,
-              last_message_at: email.sent_at,
-              last_subject: email.subject || 'No Subject',
-              last_message_preview: email.body_preview || '',
-              recentEmails: [],
-            });
-          }
-
-          const lead = leadsMap.get(senderEmail)!;
-          lead.recentEmails = lead.recentEmails || [];
-          lead.recentEmails.push(email);
-          lead.message_count++;
-          if (!email.is_read) {
-            lead.unread_count++;
-          }
-
-          // Update last message if this is more recent
-          if (new Date(email.sent_at) > new Date(lead.last_message_at)) {
-            lead.last_message_at = email.sent_at;
-            lead.last_subject = email.subject || 'No Subject';
-            lead.last_message_preview = email.body_preview || email.body_html || '';
-          }
+        const testOfficeEmails = await fetchAlwaysVisibleTestOfficeEmails();
+        const mergedOfficeEmails = [...(emailsData || [])];
+        const seenIds = new Set(mergedOfficeEmails.map((row) => String(row.id ?? row.message_id ?? '')));
+        testOfficeEmails.forEach((row) => {
+          const key = String(row.id ?? row.message_id ?? '');
+          if (key && seenIds.has(key)) return;
+          if (key) seenIds.add(key);
+          mergedOfficeEmails.push(row);
         });
-
-        const leadsList = Array.from(leadsMap.values())
-          .sort((a, b) => new Date(b.last_message_at).getTime() - new Date(a.last_message_at).getTime());
-
-        console.log(`📊 Email grouping summary: ${leadsList.length} unique senders, ${blockedCount} blocked, ${noSenderCount} no sender email`);
-        console.log(`📊 Total processed: ${leadsList.length} leads from ${emailsData?.length || 0} emails`);
-
-        // Log blocked domains to help debug
-        if (blockedCount > 0) {
-          const topBlockedDomains = Array.from(blockedSenders.entries())
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 10);
-          console.log(`🚫 Top blocked domains:`, topBlockedDomains.map(([domain, count]) => `${domain}: ${count}`).join(', '));
-        }
+        const potentialNewClientEmails = await filterPotentialNewClientOfficeEmails(mergedOfficeEmails);
+        const leadsList = groupOfficeEmailsIntoLeads(potentialNewClientEmails, isEmailBlocked);
 
         setLeads(leadsList);
-        inboxEmailsCacheRef.current = emailsData || [];
+        inboxEmailsCacheRef.current = potentialNewClientEmails;
         writeEmailSidepanelCache(OFFICE_INBOX_CACHE_KEY, {
           leads: leadsList,
-          emails: emailsData || [],
+          emails: potentialNewClientEmails,
         });
-        setSelectedLead((prev) => {
-          if (!prev) return prev;
-          return leadsList.find((l) => l.id === prev.id) || prev;
-        });
-
-        // Check connections from the inbox rows we already fetched (no second scan)
-        checkConnectionsForAllLeads(leadsList, emailsData || []);
+        setSelectedLead((prev) => keepSelectedLead(prev, leadsList));
       } catch (error) {
         console.error('Error fetching email leads:', error);
         if (!quiet) toast.error('Failed to load email leads');
@@ -1200,36 +1485,44 @@ const EmailThreadLeadPage: React.FC = () => {
   });
 
   const fetchMessages = useCallback(async (options?: { quiet?: boolean; bypassCache?: boolean }) => {
+    const selectedLead = selectedLeadRef.current;
     if (!selectedLead) {
       setMessages([]);
       setChatLoading(false);
+      setThreadLoadingMore(false);
       return;
     }
 
     const quiet = Boolean(options?.quiet);
     const bypassCache = Boolean(options?.bypassCache);
     const leadEmail = selectedLead.sender_email.toLowerCase().trim();
-    const threadCacheKey = officeThreadCacheKey(leadEmail);
+    const fetchGen = ++threadFetchGenRef.current;
 
     try {
       if (!bypassCache) {
-        const cachedThread = readEmailSidepanelCache<EmailMessage[]>(threadCacheKey);
+        const cachedThread = readOfficeThreadCache(leadEmail);
         if (cachedThread && cachedThread.length > 0) {
-          setMessages(cachedThread);
+          const uniqueCached = withCachedThreadBodies(
+            dedupeThreadMessages(cachedThread).filter((message) =>
+              keepEmailLeadsThreadItem(leadEmail, message.sent_at),
+            ),
+          );
+          setMessages((prev) => mergeMessagesPreservingBodies(uniqueCached, prev));
           setChatLoading(false);
-          setThreadLoadingMore(false);
           stickToBottomRef.current = true;
-          void markEmailsAsRead(selectedLead.sender_email);
+          if (!quiet) void markEmailsAsRead(selectedLead.sender_email);
           if (userId) {
             queueMicrotask(() => {
-              void hydrateEmailBodies(cachedThread);
+              void hydrateEmailBodies(uniqueCached);
             });
           }
-          return;
         }
       }
 
-      if (!quiet) setChatLoading(true);
+      const hadCachedThread = Boolean(
+        !bypassCache && (readOfficeThreadCache(leadEmail) || []).length,
+      );
+      if (!quiet && !hadCachedThread) setChatLoading(true);
 
       const formatMessage = (email: any, dbId: string | number): EmailMessage & { _dbId: string | number } => {
         let parsedAttachments: any[] = [];
@@ -1250,18 +1543,15 @@ const EmailThreadLeadPage: React.FC = () => {
           }
         }
 
-        parsedAttachments = parsedAttachments.filter((att: any) => att && !att.isInline && att.name);
+        parsedAttachments = fileAttachmentsForUi(parsedAttachments);
 
-        return {
+        const built = {
           id: email.message_id || email.id,
           message_id: email.message_id || email.id,
           subject: email.subject || 'No Subject',
-          body_html: email.body_html
-            ? renderableEmailHtml(email.body_html)
-            : looksLikeEmailHtml(email.body_preview)
-              ? renderableEmailHtml(email.body_preview)
-              : null,
+          body_html: email.body_html ? renderableEmailHtml(email.body_html) : null,
           body_preview: email.body_preview || email.body_html || '',
+          fullBodyLoaded: storedBodyLooksComplete(email.body_html || '', email.body_preview),
           sender_name:
             email.sender_name ||
             (email.direction === 'outgoing' ? '' : selectedLead.sender_name),
@@ -1276,6 +1566,7 @@ const EmailThreadLeadPage: React.FC = () => {
           db_id: dbId,
           _dbId: dbId,
         };
+        return applyCachedEmailBody(built);
       };
 
       const dedupeMessages = (rows: any[], opts?: { trustInboxSource?: boolean }) => {
@@ -1349,16 +1640,18 @@ const EmailThreadLeadPage: React.FC = () => {
             }
             return false;
           })
+          .filter((message) => keepEmailLeadsThreadItem(leadEmail, message.sent_at))
           .sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime());
       };
 
       // Instant: emails already attached to this lead from the sidepanel inbox fetch.
-      const attached = Array.isArray(selectedLead.recentEmails) ? selectedLead.recentEmails : [];
+      const attached = (Array.isArray(selectedLead.recentEmails) ? selectedLead.recentEmails : [])
+        .filter((email: any) => keepEmailLeadsThreadItem(leadEmail, email.sent_at));
       const fromCache = (inboxEmailsCacheRef.current || []).filter((email: any) => {
         const sender = String(email.sender_email || '')
           .toLowerCase()
           .trim();
-        return sender === leadEmail;
+        return sender === leadEmail && keepEmailLeadsThreadItem(leadEmail, email.sent_at);
       });
       const sourceRows = attached.length > 0 ? attached : fromCache;
 
@@ -1384,26 +1677,36 @@ const EmailThreadLeadPage: React.FC = () => {
             sent_at: m.sent_at,
             direction: m.direction,
             attachments: m.attachments,
+            fullBodyLoaded: m.fullBodyLoaded,
           }));
-        const preview = dedupeMessages([...sourceRows, ...prevOutgoingRows], { trustInboxSource: true });
+        const preview = dedupeThreadMessages(
+          dedupeMessages([...sourceRows, ...prevOutgoingRows], { trustInboxSource: true }),
+        );
         if (preview.length > 0) {
-          writeEmailSidepanelCache(threadCacheKey, preview);
+          persistOfficeThreadCache(leadEmail, preview);
         }
-        return preview;
+        return mergeMessagesPreservingBodies(withCachedThreadBodies(preview), prev);
       });
       setChatLoading(false);
-      setThreadLoadingMore(true);
+      if (!quiet && !hadCachedThread) setThreadLoadingMore(true);
       stickToBottomRef.current = true;
+      if (userId) {
+        setMessages((curr) => {
+          void hydrateEmailBodies(curr);
+          return curr;
+        });
+      }
       console.log(
         `📬 Thread preview from inbox cache: ${sourceRows.length} incoming row(s) for ${selectedLead.sender_email}`,
       );
 
-      void markEmailsAsRead(selectedLead.sender_email);
+      if (!quiet) void markEmailsAsRead(selectedLead.sender_email);
 
       // Progressive full thread: incoming first (fast), then outgoing (sent replies).
       const openedFor = selectedLead.sender_email;
       const mergeIntoThread = (extraRows: any[], label: string) => {
         if (selectedLeadEmailRef.current !== openedFor) return;
+        if (threadFetchGenRef.current !== fetchGen) return;
         if (!extraRows.length) return;
         stickToBottomRef.current = true;
         setMessages((prev) => {
@@ -1419,13 +1722,19 @@ const EmailThreadLeadPage: React.FC = () => {
             sent_at: m.sent_at,
             direction: m.direction,
             attachments: m.attachments,
+            fullBodyLoaded: m.fullBodyLoaded,
           }));
-          const merged = dedupeMessages([...extraRows, ...prevAsRows, ...sourceRows], {
-            trustInboxSource: true,
-          });
-          writeEmailSidepanelCache(threadCacheKey, merged);
-          console.log(`📬 ${label}: now ${merged.length} message(s) for ${openedFor}`);
-          return merged;
+          const merged = dedupeThreadMessages(
+            dedupeMessages([...extraRows, ...prevAsRows, ...sourceRows], {
+              trustInboxSource: true,
+            }),
+          );
+          const withBodies = withCachedThreadBodies(merged);
+          persistOfficeThreadCache(openedFor, withBodies);
+          console.log(`📬 ${label}: now ${withBodies.length} message(s) for ${openedFor}`);
+          const preserved = mergeMessagesPreservingBodies(withBodies, prev);
+          if (userId) void hydrateEmailBodies(preserved);
+          return preserved;
         });
       };
 
@@ -1624,6 +1933,12 @@ const EmailThreadLeadPage: React.FC = () => {
             }
           }
           mergeIntoThread(outgoingRows, `Outgoing loaded (${outgoingRows.length})`);
+          if (userId && selectedLeadEmailRef.current === openedFor) {
+            setMessages((curr) => {
+              void hydrateEmailBodies(curr);
+              return curr;
+            });
+          }
         } catch (err) {
           console.warn('Outgoing thread load failed:', err);
           try {
@@ -1633,19 +1948,21 @@ const EmailThreadLeadPage: React.FC = () => {
             console.warn('Outgoing fallback also failed:', fallbackErr);
           }
         } finally {
-          if (selectedLeadEmailRef.current === openedFor) {
+          if (threadFetchGenRef.current === fetchGen && selectedLeadEmailRef.current === openedFor) {
             setThreadLoadingMore(false);
           }
         }
       })();
     } catch (error) {
       console.error('Error fetching messages:', error);
-      setChatLoading(false);
-      setThreadLoadingMore(false);
+      if (threadFetchGenRef.current === fetchGen) {
+        setChatLoading(false);
+        setThreadLoadingMore(false);
+      }
     }
     // hydrateEmailBodies is defined below; omit from deps to avoid TDZ on first render
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedLead, markEmailsAsRead, userEmail, userId]);
+  }, [markEmailsAsRead, userEmail, userId]);
 
   fetchMessagesRef.current = fetchMessages;
 
@@ -1654,98 +1971,188 @@ const EmailThreadLeadPage: React.FC = () => {
     if (!messages || messages.length === 0) return;
     if (!userId) return;
 
-    // Check which messages need hydration (empty body_html or truncated body_preview)
-    const requiresHydration = messages.filter(message => {
-      const body = (message.body_html || '').trim();
-      const preview = (message.body_preview || '').trim();
+    const owner = selectedLeadEmailRef.current;
+    const withCachedBodies = messages.map((message) => applyCachedEmailBody(message));
+    if (withCachedBodies.some((message, index) => message !== messages[index])) {
+      setMessages((prev) => {
+        if (selectedLeadEmailRef.current !== owner) return prev;
+        const next = prev.map((message) => applyCachedEmailBody(message));
+        if (owner) persistOfficeThreadCache(owner, next);
+        return next;
+      });
+    }
 
-      // If both are empty or very short, need hydration
-      if (!body && !preview) return true;
-
-      // If body_html is empty and preview is short or matches subject, need hydration
-      if (!body && preview) {
-        const normalised = preview.replace(/<br\s*\/?>/gi, '').replace(/&nbsp;/g, ' ').trim();
-        // If preview is too short or just the subject, fetch full body
-        if (normalised.length < 50 || normalised === message.subject || preview.endsWith('...') || preview.endsWith('…')) {
-          return true;
-        }
-      }
-
-      return false;
-    });
-
+    const requiresHydration = withCachedBodies.filter((message) => messageNeedsFullBody(message));
     if (requiresHydration.length === 0) return;
 
-    console.log(`📧 Hydrating ${requiresHydration.length} email body(ies)...`);
+    const updates: Record<string, { html: string; preview: string; attachments?: any[]; fullBodyLoaded?: boolean }> = {};
+    const applyStoredBodies = async () => {
+      const dbIds = requiresHydration
+        .map((message) => message.db_id)
+        .filter((id) => id != null && String(id).trim() !== '');
+      for (let i = 0; i < dbIds.length; i += 25) {
+        const chunk = dbIds.slice(i, i + 25);
+        const { data } = await supabase
+          .from('emails')
+          .select('id, message_id, body_html, body_preview, attachments')
+          .in('id', chunk);
+        (data || []).forEach((row) => {
+          const html = String(row.body_html || '').trim();
+          if (!html || emailPlainLength(html) === 0) return;
+          const key = String(row.message_id || row.id);
+          const update = {
+            html: renderableEmailHtml(html),
+            preview: html,
+            attachments: Array.isArray(row.attachments) ? fileAttachmentsForUi(row.attachments) : undefined,
+            fullBodyLoaded: true,
+          };
+          updates[key] = update;
+          updates[String(row.id)] = update;
+          rememberEmailBody(
+            { id: row.id, message_id: row.message_id, db_id: row.id },
+            {
+              html: update.html,
+              preview: update.preview,
+              attachments: update.attachments,
+              fullBodyLoaded: true,
+            },
+          );
+        });
+      }
+    };
 
-    const updates: Record<string, { html: string; preview: string; attachments?: any[] }> = {};
+    await applyStoredBodies();
+    if (Object.keys(updates).length > 0) {
+      setMessages((prev) => {
+        if (selectedLeadEmailRef.current !== owner) return prev;
+        const next = dedupeThreadMessages(
+          prev.map((message) => {
+            const messageId = String(message.message_id || message.id || '');
+            const update = updates[messageId] || (message.db_id != null ? updates[String(message.db_id)] : undefined);
+            if (!update) return message;
+            return {
+              ...message,
+              body_html: update.html,
+              body_preview: update.preview,
+              fullBodyLoaded: true,
+              bodyLoadFailed: false,
+              ...(update.attachments && update.attachments.length > 0
+                ? { attachments: fileAttachmentsForUi(update.attachments) }
+                : {}),
+            };
+          }),
+        );
+        const openSender = selectedLeadEmailRef.current;
+        if (openSender) persistOfficeThreadCache(openSender, next);
+        return next;
+      });
+    }
+
+    const stillMissing = requiresHydration.filter((message) => {
+      const key = String(message.message_id || message.id || '');
+      if (updates[key] || (message.db_id != null && updates[String(message.db_id)])) return false;
+      if (hydrateInFlightRef.current.has(key)) return false;
+      hydrateInFlightRef.current.add(key);
+      return true;
+    });
 
     await Promise.all(
-      requiresHydration.map(async message => {
-        const messageId = message.message_id || message.id;
-        if (!messageId) return;
+      stillMissing.map(async (message) => {
+        const messageId = String(message.message_id || message.id || '');
+        const lookupIds = [message.db_id, message.message_id, message.id]
+          .map((value) => String(value || '').trim())
+          .filter(Boolean);
+        if (!lookupIds.length) return;
 
         try {
-          const { body: rawContent, attachments } = await fetchEmailBodyFromBackend(userId, messageId);
-          if (!rawContent || typeof rawContent !== 'string') return;
+          let rawContent = '';
+          let attachments: any[] | undefined;
+          for (const lookupId of lookupIds) {
+            try {
+              const result = await fetchEmailBodyFromBackend(userId, lookupId);
+              if (result.body && typeof result.body === 'string') {
+                rawContent = result.body;
+                attachments = Array.isArray(result.attachments)
+                  ? fileAttachmentsForUi(result.attachments)
+                  : undefined;
+                break;
+              }
+            } catch (err) {
+              const status = Number((err as any)?.statusCode || 0);
+              if (status !== 404) throw err;
+            }
+          }
+          const complete = Boolean(rawContent && emailPlainLength(rawContent) > 0);
+          if (!complete) {
+            setMessages((prev) =>
+              prev.map((row) =>
+                String(row.message_id || row.id) === messageId ? { ...row, bodyLoadFailed: true } : row,
+              ),
+            );
+            return;
+          }
 
-          updates[messageId] = {
+          const update = {
             html: renderableEmailHtml(rawContent),
             preview: rawContent,
-            attachments: Array.isArray(attachments) ? attachments : undefined,
+            attachments,
+            fullBodyLoaded: true,
           };
-
-          await supabase
-            .from('emails')
-            .update({
-              body_html: rawContent,
-              body_preview: rawContent,
-              ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
-            })
-            .eq('message_id', messageId);
-
-          console.log(`✅ Hydrated body for message: ${message.subject?.substring(0, 50)}...`);
+          updates[messageId] = update;
+          if (message.db_id != null) updates[String(message.db_id)] = update;
+          rememberEmailBody(message, {
+            html: update.html,
+            preview: update.preview,
+            attachments: update.attachments,
+            fullBodyLoaded: true,
+          });
+          setMessages((prev) => {
+            if (selectedLeadEmailRef.current !== owner) return prev;
+            const next = prev.map((row) => {
+              const rowId = String(row.message_id || row.id || '');
+              if (rowId !== messageId && String(row.db_id || '') !== String(message.db_id || '')) return row;
+              return {
+                ...row,
+                body_html: update.html,
+                body_preview: update.preview,
+                fullBodyLoaded: true,
+                bodyLoadFailed: false,
+                ...(update.attachments && update.attachments.length > 0
+                ? { attachments: fileAttachmentsForUi(update.attachments) }
+                : {}),
+              };
+            });
+            const openSender = selectedLeadEmailRef.current;
+            if (openSender) persistOfficeThreadCache(openSender, next);
+            return next;
+          });
         } catch (err) {
           const status = Number((err as any)?.statusCode || 0);
           const msg = String((err as any)?.message || err || '');
+          setMessages((prev) =>
+            prev.map((row) =>
+              String(row.message_id || row.id) === messageId ? { ...row, bodyLoadFailed: true } : row,
+            ),
+          );
           if (status === 404 || /ErrorItemNotFound|not found in the store|ItemNotFound/i.test(msg)) {
             return;
           }
           console.warn('⚠️ Failed to hydrate email body from backend:', msg.slice(0, 180));
+        } finally {
+          hydrateInFlightRef.current.delete(messageId);
         }
-      })
+      }),
     );
-
-    if (Object.keys(updates).length > 0) {
-      setMessages(prev => {
-        const next = prev.map(message => {
-          const messageId = message.message_id || message.id;
-          const update = updates[messageId];
-          if (!update) return message;
-
-          return {
-            ...message,
-            body_html: update.html,
-            body_preview: update.preview,
-            ...(update.attachments && update.attachments.length > 0 ? { attachments: update.attachments } : {}),
-          };
-        });
-        const openSender = selectedLeadEmailRef.current;
-        if (openSender) {
-          writeEmailSidepanelCache(officeThreadCacheKey(openSender), next);
-        }
-        return next;
-      });
-    }
   }, [userId]);
 
   useEffect(() => {
+    selectedLeadRef.current = selectedLead;
     selectedLeadEmailRef.current = selectedLead?.sender_email ?? null;
-  }, [selectedLead?.sender_email]);
+  }, [selectedLead]);
 
   useEffect(() => {
     void fetchMessages();
-  }, [fetchMessages]);
+  }, [selectedLead?.id, fetchMessages]);
 
   // Live updates: subscribe table-wide and match office inbox / open sender in JS
   useRealtimeRefresh({
@@ -1770,7 +2177,7 @@ const EmailThreadLeadPage: React.FC = () => {
     onChange: () => {
       void fetchEmailLeadsRef.current?.({ quiet: true, bypassCache: true });
       if (selectedLeadEmailRef.current) {
-        void fetchMessagesRef.current?.({ quiet: true, bypassCache: true });
+        void fetchMessagesRef.current?.({ quiet: true });
       }
     },
   });
@@ -2115,10 +2522,13 @@ const EmailThreadLeadPage: React.FC = () => {
         to,
         cc: composeCcRecipients.length > 0 ? composeCcRecipients : undefined,
         attachments: backendAttachments.length ? backendAttachments : undefined,
+        sendAsMailbox: OFFICE_INBOX_EMAIL,
+        sendAsName: currentUserFullName || 'Decker Pex & Co. Law Offices',
         context: {
           contactEmail: selectedLead.sender_email,
           contactName: selectedLead.sender_name,
           leadNumber: selectedLead.id,
+          senderName: currentUserFullName || OFFICE_INBOX_EMAIL,
         },
       });
 
@@ -2128,17 +2538,18 @@ const EmailThreadLeadPage: React.FC = () => {
         subject: finalSubject,
         body_html: baseHtml,
         body_preview: newMessage,
-        sender_name: currentUserFullName || userEmail || 'You',
-        sender_email: userEmail || '',
+        fullBodyLoaded: true,
+        sender_name: currentUserFullName || OFFICE_INBOX_EMAIL,
+        sender_email: OFFICE_INBOX_EMAIL,
         recipient_list: [...to, ...composeCcRecipients].join(', '),
         sent_at: new Date().toISOString(),
         direction: 'outgoing',
-        attachments: backendAttachments,
+        attachments: fileAttachmentsForUi(backendAttachments),
       };
 
       setMessages((prev) => {
-        const next = [...prev, outgoingMessage];
-        writeEmailSidepanelCache(officeThreadCacheKey(selectedLead.sender_email), next);
+        const next = dedupeThreadMessages([...prev, outgoingMessage]);
+        persistOfficeThreadCache(selectedLead.sender_email, next);
         return next;
       });
       setNewMessage('');
@@ -2150,6 +2561,9 @@ const EmailThreadLeadPage: React.FC = () => {
       setComposeCcRecipients([]);
       stickToBottomRef.current = true;
       setShowEmailSentModal(true);
+      if (selectedLead.sender_email) {
+        void postEmailIntakeAction('/api/email-intake/staff-send', { email: selectedLead.sender_email }).catch(() => {});
+      }
       // Refresh in background but keep the optimistic sent bubble visible
       void fetchMessages({ quiet: true, bypassCache: true });
     } catch (error) {
@@ -3342,16 +3756,16 @@ const EmailThreadLeadPage: React.FC = () => {
                       </span>
                       <div className="relative">
                         <button
-                          className="btn btn-primary btn-sm"
+                          className="btn btn-primary btn-sm h-9 min-h-9 rounded-full px-4"
                           onClick={(e) => {
                             e.stopPropagation();
                             setShowActionDropdown(!showActionDropdown);
                             setShowConnectedLeadsDropdown(false);
                           }}
                         >
-                          <UserPlusIcon className="mr-2 h-4 w-4" />
+                          <UserPlusIcon className="mr-1.5 h-4 w-4" />
                           Actions
-                          <ChevronDownIcon className="ml-2 h-4 w-4" />
+                          <ChevronDownIcon className="ml-1.5 h-4 w-4" />
                         </button>
                         {showActionDropdown && (
                           <>
@@ -3481,14 +3895,113 @@ const EmailThreadLeadPage: React.FC = () => {
                       >
                         {selectedLead.message_count}
                       </span>
+                      <div className="relative shrink-0">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm h-8 min-h-8 rounded-full px-3"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowActionDropdown(!showActionDropdown);
+                            setShowConnectedLeadsDropdown(false);
+                          }}
+                        >
+                          Actions
+                          <ChevronDownIcon className="ml-1 h-4 w-4" />
+                        </button>
+                        {showActionDropdown && (
+                          <>
+                            <div
+                              className="fixed inset-0 z-40"
+                              onClick={() => setShowActionDropdown(false)}
+                            />
+                            <ul
+                              className="absolute right-0 top-full z-50 mt-2 menu w-64 rounded-box border border-gray-200 bg-base-100 p-2 shadow-lg"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    setShowActionDropdown(false);
+                                    handleConvertToLead(selectedLead);
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left"
+                                >
+                                  <UserPlusIcon className="h-4 w-4" />
+                                  <span>Convert to Lead</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    setShowActionDropdown(false);
+                                    setActionType('sublead');
+                                    setShowLeadSearchModal(true);
+                                    setLeadSearchQuery('');
+                                    setLeadSearchResults([]);
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left"
+                                >
+                                  <UserGroupIcon className="h-4 w-4" />
+                                  <span>Create a Sublead</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    setShowActionDropdown(false);
+                                    setActionType('contact');
+                                    setShowLeadSearchModal(true);
+                                    setLeadSearchQuery('');
+                                    setLeadSearchResults([]);
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left"
+                                >
+                                  <LinkIcon className="h-4 w-4" />
+                                  <span>Add as Contact to Lead</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    setShowActionDropdown(false);
+                                    void handleDeleteAllEmailsForSender();
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left text-error hover:bg-error/10"
+                                >
+                                  <TrashIcon className="h-4 w-4" />
+                                  <span>Delete all emails</span>
+                                </button>
+                              </li>
+                            </ul>
+                          </>
+                        )}
+                      </div>
                     </div>
+                  </div>
+                )}
+
+                {selectedLead && (
+                  <div className={`absolute inset-x-0 z-20 border-b border-white/40 bg-white/70 backdrop-blur-xl ${isMobile ? 'top-[72px]' : 'top-[68px]'}`}>
+                    <EmailIntakeChrome
+                      email={selectedLead.sender_email}
+                      testConversation={Boolean(
+                        isAlwaysVisibleEmailLeadsSender(selectedLead.sender_email)
+                        || (
+                          emailIntakeRuntime?.testModeEnabled
+                          && (emailIntakeRuntime.testEmails || [emailIntakeRuntime.testEmail])
+                            .map((item) => String(item || '').toLowerCase())
+                            .includes(String(selectedLead.sender_email || '').toLowerCase())
+                        ),
+                      )}
+                      productionAutomationDisabled={Boolean(emailIntakeRuntime?.productionAutomationDisabled)}
+                    />
                   </div>
                 )}
 
                 {/* Messages — padded so content can scroll under frosted header/compose */}
                 <div
                   ref={messagesContainerRef}
-                  className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain bg-slate-100 p-4 pt-24 pb-28 md:pt-28 md:pb-32"
+                  className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain bg-slate-100 p-4 pt-36 pb-28 md:pt-40 md:pb-32"
                   style={isMobile ? { flex: '1 1 auto', WebkitOverflowScrolling: 'touch' } : undefined}
                   onScroll={(e) => {
                     const el = e.currentTarget;
@@ -3517,11 +4030,13 @@ const EmailThreadLeadPage: React.FC = () => {
                     </div>
                   ) : (
                     <>
-                      {threadLoadingMore && (
+                      {(threadLoadingMore || messages.some((message) => messageNeedsFullBody(message))) && (
                         <div className="sticky top-0 z-10 flex justify-center py-1">
                           <div className="inline-flex items-center gap-2 rounded-full border border-blue-100 bg-white/90 px-3 py-1.5 text-xs font-medium text-blue-700 shadow-sm backdrop-blur">
                             <span className="loading loading-spinner loading-xs text-blue-500" />
-                            Loading more messages…
+                            {messages.some((message) => messageNeedsFullBody(message))
+                              ? 'Loading full emails…'
+                              : 'Loading more messages…'}
                           </div>
                         </div>
                       )}
@@ -3620,29 +4135,29 @@ const EmailThreadLeadPage: React.FC = () => {
                               style={{ wordBreak: 'break-word', overflowWrap: 'anywhere', unicodeBidi: 'plaintext' }}
                             >
                               <div className="mb-2">
-                                <div className="text-sm font-semibold text-gray-900">
+                                <div className="text-base font-semibold text-gray-900">
                                   {message.subject}
                                 </div>
                               </div>
 
-                              {(() => {
+                              {messageNeedsFullBody(message) ? (
+                                <div className="flex items-center gap-2 py-1 text-sm text-gray-500">
+                                  <span className="loading loading-spinner loading-sm text-blue-500" />
+                                  Loading full email…
+                                </div>
+                              ) : (() => {
                                 const rawBody = message.body_html || message.body_preview || '';
+                                const incomingBody = isOutgoing ? rawBody : stripQuotedEmailReply(rawBody);
                                 const { body: rawBodyPart, signature: rawSigPart } =
-                                  splitMessageBodyAndSignature(rawBody);
+                                  splitMessageBodyAndSignature(incomingBody);
                                 const body = isOutgoing
                                   ? cleanOutgoingBreaklines(rawBodyPart)
-                                  : rawBodyPart;
-                                const signature = rawSigPart
-                                  ? isOutgoing
-                                    ? cleanOutgoingBreaklines(rawSigPart)
-                                    : rawSigPart
+                                  : htmlOrTextToPlainLines(rawBodyPart);
+                                const signature = isOutgoing && rawSigPart
+                                  ? cleanOutgoingBreaklines(rawSigPart)
                                   : null;
                                 // Sent boxes: always render cleaned plain lines so original breaklines stay tidy
-                                const bodyHtml = isOutgoing
-                                  ? plainTextToSafeHtml(body)
-                                  : looksLikeEmailHtml(body)
-                                    ? renderableEmailHtml(body)
-                                    : plainTextToSafeHtml(htmlOrTextToPlainLines(body));
+                                const bodyHtml = plainTextToSafeHtml(body);
                                 const signatureHtml = signature
                                   ? plainTextToSafeHtml(htmlOrTextToPlainLines(signature))
                                   : '';
@@ -3658,21 +4173,17 @@ const EmailThreadLeadPage: React.FC = () => {
                                 return (
                                   <>
                                     {bodyHtml ? (
-                                      <div
-                                        dangerouslySetInnerHTML={{ __html: bodyHtml }}
-                                        className={`prose prose-sm max-w-none break-words [&_*]:max-w-full email-content text-gray-800 [&_a]:text-blue-600 [&_a]:underline [&_a]:underline-offset-2 hover:[&_a]:text-blue-800 ${
-                                          isOutgoing ? 'email-content-outgoing' : ''
-                                        } ${messageRtl ? 'prose-headings:text-start prose-p:text-start' : ''}`}
-                                        style={{ wordBreak: 'break-word', overflowWrap: 'anywhere' }}
+                                      <EmailContentWithErrorHandling
+                                        html={bodyHtml}
+                                        emailId={String(message.message_id || message.id || uniqueKey)}
+                                        maxCharacters={EMAIL_THREAD_PREVIEW_CHARS}
                                       />
                                     ) : null}
                                     {signatureHtml ? (
                                       <div
                                         dangerouslySetInnerHTML={{ __html: signatureHtml }}
-                                        className={`prose prose-sm mt-3 max-w-none break-words border-t pt-3 text-gray-600 [&_*]:max-w-full email-content [&_a]:text-blue-600 [&_a]:underline [&_a]:underline-offset-2 hover:[&_a]:text-blue-800 ${
-                                          isOutgoing
-                                            ? 'email-content-outgoing border-blue-100/80'
-                                            : 'border-gray-100'
+                                        className={`mt-3 max-w-none break-words rounded-xl border border-gray-200 bg-gray-100 px-3 py-2.5 text-xs leading-snug text-gray-500 [&_*]:max-w-full [&_*]:text-xs [&_*]:leading-snug email-content [&_a]:text-blue-600 [&_a]:underline [&_a]:underline-offset-2 hover:[&_a]:text-blue-800 ${
+                                          isOutgoing ? 'email-content-outgoing' : ''
                                         }`}
                                         style={{ wordBreak: 'break-word', overflowWrap: 'anywhere' }}
                                       />
@@ -3681,7 +4192,7 @@ const EmailThreadLeadPage: React.FC = () => {
                                 );
                               })()}
 
-                              {message.attachments && Array.isArray(message.attachments) && message.attachments.length > 0 && (
+                              {fileAttachmentsForUi(message.attachments || []).length > 0 && (
                                 <div
                                   className={`mt-3 pt-3 text-start ${
                                     isOutgoing ? 'border-t border-blue-100/80' : 'border-t border-gray-100'
@@ -3692,10 +4203,10 @@ const EmailThreadLeadPage: React.FC = () => {
                                       isOutgoing ? 'text-gray-600' : 'text-gray-600'
                                     }`}
                                   >
-                                    Attachments ({message.attachments.length}):
+                                    Attachments ({fileAttachmentsForUi(message.attachments || []).length}):
                                   </div>
                                   <div className="space-y-2">
-                                    {message.attachments.map((attachment: any, idx: number) => {
+                                    {fileAttachmentsForUi(message.attachments || []).map((attachment: any, idx: number) => {
                                       if (!attachment || (!attachment.id && !attachment.name && !attachment.contentBytes)) {
                                         return null;
                                       }
@@ -3900,9 +4411,6 @@ const EmailThreadLeadPage: React.FC = () => {
                         <PaperAirplaneIcon className="h-5 w-5" />
                         <span className="sr-only">Send</span>
                       </button>
-                    </div>
-                    <div className="overflow-hidden rounded-xl border border-gray-200 bg-white">
-                      <ComposeSignaturePreview compact />
                     </div>
                   </div>
                   <input

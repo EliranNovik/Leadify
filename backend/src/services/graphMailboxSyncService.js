@@ -2261,6 +2261,7 @@ class GraphMailboxSyncService {
     const insertedForBodies = [];
 
     const scanCenterPersist = isScanCenterMailbox(mailboxAddress);
+    const officePersist = normalise(mailboxAddress) === OFFICE_EMAIL;
     const removedRefs = scanCenterPersist
       ? await smartScanClassifyService.loadRemovedRefs()
       : { attachmentIds: new Set(), messageIds: new Set() };
@@ -2282,6 +2283,13 @@ class GraphMailboxSyncService {
           duplicatesSkipped += 1;
           insertedForBodies.push({ ...item.row, id: existing.id, _backfillAttachments: true });
           await linkEmailContacts(existing.id, item.contactIds);
+          continue;
+        }
+      }
+      if (officePersist && item.row.message_id) {
+        const existing = await findEmailRowByMessageId(item.row.message_id);
+        if (existing?.id) {
+          duplicatesSkipped += 1;
           continue;
         }
       }
@@ -2339,6 +2347,23 @@ class GraphMailboxSyncService {
       );
     } else {
       console.log(`ℹ️  No new email leads to notify (${insertedCount} new emails processed)`);
+    }
+
+    const officeInbound = insertedForBodies.filter((row) => (
+      String(row.direction || '').toLowerCase() !== 'outgoing'
+      && String(row.recipient_list || '').toLowerCase().includes(OFFICE_EMAIL)
+    ));
+    if (officeInbound.length) {
+      const { enqueueOfficeEmailIntake } = require('./emailIntakeWorker');
+      const { requestTickSoon } = require('./emailIntakeScheduler');
+      for (const row of officeInbound) {
+        void enqueueOfficeEmailIntake(row).catch((error) => {
+          if (!/does not exist|schema cache/i.test(error.message || '')) {
+            console.warn('Email intake enqueue failed:', error.message || error);
+          }
+        });
+      }
+      requestTickSoon(1200);
     }
 
     if (accessToken && insertedForBodies.length) {
@@ -3445,9 +3470,33 @@ class GraphMailboxSyncService {
       internetMessageHeaders: Array.isArray(payload.internetMessageHeaders) ? payload.internetMessageHeaders : undefined,
     };
 
-    const mailboxAddress = tokenRecord.mailbox_address;
+    const connectedMailbox = String(tokenRecord.mailbox_address || '').trim();
+    const mailboxAddress = String(payload.sendAsMailbox || connectedMailbox).trim();
     if (!mailboxAddress) {
       throw new Error('Mailbox address is missing for this user');
+    }
+    const sendAsShared = Boolean(
+      payload.sendAsMailbox
+      && connectedMailbox
+      && mailboxAddress.toLowerCase() !== connectedMailbox.toLowerCase(),
+    );
+    // Current mailbox tokens have Mail.Send, not Mail.Send.Shared. Shared-mailbox
+    // send therefore goes through the connected user with From/Sender set to office@.
+    const graphMailboxRoot = sendAsShared
+      ? `${GRAPH_BASE_URL}/me`
+      : `${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}`;
+    if (sendAsShared) {
+      message.from = {
+        emailAddress: {
+          address: mailboxAddress,
+          name: payload.sendAsName || mailboxAddress,
+        },
+      };
+      message.sender = {
+        emailAddress: {
+          address: mailboxAddress,
+        },
+      };
     }
 
     const replyToMessageId =
@@ -3465,7 +3514,7 @@ class GraphMailboxSyncService {
         message,
       });
     } else {
-      const createDraftResponse = await fetch(`${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}/messages`, {
+      const createDraftResponse = await fetch(`${graphMailboxRoot}/messages`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -3487,7 +3536,7 @@ class GraphMailboxSyncService {
     }
 
     const sendResponse = await fetch(
-      `${GRAPH_BASE_URL}/users/${encodeURIComponent(mailboxAddress)}/messages/${encodeURIComponent(messageId)}/send`,
+      `${graphMailboxRoot}/messages/${encodeURIComponent(messageId)}/send`,
       {
         method: 'POST',
         headers: {
@@ -3563,6 +3612,8 @@ class GraphMailboxSyncService {
         ? payload.attachments.map((attachment) => ({
             name: attachment?.name || 'attachment',
             contentType: attachment?.contentType || 'application/octet-stream',
+            isInline: Boolean(attachment?.isInline),
+            contentId: attachment?.contentId || attachment?.content_id || null,
           }))
         : null;
 

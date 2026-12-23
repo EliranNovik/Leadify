@@ -107,7 +107,7 @@ export function parseEmailAttachmentsFromDb(raw: unknown): any[] {
 }
 
 const SIGNATURE_FILE_NAME_RE =
-  /^(signature-icon[-_]?\d+|signature[-_]?\d+|signature-image[-_]?\d+)\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i;
+  /^(office-signature[-_]?\d+|signature-icon[-_]?\d+|signature[-_]?\d+|signature-image[-_]?\d+)\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i;
 
 function attachmentName(att: any): string {
   return String(att?.name || att?.filename || att?.fileName || att?.Name || '').trim();
@@ -133,10 +133,10 @@ export function isSignatureOrInlineEmailAttachment(att: any): boolean {
   if (isTruthyInlineFlag(att.isInline) || isTruthyInlineFlag(att.is_inline)) return true;
 
   const name = attachmentName(att);
-  if (SIGNATURE_FILE_NAME_RE.test(name) || /signature-icon/i.test(name)) return true;
+  if (SIGNATURE_FILE_NAME_RE.test(name) || /signature-icon|office-signature/i.test(name)) return true;
 
   const cid = attachmentContentId(att);
-  if (/^signature-(icon|image)[-_]/i.test(cid)) return true;
+  if (/office-signature/i.test(cid) || /^signature-(icon|image)[-_]/i.test(cid)) return true;
 
   const contentType = attachmentContentType(att);
   const looksLikeImage =

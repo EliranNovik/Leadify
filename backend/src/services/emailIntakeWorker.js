@@ -1,0 +1,393 @@
+const store = require('./emailIntakeStore');
+const { callIntakeModel } = require('./whatsappIntakeWorker');
+const { sendIntakeEmail } = require('./emailIntakeSend');
+const { validateStructuredOutput, messageLooksLikeOptOut, completenessScore } = require('../lib/whatsappIntakeValidate');
+const { nextLifecycleAfterModel, canCreateCopilotSuggestion, canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
+const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
+const { combineEmailIntakeAndMeeting } = require('../lib/emailIntakeFormat');
+const { runIntakeCrmActions } = require('./whatsappIntakeCrmActions');
+const { createEmailIntakeLead } = require('./emailIntakeLeadService');
+const {
+  datasetForEmail,
+  automationModeForEmail,
+  isAuthorizedTestEmail,
+} = require('../lib/emailIntakeTestMode');
+const {
+  normalizeEmail,
+  heuristicSkipReason,
+  shouldReplyToEmail,
+  isOfficeInboxEmail,
+} = require('../lib/emailIntakeRelevance');
+const {
+  shouldSendPartnerReferral,
+  shouldDeclineOfficeCategory,
+  officeDeclineReply,
+  ensurePartnerReferralExplanation,
+} = require('../lib/whatsappIntakePartnerReferral');
+const {
+  isAlwaysVisibleEmailLeadsSender,
+  isOnOrAfterAlwaysVisibleTestCutoff,
+} = require('../lib/emailLeadsTestSenders');
+
+async function ensureSession(conversation) {
+  const session = await store.getActiveSession(conversation.id);
+  if (session) return session;
+  const latest = await store.getLatestSession(conversation.id);
+  if (latest && (latest.lifecycle === 'ineligible' || latest.lifecycle === 'opted_out')) {
+    return latest;
+  }
+  return store.createSession(conversation, {
+    landing_source: 'email',
+    client_name: null,
+  });
+}
+
+async function skipWithoutReply({ job, session, conversation, dataset, reason, classification }) {
+  if (session && !['human_owned', 'paused', 'opted_out', 'closed'].includes(session.lifecycle)) {
+    await store.updateSession(session.id, {
+      lifecycle: classification === 'unrelated' ? 'ineligible' : session.lifecycle,
+      classification_status: classification || session.classification_status,
+      skip_reason: reason,
+    });
+  }
+  if (session) await store.invalidatePendingSuggestions(session.id, reason);
+  await store.writeAudit({
+    conversation_id: conversation?.id || null,
+    session_id: session?.id || null,
+    dataset,
+    action: 'skipped_no_reply',
+    detail: { reason, classification: classification || null },
+  });
+  await store.finishJob(job.id, 'succeeded');
+}
+
+async function processInboundJob(job) {
+  const config = await store.loadConfig();
+  const senderEmail = normalizeEmail(job.payload?.senderEmail);
+  const dataset = datasetForEmail(senderEmail, config);
+  if (!senderEmail) {
+    await store.finishJob(job.id, 'cancelled', 'missing_sender');
+    return;
+  }
+  if (job.dataset !== dataset) {
+    await store.finishJob(job.id, 'cancelled', 'dataset_mismatch');
+    return;
+  }
+
+  const conversation = await store.getOrCreateConversation(senderEmail, dataset);
+  let session = await ensureSession(conversation);
+  const messages = await store.loadConversationMessages(senderEmail);
+  const latestInbound = [...messages].reverse().find((row) => row.direction === 'in');
+  const inboundText = latestInbound?.message || '';
+
+  if (messageLooksLikeOptOut(inboundText, config.opt_out_phrases)) {
+    await store.updateSession(session.id, { lifecycle: 'opted_out' });
+    await store.invalidatePendingSuggestions(session.id, 'opt_out');
+    await store.finishJob(job.id, 'succeeded');
+    return;
+  }
+
+  const linked = Boolean(latestInbound?.client_id || latestInbound?.legacy_id || latestInbound?.contact_id);
+  if (linked && dataset === 'production' && !isAuthorizedTestEmail(senderEmail, config)) {
+    await skipWithoutReply({
+      job,
+      session,
+      conversation,
+      dataset,
+      reason: 'existing_case',
+      classification: session.classification_status,
+    });
+    return;
+  }
+
+  if (session.lifecycle === 'human_owned' || session.lifecycle === 'paused') {
+    await store.finishJob(job.id, 'succeeded');
+    return;
+  }
+  if (['closed', 'opted_out', 'ineligible'].includes(session.lifecycle) && !isAuthorizedTestEmail(senderEmail, config)) {
+    await store.finishJob(job.id, 'succeeded');
+    return;
+  }
+
+  const mode = automationModeForEmail(senderEmail, config);
+  if (mode === 'disabled') {
+    await store.invalidatePendingSuggestions(session.id, 'automation_disabled');
+    await store.finishJob(job.id, 'succeeded');
+    return;
+  }
+
+  const heuristicReason = heuristicSkipReason({
+    sender_email: senderEmail,
+    subject: latestInbound?.subject,
+    body_html: latestInbound?.message,
+    body_preview: latestInbound?.message,
+  });
+  if (heuristicReason && !session.inquiry_summary) {
+    await skipWithoutReply({
+      job,
+      session,
+      conversation,
+      dataset,
+      reason: heuristicReason,
+      classification: 'unrelated',
+    });
+    return;
+  }
+
+  const categories = await store.loadActiveCategories();
+  const categoryConfig = await store.loadCategoryConfig();
+  const raw = await callIntakeModel({
+    config,
+    categories,
+    categoryConfig,
+    messages,
+    session,
+    channel: 'email',
+  });
+  const questionState = intakeQuestionState(messages, session, { channel: 'email' });
+  const validated = validateStructuredOutput(raw, {
+    activeCategoryIds: categories.map((row) => row.id),
+    conversationMessageIds: messages.map((row) => row.id),
+    alreadyIntroduced: conversationAlreadyIntroduced(messages),
+    alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
+    phase: questionState.phase,
+    remainingQuestions: questionState.remainingQuestions,
+    language: questionState.language,
+    channel: 'email',
+  });
+  if (!validated.ok) throw new Error(validated.error);
+
+  const output = validated.value;
+  const overrideId = session.category_override_id;
+  const categoryId = overrideId || output.classification.categoryId;
+  const required = [
+    ...(config.completion_required_fields || []),
+    ...((categoryConfig.find((row) => Number(row.category_id) === Number(categoryId)) || {}).required_information || []),
+  ];
+
+  const replyAllowed = shouldReplyToEmail({
+    heuristicReason: null,
+    classificationStatus: overrideId ? 'matched' : output.classification.status,
+    shouldReply: output.shouldReply,
+  });
+
+  if (!replyAllowed) {
+    await skipWithoutReply({
+      job,
+      session,
+      conversation,
+      dataset,
+      reason: output.skipReason || 'unrelated',
+      classification: 'unrelated',
+    });
+    return;
+  }
+
+  const nextLifecycle = nextLifecycleAfterModel(session.lifecycle, output);
+  const updated = await store.updateSession(session.id, {
+    lifecycle: nextLifecycle,
+    classification_status: overrideId ? 'matched' : output.classification.status,
+    category_id: categoryId,
+    confidence: output.classification.confidence,
+    client_name: output.intake.clientName || session.client_name || latestInbound?.sender_name || null,
+    language: output.intake.language || session.language,
+    inquiry_summary: output.intake.summary || session.inquiry_summary,
+    desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
+    jurisdiction: output.intake.jurisdiction || session.jurisdiction,
+    confirmed_facts: output.intake.confirmedFacts,
+    assumed_facts: output.intake.assumedFacts,
+    missing_information: output.intake.missingInformation,
+    important_dates: output.intake.importantDates,
+    urgency: output.urgency,
+    requires_human: output.requiresHuman,
+    handover_reason: output.handoverReason,
+    last_inbound_at: latestInbound?.sent_at || session.last_inbound_at,
+    last_processed_message_id: latestInbound?.message_id || session.last_processed_message_id,
+    completeness: completenessScore({
+      inquiry_summary: output.intake.summary,
+      desired_outcome: output.intake.desiredOutcome,
+      jurisdiction: output.intake.jurisdiction,
+      client_name: output.intake.clientName,
+    }, required),
+    generation: Number(session.generation || 1) + 1,
+    skip_reason: null,
+  });
+
+  await store.invalidatePendingSuggestions(session.id, 'newer_model_turn');
+
+  const referralDecision = {
+    session: updated,
+    classification: {
+      status: updated.classification_status,
+      categoryId: updated.category_id,
+      confidence: updated.confidence,
+    },
+    overrideId,
+    categoryId,
+    categoryConfig,
+  };
+  if (shouldDeclineOfficeCategory(referralDecision)) {
+    output.reply = output.reply && /lawyer|עורך דין|פנייה אחרת|another inquiry|other inquiry/i.test(output.reply)
+      ? output.reply
+      : officeDeclineReply(updated.language || output.intake.language);
+  } else if (shouldSendPartnerReferral(referralDecision)) {
+    output.reply = ensurePartnerReferralExplanation(
+      output.reply,
+      updated.language || output.intake.language,
+    );
+  }
+
+  const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+  const modelReply = output.reply;
+  if (!shouldDeclineOfficeCategory(referralDecision) && !shouldSendPartnerReferral(referralDecision)) {
+    const persistCrm = dataset === 'production' || isAuthorizedTestEmail(senderEmail, config);
+    const crm = await runIntakeCrmActions({
+      conversation,
+      session: updated,
+      output,
+      phone: null,
+      messages,
+      inboundText,
+      categoryConfig,
+      categoryName,
+      persist: persistCrm && mode === 'autopilot',
+      prepareOnly: mode !== 'autopilot',
+      channel: 'email',
+      sessionStore: store,
+      createLead: createEmailIntakeLead,
+    });
+    if (crm.session?.intake_created_lead_id) {
+      updated.intake_created_lead_id = crm.session.intake_created_lead_id;
+    }
+    if (crm.session?.intake_meeting_id) {
+      updated.intake_meeting_id = crm.session.intake_meeting_id;
+    }
+    if (crm.reply) {
+      output.reply = questionState.phase === 'collecting'
+        ? combineEmailIntakeAndMeeting(modelReply, crm.reply)
+        : crm.reply;
+    }
+  }
+  output.reply = require('../lib/emailIntakeFormat').tidyEmailIntakeReply(output.reply);
+
+  if (canCreateCopilotSuggestion(updated.lifecycle) && (mode === 'copilot' || updated.lifecycle === 'paused')) {
+    await require('../config/supabase').from('email_intake_suggestions').insert({
+      session_id: updated.id,
+      conversation_id: conversation.id,
+      dataset,
+      generation: updated.generation,
+      reply_text: output.reply,
+      structured_output: output,
+      status: 'pending',
+      source_message_ids: messages.map((row) => row.id),
+    });
+  }
+
+  if (mode === 'autopilot' && canSendAutomatedReply(updated.lifecycle)) {
+    const sent = await sendIntakeEmail({
+      conversation,
+      session: updated,
+      senderEmail,
+      reply: output.reply,
+      subject: latestInbound?.subject,
+      sendKind: 'autopilot',
+      config,
+    });
+    if (!sent?.ok) throw new Error(sent?.error || 'Email intake reply failed');
+  }
+
+  await store.writeAudit({
+    conversation_id: conversation.id,
+    session_id: updated.id,
+    dataset,
+    action: 'model_turn',
+    detail: { mode, classification: updated.classification_status, lifecycle: updated.lifecycle },
+    model_version: config.model,
+    prompt_version: config.prompt_version,
+    config_version: config.config_version,
+  });
+
+  await store.finishJob(job.id, 'succeeded');
+}
+
+async function processClaimedJob(job) {
+  try {
+    if (job.job_type === 'playground') {
+      await store.finishJob(job.id, 'succeeded');
+      return;
+    }
+    await processInboundJob(job);
+  } catch (error) {
+    await store.requeueJob(job, error.message || String(error));
+  }
+}
+
+async function enqueueOfficeEmailIntake(row) {
+  if (!row || String(row.direction || '').toLowerCase() === 'outgoing') return null;
+  if (!isOfficeInboxEmail(row)) return null;
+  const senderEmail = normalizeEmail(row.sender_email);
+  if (!senderEmail) return null;
+  if (isAlwaysVisibleEmailLeadsSender(senderEmail) && !isOnOrAfterAlwaysVisibleTestCutoff(row.sent_at)) {
+    return null;
+  }
+
+  const config = await store.loadConfig();
+  const dataset = datasetForEmail(senderEmail, config);
+  const mode = automationModeForEmail(senderEmail, config);
+  if (mode === 'disabled') return null;
+
+  const idempotencyKey = `inbound:${dataset}:${row.message_id || row.id}`;
+  if (await store.findJobByKey(idempotencyKey)) return null;
+  const conversation = await store.getOrCreateConversation(senderEmail, dataset);
+  const session = await ensureSession(conversation);
+  return store.enqueueJob({
+    conversationId: conversation.id,
+    sessionId: session.id,
+    dataset,
+    idempotencyKey,
+    payload: {
+      senderEmail,
+      emailId: row.id,
+      messageId: row.message_id || null,
+      subject: row.subject || null,
+    },
+    availableAt: new Date(Date.now() + Number(config.debounce_ms || 4000)).toISOString(),
+    retryLimit: config.job_retry_limit,
+  });
+}
+
+async function enqueueRecentOfficeInbound() {
+  const config = await store.loadConfig();
+  const productionOn = Boolean(config.enabled) && config.mode !== 'disabled';
+  if (!productionOn && !config.test_mode_enabled) return 0;
+  const rows = await store.loadRecentOfficeInbound(config.lookback_hours);
+  let queued = 0;
+  for (const row of rows) {
+    const job = await enqueueOfficeEmailIntake(row);
+    if (job) queued += 1;
+  }
+  return queued;
+}
+
+async function handleManualStaffSend(senderEmail) {
+  const config = await store.loadConfig();
+  const sender = normalizeEmail(senderEmail);
+  if (!sender) return;
+  const dataset = datasetForEmail(sender, config);
+  const conversation = await store.getOrCreateConversation(sender, dataset);
+  const session = await store.getActiveSession(conversation.id);
+  if (!session) return;
+  await store.invalidatePendingSuggestions(session.id, 'human_takeover');
+  await store.cancelOpenJobs(conversation.id, 'human_takeover');
+  if (!['opted_out', 'closed', 'ineligible'].includes(session.lifecycle)) {
+    await store.updateSession(session.id, { lifecycle: 'human_owned' });
+  }
+}
+
+module.exports = {
+  processInboundJob,
+  processClaimedJob,
+  enqueueOfficeEmailIntake,
+  enqueueRecentOfficeInbound,
+  handleManualStaffSend,
+};

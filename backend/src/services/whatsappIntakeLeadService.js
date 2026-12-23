@@ -219,6 +219,7 @@ async function createIntakeLead({ conversation, session, phone, messages, catego
 
 module.exports = {
   createIntakeLead,
+  createLeadRow,
   languageFields,
   intakeLeadDisplayName,
 };
