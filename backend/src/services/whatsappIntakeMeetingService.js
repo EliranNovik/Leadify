@@ -1,7 +1,14 @@
 const { DateTime } = require('luxon');
-const { createOfficeMeeting, getOfficeAvailableSlots } = require('./clientBookingService');
 const { pickOfferedSlotTimes } = require('../lib/whatsappIntakeMeetingTime');
 const store = require('./whatsappIntakeStore');
+
+function bookingApi() {
+  return require('./clientBookingService');
+}
+
+function normalizeSlotTime(value) {
+  return String(value || '').trim().slice(0, 5);
+}
 
 async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
   const slots = [];
@@ -10,8 +17,8 @@ async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
   for (let i = 0; i < days; i += 1) {
     const date = cursor.plus({ days: i }).toFormat('yyyy-MM-dd');
     try {
-      const result = await getOfficeAvailableSlots(leadRef, date, zone);
-      const times = pickOfferedSlotTimes(result.slots || [], 6);
+      const result = await bookingApi().getOfficeAvailableSlots(leadRef, date, zone);
+      const times = pickOfferedSlotTimes((result.slots || []).map(normalizeSlotTime), 6);
       if (times.length) slots.push({ date, times, timezone: result.timezone || zone });
     } catch (error) {
       console.warn('WhatsApp intake slot lookup failed:', error.message);
@@ -22,13 +29,14 @@ async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
 }
 
 async function clientSlotAvailable(leadRef, date, time, timezone) {
-  const result = await getOfficeAvailableSlots(leadRef, date, timezone);
-  return (result.slots || []).includes(String(time || '').slice(0, 5));
+  const result = await bookingApi().getOfficeAvailableSlots(leadRef, date, timezone);
+  const wanted = normalizeSlotTime(time);
+  return (result.slots || []).map(normalizeSlotTime).includes(wanted);
 }
 
 async function offeredSlotsForDate(leadRef, date, timezone) {
-  const sameDay = await getOfficeAvailableSlots(leadRef, date, timezone);
-  const sameDayTimes = pickOfferedSlotTimes(sameDay.slots || [], 6);
+  const sameDay = await bookingApi().getOfficeAvailableSlots(leadRef, date, timezone);
+  const sameDayTimes = pickOfferedSlotTimes((sameDay.slots || []).map(normalizeSlotTime), 6);
   if (sameDayTimes.length) return [{ date, times: sameDayTimes, timezone: sameDay.timezone || timezone }];
   return upcomingOfficeSlots(leadRef, timezone, 5);
 }
@@ -42,7 +50,7 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
   if (!meeting?.country) throw new Error('Client country is required before booking a meeting');
   if (!meeting?.timezone) throw new Error('Client city is required before booking a meeting');
   if (!meeting?.location) throw new Error('Meeting location is required before booking a meeting');
-  const result = await createOfficeMeeting({
+  const result = await bookingApi().createOfficeMeeting({
     lead_ref: leadRef,
     date: meeting.date,
     time: meeting.time,

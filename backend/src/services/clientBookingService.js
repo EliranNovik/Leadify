@@ -2,7 +2,9 @@ const supabase = require('../config/supabase');
 const graphAuthService = require('./graphAuthService');
 const graphMailboxSyncService = require('./graphMailboxSyncService');
 const mailboxTokenService = require('./mailboxTokenService');
-const whatsappController = require('../controllers/whatsappController');
+function whatsappController() {
+  return require('../controllers/whatsappController');
+}
 const {
   buildBookingWhatsAppTemplateParameters,
   fillWhatsAppTemplateContent,
@@ -1302,7 +1304,7 @@ async function sendBookingNotifications({
 
       const filledContent = fillWhatsAppTemplateContent(template.content || '', templateParameters);
 
-      await invokeExpressHandler(whatsappController.sendMessage, {
+      await invokeExpressHandler(whatsappController().sendMessage, {
         leadId,
         phoneNumber: phone,
         sender_name: settings.meeting_manager || 'Law Office',
@@ -2369,7 +2371,7 @@ async function createOfficeMeeting(payload) {
     jerusalemDate,
     jerusalemTime,
     busyRanges,
-    { graceMinutes: MIN_NOTICE_BOOKING_GRACE_MINUTES },
+    { graceMinutes: MIN_NOTICE_BOOKING_GRACE_MINUTES, enforceDayRules: true, dayLevelNotice: true },
   );
   if (unavailableReason) throw new Error(unavailableReason);
 

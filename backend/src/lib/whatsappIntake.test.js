@@ -64,6 +64,11 @@ const {
   meetingBookedReply,
   parseMeetingLocationChoice,
   meetingLocationQuestion,
+  meetingUnavailableReply,
+  meetingIsraelQuestion,
+  meetingLocationStep,
+  ensureIsraelPresenceQuestion,
+  stripOfficeOffer,
 } = require('./whatsappIntakeActions');
 const { countryIsoFromAlias, extractCountryHint } = require('./whatsappIntakeCountry');
 const {
@@ -517,8 +522,19 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(parseMeetingLocationChoice('Ramat Gan please'), 'Ramat Gan Office');
     assert.equal(parseMeetingLocationChoice('Teams'), 'Teams');
     assert.match(meetingLocationQuestion('en'), /Ramat Gan/);
-    assert.match(meetingLocationQuestion('en'), /Teams/);
-    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Date:\* Thursday, 24 December 2026/);
+    assert.match(meetingLocationQuestion('en'), /online/);
+    assert.match(meetingLocationQuestion('he'), /רמת גן/);
+    assert.match(meetingLocationQuestion('he'), /אונליין/);
+    assert.equal(meetingLocationStep({ language: 'en', countryIso: null, location: null }), 'israel_presence');
+    assert.equal(meetingLocationStep({ language: 'he', countryIso: null, location: null }), 'office_or_online');
+    assert.equal(meetingLocationStep({ language: 'en', countryIso: 'IL', location: null }), 'office_or_online');
+    assert.equal(meetingLocationStep({ language: 'en', countryIso: 'CH', location: null }), null);
+    assert.equal(meetingLocationStep({ language: 'he', countryIso: 'DE', location: null }), null);
+    assert.match(meetingIsraelQuestion('en'), /currently in \*Israel\*/);
+    assert.match(ensureIsraelPresenceQuestion('We can meet in Ramat Gan.', 'en'), /currently in \*Israel\*/);
+    assert.equal(/Ramat Gan/i.test(stripOfficeOffer('Your consultation would be on Teams.\n\nWe can also meet in Ramat Gan.')), false);
+    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Date:\* Thursday, 24\/12\/2026/);
+    assert.match(meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*תאריך:\* יום חמישי, 24\/12\/2026/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Time:\* 11:00/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /Microsoft Teams/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Ramat Gan Office' }), /Ramat Gan office/);
@@ -572,6 +588,14 @@ describe('whatsapp intake partner referral', () => {
     assert.deepEqual(pickOfferedSlotTimes(['08:00', '08:01', '08:30', '09:00', '09:15']), ['08:00', '08:30', '09:00']);
   });
 
+  it('can read office slots after the intake worker has loaded', async () => {
+    require('../services/whatsappIntakeMeetingService');
+    const meeting = require('../services/whatsappIntakeMeetingService');
+    assert.equal(typeof meeting.clientSlotAvailable, 'function');
+    const booking = require('../services/clientBookingService');
+    assert.equal(typeof booking.getOfficeAvailableSlots, 'function');
+  });
+
   it('asks for a city when the country has more than one time zone', async () => {
     const usa = await resolveClientPlace({
       session: {},
@@ -612,6 +636,44 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(israel?.iso, 'IL');
     assert.equal(israel?.timezone, 'Asia/Jerusalem');
     assert.equal(israel?.needsCity, false);
+
+    const familyOrigin = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'Hi I want to get a German passport as my grandmother is from Berlin',
+      messages: [{ direction: 'in', message: 'Hi I want to get a German passport as my grandmother is from Berlin' }],
+    });
+    assert.equal(familyOrigin, null);
+
+    const movedToTelAviv = await resolveClientPlace({
+      session: { client_country: 'DE', client_city: 'Berlin', client_timezone: 'Europe/Berlin' },
+      output: { meeting: { city: 'Berlin', country: 'DE' } },
+      inboundText: '15:00 tomorrow',
+      messages: [
+        { direction: 'in', message: 'Hi I want to get a German passport as my grandmother is from Berlin' },
+        { direction: 'in', message: 'I am in tel Aviv' },
+        { direction: 'in', message: '15:00 tomorrow' },
+      ],
+    });
+    assert.equal(movedToTelAviv?.iso, 'IL');
+    assert.equal(movedToTelAviv?.city, 'Tel Aviv');
+    assert.equal(movedToTelAviv?.timezone, 'Asia/Jerusalem');
+  });
+
+  it('tells the client which other meeting times are available', () => {
+    const withOffers = meetingUnavailableReply('en', {
+      date: '2026-12-24',
+      time: '18:00',
+      offers: ['Thursday, 24/12/2026 15:00', 'Thursday, 24/12/2026 16:30'],
+    });
+    assert.match(withOffers, /Thursday, 24\/12\/2026/);
+    assert.match(withOffers, /Other available times include Thursday, 24\/12\/2026 15:00, Thursday, 24\/12\/2026 16:30/);
+    const withoutOffers = meetingUnavailableReply('en', {
+      date: '2026-12-24',
+      time: '18:00',
+      offers: [],
+    });
+    assert.match(withoutOffers, /could not find other available times/);
   });
 
   it('answers that a meeting is mostly free and that the office will confirm beforehand', () => {

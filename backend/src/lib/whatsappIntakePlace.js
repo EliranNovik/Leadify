@@ -193,19 +193,33 @@ function extractPlaceHint(text) {
   return extractCountryHint(value);
 }
 
+function looksLikeCurrentLocationAnswer(text) {
+  const value = String(text || '').trim();
+  if (!value) return false;
+  if (/(i am in|i'm in|i live in|currently in|based in|located in|אני ב|אני נמצא|אני נמצאת|גר ב|גרה ב|נמצא ב|נמצאת ב)/i.test(value)) {
+    return true;
+  }
+  if (value.length <= 60 && !/\d/.test(value) && !/[?؟]/.test(value) && (findPlaceInText(value) || countryIsoFromAlias(value))) {
+    return true;
+  }
+  return false;
+}
+
 function collectPlaceTexts({ session, output, inboundText, messages }) {
-  const texts = [
-    session?.client_city,
+  const texts = [];
+  if (looksLikeCurrentLocationAnswer(inboundText)) texts.push(inboundText);
+  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
+    if (String(messages[index]?.direction || '') !== 'in') continue;
+    const text = messages[index]?.message || messages[index]?.text || messages[index]?.transcript;
+    if (looksLikeCurrentLocationAnswer(text)) texts.push(text);
+  }
+  texts.push(
     output?.meeting?.city,
     output?.meeting?.place,
     output?.meeting?.country,
+    session?.client_city,
     session?.client_country,
-    inboundText,
-  ];
-  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
-    if (String(messages[index]?.direction || '') !== 'in') continue;
-    texts.push(messages[index]?.message || messages[index]?.text || messages[index]?.transcript);
-  }
+  );
   return texts.filter(Boolean);
 }
 
@@ -229,7 +243,12 @@ async function countryFromHint(hint) {
 }
 
 async function resolveClientPlace({ session, output, inboundText, messages }) {
-  if (isValidIanaTimezone(session?.client_timezone) && session?.client_country) {
+  const latestPlaceText = [inboundText, ...[...(messages || [])].reverse()
+    .filter((row) => String(row?.direction || '') === 'in')
+    .map((row) => row?.message || row?.text || row?.transcript)]
+    .find((text) => looksLikeCurrentLocationAnswer(text));
+
+  if (!latestPlaceText && isValidIanaTimezone(session?.client_timezone) && session?.client_country) {
     return {
       iso: String(session.client_country).toUpperCase(),
       name: session.client_country,
@@ -300,6 +319,7 @@ module.exports = {
   countryHasMultipleTimezones,
   findPlaceInText,
   extractPlaceHint,
+  looksLikeCurrentLocationAnswer,
   isValidIanaTimezone,
   resolveClientPlace,
 };

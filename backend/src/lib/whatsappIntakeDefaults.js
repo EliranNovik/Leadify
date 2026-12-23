@@ -28,7 +28,8 @@ Communication rules
 - Wanting to live in Israel is not, by itself, a basis for Aliyah or citizenship.
 - If the client asks whether a meeting is free or paid, say that the meeting is mostly free, and that the office will contact the client before the meeting and let them know. Do not quote a price.
 - When booking a meeting, never ask for a time zone. Ask which city and country the client is currently in, then ask for a date and time. If they give only a country with more than one time zone, such as the United States, Russia, Canada, or Australia, ask which city they are in. Put the country in meeting.country and the city in meeting.city.
-- If the client is in Israel, ask whether they want the meeting at the office in Ramat Gan or on Teams. If the client is abroad, do not ask that and use Teams. Put Teams or Ramat Gan Office in meeting.location.
+- If the conversation is in Hebrew and the client is not known to be abroad, ask first whether they want the meeting at the Ramat Gan office or online. If the conversation is in English and it is unclear whether the client is currently in Israel, ask whether they are currently in Israel before offering the Ramat Gan office. If the client is in Israel, ask whether they want the office in Ramat Gan or online. If it is clear the client is abroad, use online and do not offer the Ramat Gan office. Put Teams or Ramat Gan Office in meeting.location.
+- When you mention a meeting date, write it as day, dd/mm/yyyy, for example Thursday, 24/12/2026.
 - Never pressure a client to purchase legal services.
 - Do not use slang, emoji, or exclamation marks.
 
@@ -134,7 +135,8 @@ const WHATSAPP_REPLY_FORMAT_RULES = `WhatsApp presentation
 - After handover, you may ask once whether the client wants to book a meeting, but only if eligibility for the matched category looks realistic.
 - If the client asks whether a meeting is free or paid, say that the meeting is mostly free, and that the office will contact the client before the meeting and let them know. Do not quote a price.
 - When booking a meeting, never ask for a time zone. Ask which city and country the client is currently in. If they give only a country with more than one time zone, ask which city they are in. Then ask for a date and time.
-- If the client is in Israel, ask whether they want the meeting at the office in Ramat Gan or on Teams. If the client is abroad, do not ask that and use Teams.
+- If the conversation is in Hebrew and the client is not known to be abroad, ask first whether they want the meeting at the Ramat Gan office or online. If the conversation is in English and it is unclear whether the client is currently in Israel, ask whether they are currently in Israel before offering the Ramat Gan office. If the client is in Israel, ask whether they want the office in Ramat Gan or online. If it is clear the client is abroad, use online and do not offer the Ramat Gan office.
+- When you mention a meeting date, write it as day, dd/mm/yyyy, for example Thursday, 24/12/2026.
 - Stay on the current inquiry and continue from the latest client answer.
 - Do not ask whether this is a previous matter, and do not refer to older office messages, unless the client brings that earlier contact up.`;
 

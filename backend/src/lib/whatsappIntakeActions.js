@@ -111,10 +111,12 @@ function farFetchedMeetingReply(language) {
 function formatMeetingDate(date, language) {
   const parsed = DateTime.fromISO(String(date || ''), { zone: 'utc' });
   if (!parsed.isValid) return String(date || '');
-  if (isHebrewLanguage(language)) {
-    return parsed.setLocale('he').toFormat('cccc, d בMMMM yyyy');
-  }
-  return parsed.setLocale('en').toFormat('cccc, d LLLL yyyy');
+  const weekday = parsed.setLocale(isHebrewLanguage(language) ? 'he' : 'en').toFormat('cccc');
+  return `${weekday}, ${parsed.toFormat('dd/MM/yyyy')}`;
+}
+
+function formatMeetingSlotOffers(offers, language) {
+  return (offers || []).flatMap((offer) => (offer?.times || []).map((slot) => `${formatMeetingDate(offer.date, language)} ${slot}`));
 }
 
 function meetingPlaceLabel(location, language) {
@@ -203,19 +205,25 @@ function meetingCityQuestion(language, countryIso) {
 }
 
 function meetingUnavailableReply(language, { date, time, offers }) {
+  const dateLabel = formatMeetingDate(date, language);
+  const timeLabel = String(time || '').slice(0, 5);
   const offerText = (offers || []).filter(Boolean).join(', ');
   if (isHebrewLanguage(language)) {
     return [
-      `השעה *${time}* בתאריך *${date}* אינה פנויה לפי זמינות המשרד.`,
-      offerText ? `השעות הפנויות כוללות: ${offerText}.` : null,
+      `השעה *${timeLabel}* בתאריך *${dateLabel}* אינה פנויה לפי זמינות המשרד.`,
+      offerText
+        ? `יש שעות פנויות אחרות: ${offerText}.`
+        : 'לא מצאתי שעות פנויות אחרות בימים הקרובים.',
       'אנא שלחו תאריך ושעה אחרים.',
-    ].filter(Boolean).join('\n\n');
+    ].join('\n\n');
   }
   return [
-    `*${time}* on *${date}* is not available according to office availability.`,
-    offerText ? `Available times include ${offerText}.` : null,
+    `*${timeLabel}* on *${dateLabel}* is not available according to office availability.`,
+    offerText
+      ? `Other available times include ${offerText}.`
+      : 'I could not find other available times in the coming days.',
     'Please share another preferred date and time.',
-  ].filter(Boolean).join('\n\n');
+  ].join('\n\n');
 }
 
 function meetingDateTimeQuestion(language) {
@@ -227,13 +235,51 @@ function meetingDateTimeQuestion(language) {
 
 function meetingLocationQuestion(language) {
   if (isHebrewLanguage(language)) {
-    return 'האם תרצו פגישה במשרד ב*רמת גן*, או ב*Teams*?';
+    return 'האם תרצו פגישה במשרד ב*רמת גן*, או *אונליין*?';
   }
-  return 'Would you prefer the meeting at our office in *Ramat Gan*, or on *Teams*?';
+  return 'Would you prefer the meeting at our office in *Ramat Gan*, or *online*?';
+}
+
+function meetingIsraelQuestion(language) {
+  if (isHebrewLanguage(language)) {
+    return 'האם אתם נמצאים כעת ב*ישראל*? אם כן, נוכל לקבוע את הפגישה במשרד ב*רמת גן*.';
+  }
+  return 'Are you currently in *Israel*? If you are, we can arrange the meeting at our *Ramat Gan* office.';
+}
+
+function abroadOfficeReply(language) {
+  if (isHebrewLanguage(language)) {
+    return 'פגישה במשרד ב*רמת גן* מיועדת ללקוחות שנמצאים כעת בישראל. הפגישה שלכם תהיה *אונליין*.';
+  }
+  return 'A meeting at our *Ramat Gan* office is for clients who are currently in Israel. Your meeting will be *online*.';
 }
 
 function asksMeetingLocation(text) {
-  return /(ramat gan|רמת גן).{0,40}(teams|טימס)|(teams|טימס).{0,40}(ramat gan|רמת גן)/i.test(String(text || ''));
+  return /(ramat gan|רמת גן).{0,40}(teams|טימס|online|אונליין)|(teams|טימס|online|אונליין).{0,40}(ramat gan|רמת גן)/i.test(String(text || ''));
+}
+
+function asksIsraelPresence(text) {
+  return /(currently in israel|are you currently in|נמצאים כעת בישראל|נמצאים כעת ב)/i.test(String(text || ''));
+}
+
+function mentionsOfficeMeeting(text) {
+  return /(ramat gan|רמת גן|in[- ]person|at the office|במשרד)/i.test(String(text || ''));
+}
+
+function stripOfficeOffer(reply) {
+  return String(reply || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph && !mentionsOfficeMeeting(paragraph) && !asksMeetingLocation(paragraph))
+    .join('\n\n')
+    .trim();
+}
+
+function meetingLocationStep({ language, countryIso, location }) {
+  const abroad = Boolean(countryIso && countryIso !== 'IL');
+  if (abroad || location) return null;
+  if (isHebrewLanguage(language) || countryIso === 'IL') return 'office_or_online';
+  return 'israel_presence';
 }
 
 function parseMeetingLocationChoice(text, { allowOfficeAlias = false } = {}) {
@@ -251,6 +297,12 @@ function ensureMeetingLocationQuestion(reply, language) {
   const text = stripTimezoneAsk(reply);
   if (asksMeetingLocation(text)) return text;
   return [stripPlaceAsk(text), meetingLocationQuestion(language)].filter(Boolean).join('\n\n');
+}
+
+function ensureIsraelPresenceQuestion(reply, language) {
+  const text = stripOfficeOffer(stripTimezoneAsk(reply));
+  if (asksIsraelPresence(text)) return text;
+  return [stripPlaceAsk(text), meetingIsraelQuestion(language)].filter(Boolean).join('\n\n');
 }
 
 function asksMeetingCountry(text) {
@@ -346,6 +398,8 @@ module.exports = {
   clientAskedToBookMeeting,
   meetingOfferText,
   farFetchedMeetingReply,
+  formatMeetingDate,
+  formatMeetingSlotOffers,
   meetingBookedReply,
   meetingUnavailableReply,
   stripModelBookingConfirm,
@@ -357,7 +411,14 @@ module.exports = {
   meetingCityQuestion,
   meetingDateTimeQuestion,
   meetingLocationQuestion,
+  meetingIsraelQuestion,
+  abroadOfficeReply,
   asksMeetingLocation,
+  asksIsraelPresence,
+  mentionsOfficeMeeting,
+  stripOfficeOffer,
+  meetingLocationStep,
+  ensureIsraelPresenceQuestion,
   asksMeetingPlace,
   asksMeetingCity,
   parseMeetingLocationChoice,
