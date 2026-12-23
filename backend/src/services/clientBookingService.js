@@ -1268,7 +1268,9 @@ async function sendBookingNotifications({
 
   if (settings.send_whatsapp && (contact.mobile || contact.phone)) {
     try {
-      const phone = (contact.mobile || contact.phone || '').trim();
+      const phone = [contact.mobile, contact.phone]
+        .map((value) => String(value || '').trim())
+        .find((value) => /^\+?\d[\d\s-]{7,}$/.test(value)) || '';
       if (!phone) throw new Error('No phone number on contact');
 
       const { data: templates, error: templateError } = await supabase

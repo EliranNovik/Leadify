@@ -98,8 +98,8 @@ async function sendIntakeText({ conversation, session, suggestion, phone, reply,
   const currentMessages = selectCurrentIntakeMessages(priorMessages, session);
   const questionState = intakeQuestionState(currentMessages, session);
   reply = formatIntakeWhatsAppReply(reply, {
-    alreadyIntroduced: conversationAlreadyIntroduced(priorMessages),
-    alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(priorMessages),
+    alreadyIntroduced: conversationAlreadyIntroduced(currentMessages),
+    alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(currentMessages),
     phase: preserveReply ? 'collecting' : questionState.phase,
     remainingQuestions: preserveReply ? 2 : questionState.remainingQuestions,
     language: questionState.language,

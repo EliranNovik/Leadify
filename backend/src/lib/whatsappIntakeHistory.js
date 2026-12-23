@@ -42,7 +42,8 @@ function selectCurrentIntakeMessages(messages, session) {
   const episode = currentEpisodeMessages(dedupeConversationMessages(messages));
   const sessionStart = session?.created_at ? new Date(session.created_at).getTime() : NaN;
   if (!Number.isFinite(sessionStart)) return episode;
-  const windowStart = sessionStart - SESSION_LOOKBACK_MS;
+  const restarted = String(session?.landing_source || '') === 'test_new_inquiry';
+  const windowStart = restarted ? sessionStart : sessionStart - SESSION_LOOKBACK_MS;
   return episode.filter((row) => messageTime(row) >= windowStart);
 }
 

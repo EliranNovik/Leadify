@@ -11,6 +11,7 @@ const { evaluateIntakeEligibility, shouldShowOnWhatsAppLeads } = require('./what
 const { replyHash } = require('../services/whatsappIntakeSend');
 const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, formatIntakeWhatsAppReply, countIntakeQuestionsAsked, intakeQuestionState } = require('./whatsappIntakeFormat');
 const { selectCurrentIntakeMessages } = require('./whatsappIntakeHistory');
+const { shouldRestartTestInquiry } = require('./whatsappIntakeNewInquiry');
 const {
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
@@ -65,6 +66,10 @@ const {
   meetingLocationQuestion,
 } = require('./whatsappIntakeActions');
 const { countryIsoFromAlias, extractCountryHint } = require('./whatsappIntakeCountry');
+const {
+  resolveMeetingWhen,
+  pickOfferedSlotTimes,
+} = require('./whatsappIntakeMeetingTime');
 const {
   countryHasMultipleTimezones,
   findPlaceInText,
@@ -276,6 +281,44 @@ describe('whatsapp intake send and takeover guards', () => {
       { id: 5, whatsapp_message_id: 'reply', direction: 'out', sender_name: 'Intake Assistant', message: 'Which year?', sent_at: '2026-12-21T12:46:42.000Z' },
     ], { created_at: '2026-12-21T12:46:27.000Z' });
     assert.deepEqual(selected.map((row) => row.id), [2, 5]);
+  });
+
+  it('starts a new test-phone inquiry as a new chat after the previous one was handed over', () => {
+    const finished = { lifecycle: 'ready_for_review', intake_created_lead_id: 'lead-1' };
+    assert.equal(shouldRestartTestInquiry({
+      testPhone: true,
+      session: finished,
+      inboundText: 'Hi, I want to get the Austrian Citizenship. Can you help me?',
+    }), true);
+    assert.equal(shouldRestartTestInquiry({
+      testPhone: true,
+      session: finished,
+      inboundText: 'I have a new inquiry',
+    }), true);
+    assert.equal(shouldRestartTestInquiry({
+      testPhone: true,
+      session: finished,
+      inboundText: 'Can you book a meeting?',
+    }), false);
+    assert.equal(shouldRestartTestInquiry({
+      testPhone: true,
+      session: finished,
+      inboundText: 'Tomorrow at 15:00',
+    }), false);
+    assert.equal(shouldRestartTestInquiry({
+      testPhone: false,
+      session: finished,
+      inboundText: 'Hi, I want to get the Austrian Citizenship. Can you help me?',
+    }), false);
+
+    const selected = selectCurrentIntakeMessages([
+      { id: 1, whatsapp_message_id: 'old', direction: 'in', sender_name: 'Client', message: 'German passport', sent_at: '2026-12-23T08:00:00.000Z' },
+      { id: 2, whatsapp_message_id: 'old-reply', direction: 'out', sender_name: 'Intake Assistant', message: 'I will now move this inquiry to our team?', sent_at: '2026-12-23T08:01:00.000Z' },
+      { id: 3, whatsapp_message_id: 'new', direction: 'in', sender_name: 'Client', message: 'Hi, I want to get the Austrian Citizenship. Can you help me?', sent_at: '2026-12-23T09:45:24.000Z' },
+    ], { created_at: '2026-12-23T09:45:24.000Z', landing_source: 'test_new_inquiry', lifecycle: 'opened' });
+    assert.deepEqual(selected.map((row) => row.id), [3]);
+    assert.equal(intakeQuestionState(selected, { lifecycle: 'opened' }).phase, 'collecting');
+    assert.equal(intakeQuestionState(selected, { lifecycle: 'opened' }).questionsAsked, 0);
   });
 
   it('treats identical reply text as the same application-level send hash', () => {
@@ -500,6 +543,33 @@ describe('whatsapp intake partner referral', () => {
       { name: 'reminder_of_a_meeting', language: 'en_US' },
     ], 'en')?.language, 'en_US');
     assert.match(formatWhatsAppIntakeCaseFacts(session), /Confirmed facts/);
+  });
+
+  it('reads tomorrow and a clock time from the client message', () => {
+    const when = resolveMeetingWhen({
+      output: { meeting: { date: 'Thursday, 24 December', time: '15:00', confirmed: true } },
+      inboundText: 'Tomorrow at 15:00',
+      messages: [{ direction: 'in', message: 'Tomorrow at 15:00' }],
+      timezone: 'Europe/Zurich',
+      now: '2026-12-23T11:48:00',
+    });
+    assert.equal(when.date, '2026-12-24');
+    assert.equal(when.time, '15:00');
+    assert.equal(when.confirmed, true);
+
+    const later = resolveMeetingWhen({
+      output: { meeting: { requested: true } },
+      inboundText: '20:00',
+      messages: [
+        { direction: 'in', message: 'Tomorrow at 15:00' },
+        { direction: 'in', message: '20:00' },
+      ],
+      timezone: 'Europe/Zurich',
+      now: '2026-12-23T11:48:00',
+    });
+    assert.equal(later.date, '2026-12-24');
+    assert.equal(later.time, '20:00');
+    assert.deepEqual(pickOfferedSlotTimes(['08:00', '08:01', '08:30', '09:00', '09:15']), ['08:00', '08:30', '09:00']);
   });
 
   it('asks for a city when the country has more than one time zone', async () => {

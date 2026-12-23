@@ -2,6 +2,11 @@ const axios = require('axios');
 const { DEFAULT_SYSTEM_PROMPT, WHATSAPP_REPLY_FORMAT_RULES } = require('../lib/whatsappIntakeDefaults');
 const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
 const { selectCurrentIntakeMessages } = require('../lib/whatsappIntakeHistory');
+const {
+  TEST_NEW_INQUIRY_SOURCE,
+  shouldRestartTestInquiry,
+  isRestartedTestInquiry,
+} = require('../lib/whatsappIntakeNewInquiry');
 const { validateStructuredOutput, messageLooksLikeOptOut, completenessScore } = require('../lib/whatsappIntakeValidate');
 const { nextLifecycleAfterModel, canCreateCopilotSuggestion, canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
 const { evaluateIntakeEligibility } = require('../lib/whatsappIntakeEligibility');
@@ -124,9 +129,12 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
       meetingLocation: session.meeting_location || null,
     })}`,
     alreadyIntroduced
-      ? 'This phone number has already received the intake introduction. Do not greet again and do not introduce yourself.'
-      : 'This is the first intake reply to this phone number. You may introduce yourself once, then ask the first relevant question.',
+      ? 'This inquiry has already received the intake introduction. Do not greet again and do not introduce yourself.'
+      : 'This is the first intake reply for this inquiry. You may introduce yourself once, then ask the first relevant question.',
     'The conversation history below is only the current intake exchange. Do not ask about earlier office contact unless the client mentions it.',
+    isRestartedTestInquiry(session)
+      ? 'This is a new inquiry on a test conversation. Treat it as a new chat. Ignore earlier inquiries on this phone. Ask the relevant intake questions for this inquiry. Do not hand over until this inquiry has been collected.'
+      : '',
     'Client messages may include voice transcripts, image readings, and document text. Treat that material as the client message. Continue the conversation from what the media shows. Do not say you cannot open attachments. Do not give legal advice about a document. Reply in the client language, including a language detected from a voice message.',
     'Some categories are marked partnerReferral. Those services are not handled by this office. First confirm the client need matches that category. Do not invent partner names or send partner details yourself.',
     'If partnerReferral is true and hasPartnerTemplates is true, after the category is confirmed explain that this office does not handle this type of case and that we can refer the client to our colleagues. Do not invent partner names, phone numbers, or template text. The system sends the configured WhatsApp template only after that explanation.',
@@ -179,6 +187,18 @@ async function ensureSession(conversation, phone, config) {
   });
 }
 
+async function restartTestInquirySession(conversation, session, latestInbound) {
+  await store.closeSession(session.id, TEST_NEW_INQUIRY_SOURCE);
+  await store.invalidatePendingSuggestions(session.id, TEST_NEW_INQUIRY_SOURCE);
+  const startedAt = latestInbound?.sent_at || new Date().toISOString();
+  return store.createSession(conversation, {
+    landing_source: TEST_NEW_INQUIRY_SOURCE,
+    client_name: null,
+    created_at: startedAt,
+    last_inbound_at: startedAt,
+  });
+}
+
 async function processInboundJob(job) {
   const config = await store.loadConfig();
   const phone = canonicalWhatsAppPhone(job.payload?.phone);
@@ -204,6 +224,14 @@ async function processInboundJob(job) {
     } catch (error) {
       console.warn('WhatsApp intake voice transcript failed:', error.message || error);
     }
+  }
+  const inboundTextForRestart = intakeMessageText(latestInbound) || latestInbound?.message || '';
+  if (shouldRestartTestInquiry({
+    testPhone: isAuthorizedTestPhone(phone, config),
+    session,
+    inboundText: inboundTextForRestart,
+  })) {
+    session = await restartTestInquirySession(conversation, session, latestInbound);
   }
   let modelMessages = selectCurrentIntakeMessages(messages, session);
 
@@ -316,8 +344,8 @@ async function processInboundJob(job) {
     const validated = validateStructuredOutput(raw, {
       activeCategoryIds: categories.map((row) => row.id),
       conversationMessageIds: modelMessages.map((row) => row.id),
-      alreadyIntroduced: conversationAlreadyIntroduced(messages),
-      alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
+      alreadyIntroduced: conversationAlreadyIntroduced(modelMessages),
+      alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(modelMessages),
       phase: questionState.phase,
       remainingQuestions: questionState.remainingQuestions,
       language: questionState.language,
@@ -449,54 +477,40 @@ async function processInboundJob(job) {
         });
         if (!templateResult.ok) throw new Error(templateResult.error || 'Partner referral template failed');
       } else if (!partnerReferral || officeDeclined) {
+        let replyToSend = output.reply;
+        let sessionForSend = updated;
+        let preserveReply = false;
+        if (!partnerReferral && !officeDeclined) {
+          const crm = await runIntakeCrmActions({
+            conversation,
+            session: updated,
+            output,
+            phone,
+            messages,
+            inboundText,
+            categoryConfig,
+            categoryName,
+            persist: dataset === 'production' || isAuthorizedTestPhone(phone, config),
+          });
+          if (crm.session?.intake_created_lead_id) {
+            updated.intake_created_lead_id = crm.session.intake_created_lead_id;
+          }
+          if (crm.session?.intake_meeting_id) {
+            updated.intake_meeting_id = crm.session.intake_meeting_id;
+          }
+          if (crm.reply) replyToSend = crm.reply;
+          sessionForSend = await store.getActiveSession(conversation.id) || updated;
+          preserveReply = Boolean(crm.meeting?.booked || crm.slots?.length || /not available|אינה פנויה|meeting is booked|הפגישה נקבעה/i.test(replyToSend));
+        }
         await sendIntakeText({
           conversation,
-          session: updated,
+          session: sessionForSend,
           phone,
-          reply: output.reply,
+          reply: replyToSend,
           sendKind: 'autopilot',
           config,
+          preserveReply,
         });
-      }
-
-      if (!partnerReferral && !officeDeclined) {
-        const crm = await runIntakeCrmActions({
-          conversation,
-          session: updated,
-          output,
-          phone,
-          messages,
-          inboundText,
-          categoryConfig,
-          categoryName,
-          persist: dataset === 'production' || isAuthorizedTestPhone(phone, config),
-        });
-        if (crm.session?.intake_created_lead_id) {
-          updated.intake_created_lead_id = crm.session.intake_created_lead_id;
-        }
-        if (crm.meeting?.booked && crm.reply && crm.reply !== output.reply) {
-          const sessionAfterLead = await store.getActiveSession(conversation.id) || updated;
-          await sendIntakeText({
-            conversation,
-            session: sessionAfterLead,
-            phone,
-            reply: crm.reply.replace(output.reply, '').trim() || crm.reply,
-            sendKind: 'autopilot',
-            config,
-            preserveReply: true,
-          });
-        } else if (crm.reply && crm.reply !== output.reply && /could not book/i.test(crm.reply)) {
-          const sessionAfterLead = await store.getActiveSession(conversation.id) || updated;
-          await sendIntakeText({
-            conversation,
-            session: sessionAfterLead,
-            phone,
-            reply: crm.reply.replace(output.reply, '').trim() || crm.reply,
-            sendKind: 'autopilot',
-            config,
-            preserveReply: true,
-          });
-        }
       }
     }
 

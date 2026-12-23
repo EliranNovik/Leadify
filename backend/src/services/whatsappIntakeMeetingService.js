@@ -1,5 +1,6 @@
 const { DateTime } = require('luxon');
 const { createOfficeMeeting, getOfficeAvailableSlots } = require('./clientBookingService');
+const { pickOfferedSlotTimes } = require('../lib/whatsappIntakeMeetingTime');
 const store = require('./whatsappIntakeStore');
 
 async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
@@ -10,7 +11,7 @@ async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
     const date = cursor.plus({ days: i }).toFormat('yyyy-MM-dd');
     try {
       const result = await getOfficeAvailableSlots(leadRef, date, zone);
-      const times = (result.slots || []).slice(0, 4);
+      const times = pickOfferedSlotTimes(result.slots || [], 6);
       if (times.length) slots.push({ date, times, timezone: result.timezone || zone });
     } catch (error) {
       console.warn('WhatsApp intake slot lookup failed:', error.message);
@@ -18,6 +19,18 @@ async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
     if (slots.length >= 3) break;
   }
   return slots;
+}
+
+async function clientSlotAvailable(leadRef, date, time, timezone) {
+  const result = await getOfficeAvailableSlots(leadRef, date, timezone);
+  return (result.slots || []).includes(String(time || '').slice(0, 5));
+}
+
+async function offeredSlotsForDate(leadRef, date, timezone) {
+  const sameDay = await getOfficeAvailableSlots(leadRef, date, timezone);
+  const sameDayTimes = pickOfferedSlotTimes(sameDay.slots || [], 6);
+  if (sameDayTimes.length) return [{ date, times: sameDayTimes, timezone: sameDay.timezone || timezone }];
+  return upcomingOfficeSlots(leadRef, timezone, 5);
 }
 
 async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }) {
@@ -48,5 +61,7 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
 
 module.exports = {
   upcomingOfficeSlots,
+  clientSlotAvailable,
+  offeredSlotsForDate,
   bookIntakeMeeting,
 };

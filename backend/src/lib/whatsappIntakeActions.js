@@ -202,6 +202,22 @@ function meetingCityQuestion(language, countryIso) {
   return 'Which *city* are you currently in?';
 }
 
+function meetingUnavailableReply(language, { date, time, offers }) {
+  const offerText = (offers || []).filter(Boolean).join(', ');
+  if (isHebrewLanguage(language)) {
+    return [
+      `השעה *${time}* בתאריך *${date}* אינה פנויה לפי זמינות המשרד.`,
+      offerText ? `השעות הפנויות כוללות: ${offerText}.` : null,
+      'אנא שלחו תאריך ושעה אחרים.',
+    ].filter(Boolean).join('\n\n');
+  }
+  return [
+    `*${time}* on *${date}* is not available according to office availability.`,
+    offerText ? `Available times include ${offerText}.` : null,
+    'Please share another preferred date and time.',
+  ].filter(Boolean).join('\n\n');
+}
+
 function meetingDateTimeQuestion(language) {
   if (isHebrewLanguage(language)) {
     return 'איזה *תאריך ושעה* יתאימו לכם לפגישה?';
@@ -331,6 +347,7 @@ module.exports = {
   meetingOfferText,
   farFetchedMeetingReply,
   meetingBookedReply,
+  meetingUnavailableReply,
   stripModelBookingConfirm,
   meetingCostReply,
   ensureMeetingCostAnswer,

@@ -118,6 +118,14 @@ async function createSession(conversation, extras = {}) {
   return data;
 }
 
+async function closeSession(sessionId, reason) {
+  if (!sessionId) return null;
+  return updateSession(sessionId, {
+    lifecycle: 'closed',
+    handover_reason: reason || 'closed',
+  });
+}
+
 async function updateSession(sessionId, patch) {
   const { data, error } = await supabase
     .from('whatsapp_intake_sessions')
@@ -333,6 +341,7 @@ module.exports = {
   getActiveSession,
   getLatestSession,
   createSession,
+  closeSession,
   updateSession,
   attachLeadToConversation,
   findJobByKey,

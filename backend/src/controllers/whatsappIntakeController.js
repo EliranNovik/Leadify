@@ -378,7 +378,7 @@ exports.approveSuggestion = async (req, res) => {
         categoryName,
         persist: true,
       });
-      if (crm.meeting?.booked && crm.reply && crm.reply !== reply) {
+      if (crm.reply && crm.reply !== reply && (crm.meeting?.booked || crm.slots?.length || /not available|אינה פנויה/i.test(crm.reply))) {
         const sessionAfterLead = await store.getActiveSession(bundle.conversation.id) || bundle.session;
         await sendIntakeText({
           conversation: bundle.conversation,
