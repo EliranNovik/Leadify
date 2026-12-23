@@ -69,6 +69,8 @@ const {
   meetingLocationStep,
   ensureIsraelPresenceQuestion,
   stripOfficeOffer,
+  stripModelBookingConfirm,
+  resolveMeetingLocation,
 } = require('./whatsappIntakeActions');
 const { countryIsoFromAlias, extractCountryHint } = require('./whatsappIntakeCountry');
 const {
@@ -538,8 +540,27 @@ describe('whatsapp intake partner referral', () => {
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Time:\* 11:00/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /Microsoft Teams/);
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Ramat Gan Office' }), /Ramat Gan office/);
+    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Ramat Gan Office' }), /follow-up questions/);
     assert.match(meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /הפגישה נקבעה/);
     assert.match(meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /Microsoft Teams/);
+    assert.equal(resolveMeetingLocation({
+      session: { meeting_location: 'Teams' },
+      output: { meeting: { location: 'Teams' } },
+      inboundText: 'Let’s go for 15:00 tomorrow',
+      countryIso: 'IL',
+      language: 'en',
+      messages: [
+        { direction: 'out', message: 'Yes, we can arrange a Teams meeting.' },
+        { direction: 'in', message: 'Can I have a meeting at the office ?' },
+        { direction: 'in', message: 'I am in tel Aviv' },
+        { direction: 'out', message: 'We can request an in-person meeting at our Ramat Gan office, subject to availability.' },
+        { direction: 'in', message: 'Let’s go for 15:00 tomorrow' },
+      ],
+    }), 'Ramat Gan Office');
+    assert.equal(
+      stripModelBookingConfirm('Unfortunately, 15:00 is unavailable, so no meeting has been booked.\n\nThe meeting is booked. Date: Thursday, 24/12/2026'),
+      '',
+    );
     assert.equal(intakeLeadDisplayName('Dana', true), 'Dana (test)');
     assert.equal(intakeLeadDisplayName('Dana (test)', true), 'Dana (test)');
     assert.equal(intakeLeadDisplayName('Dana', false), 'Dana');

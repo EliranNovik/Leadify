@@ -502,7 +502,7 @@ async function processInboundJob(job) {
           sessionForSend = await store.getActiveSession(conversation.id) || updated;
           preserveReply = Boolean(crm.meeting?.booked || crm.slots?.length || /not available|אינה פנויה|meeting is booked|הפגישה נקבעה/i.test(replyToSend));
         }
-        await sendIntakeText({
+        const sent = await sendIntakeText({
           conversation,
           session: sessionForSend,
           phone,
@@ -511,6 +511,7 @@ async function processInboundJob(job) {
           config,
           preserveReply,
         });
+        if (!sent?.ok) throw new Error(sent?.error || 'Intake reply failed');
       }
     }
 

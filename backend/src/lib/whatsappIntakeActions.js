@@ -137,7 +137,7 @@ function meetingBookedReply(language, { date, time, location }) {
       `*תאריך:* ${dateLabel}`,
       `*שעה:* ${timeLabel}`,
       `*מיקום:* ${place}`,
-      'אם יש לכם שאלות נוספות, אני כאן.',
+      'אני כאן לכל שאלה נוספת.',
     ].join('\n');
   }
   return [
@@ -145,15 +145,19 @@ function meetingBookedReply(language, { date, time, location }) {
     `*Date:* ${dateLabel}`,
     `*Time:* ${timeLabel}`,
     `*Place:* ${place}`,
-    'If you have any other questions, I am here.',
+    'I am here for any follow-up questions.',
   ].join('\n');
+}
+
+function looksLikeBookingConflictText(text) {
+  return /(meeting is booked|הפגישה נקבעה|unavailable|not available|no meeting has been booked|already booked|cannot be booked|can't be booked|אינה פנויה|לא נקבעה|כבר נקבעה|scheduling team|צוות התיאום)/i.test(String(text || ''));
 }
 
 function stripModelBookingConfirm(reply) {
   return String(reply || '')
     .split(/\n\s*\n/)
     .map((paragraph) => paragraph.trim())
-    .filter((paragraph) => paragraph && !/(meeting is booked|הפגישה נקבעה)/i.test(paragraph))
+    .filter((paragraph) => paragraph && !looksLikeBookingConflictText(paragraph))
     .join('\n\n')
     .trim();
 }
@@ -293,6 +297,44 @@ function parseMeetingLocationChoice(text, { allowOfficeAlias = false } = {}) {
   return null;
 }
 
+function isOfficialBookingNotice(text) {
+  return /(reminder for our scheduled meeting|תזכורת לפגישה שלנו|Place: Teams|Place: Ramat Gan)/i.test(String(text || ''));
+}
+
+function conversationMeetingPlace(messages, { allowOfficeAlias = false } = {}) {
+  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
+    const row = messages[index] || {};
+    const text = String(row.message || row.text || row.transcript || '');
+    if (!text || isOfficialBookingNotice(text)) continue;
+    if (String(row.direction || '') === 'in') {
+      const inboundChoice = parseMeetingLocationChoice(text, { allowOfficeAlias });
+      if (inboundChoice) return inboundChoice;
+      continue;
+    }
+    if (String(row.direction || '') !== 'out') continue;
+    if (asksMeetingLocation(text) || asksIsraelPresence(text)) continue;
+    const outboundChoice = parseMeetingLocationChoice(text, { allowOfficeAlias: true });
+    if (outboundChoice) return outboundChoice;
+  }
+  return null;
+}
+
+function resolveMeetingLocation({ session, output, inboundText, messages, countryIso, language }) {
+  if (countryIso && countryIso !== 'IL') return 'Teams';
+  const allowOfficeAlias = countryIso === 'IL' || isHebrewLanguage(language);
+  const inboundChoice = parseMeetingLocationChoice(inboundText, { allowOfficeAlias: true });
+  if (inboundChoice) return inboundChoice;
+  const historyChoice = conversationMeetingPlace(messages, { allowOfficeAlias });
+  if (historyChoice) return historyChoice;
+  if (session?.meeting_location === 'Ramat Gan Office' && (countryIso === 'IL' || !countryIso || isHebrewLanguage(language))) {
+    return 'Ramat Gan Office';
+  }
+  if (session?.meeting_location === 'Teams') return 'Teams';
+  const modelChoice = parseMeetingLocationChoice(output?.meeting?.location || output?.meeting?.meeting_location, { allowOfficeAlias: true });
+  if (modelChoice && (countryIso === 'IL' || isHebrewLanguage(language) || modelChoice === 'Teams')) return modelChoice;
+  return null;
+}
+
 function ensureMeetingLocationQuestion(reply, language) {
   const text = stripTimezoneAsk(reply);
   if (asksMeetingLocation(text)) return text;
@@ -403,6 +445,7 @@ module.exports = {
   meetingBookedReply,
   meetingUnavailableReply,
   stripModelBookingConfirm,
+  looksLikeBookingConflictText,
   meetingCostReply,
   ensureMeetingCostAnswer,
   ensureMeetingOffer,
@@ -422,6 +465,8 @@ module.exports = {
   asksMeetingPlace,
   asksMeetingCity,
   parseMeetingLocationChoice,
+  conversationMeetingPlace,
+  resolveMeetingLocation,
   ensureMeetingLocationQuestion,
   asksTimezone,
   stripTimezoneAsk,

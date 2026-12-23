@@ -20,7 +20,7 @@ const {
   ensureMeetingDateTimeQuestion,
   ensureMeetingLocationQuestion,
   ensureIsraelPresenceQuestion,
-  parseMeetingLocationChoice,
+  resolveMeetingLocation,
   stripModelBookingConfirm,
   stripOfficeOffer,
   abroadOfficeReply,
@@ -33,8 +33,8 @@ const {
 } = require('../lib/whatsappIntakeActions');
 const { resolveClientPlace } = require('../lib/whatsappIntakePlace');
 const { createIntakeLead } = require('./whatsappIntakeLeadService');
-const { bookIntakeMeeting, upcomingOfficeSlots, clientSlotAvailable, offeredSlotsForDate } = require('./whatsappIntakeMeetingService');
-const { resolveMeetingWhen } = require('../lib/whatsappIntakeMeetingTime');
+const { bookIntakeMeeting, upcomingOfficeSlots, clientSlotAvailable, offeredSlotsForDate, loadMeetingById, findLeadMeetingAt } = require('./whatsappIntakeMeetingService');
+const { resolveMeetingWhen, normalizeMeetingTime, normalizeMeetingDate } = require('../lib/whatsappIntakeMeetingTime');
 const store = require('./whatsappIntakeStore');
 const { conversationLanguage } = require('../lib/whatsappIntakeFormat');
 
@@ -115,18 +115,12 @@ function clientAnsweredNo(text) {
   return /^(no|nope|not now|לא|לא כרגע)[\s!.]*$/i.test(String(text || '').trim());
 }
 
-function resolveMeetingLocation({ session, output, inboundText, messages, countryIso, language }) {
-  if (countryIso && countryIso !== 'IL') return 'Teams';
-  const askedChoice = lastAssistantAskedLocation(messages);
-  const inboundChoice = parseMeetingLocationChoice(inboundText, { allowOfficeAlias: askedChoice });
-  if (inboundChoice) return inboundChoice;
-  if (session?.meeting_location === 'Teams') return 'Teams';
-  if (session?.meeting_location === 'Ramat Gan Office' && (countryIso === 'IL' || language === 'he')) {
-    return 'Ramat Gan Office';
-  }
-  const modelChoice = parseMeetingLocationChoice(output?.meeting?.location || output?.meeting?.meeting_location, { allowOfficeAlias: true });
-  if (modelChoice && (countryIso === 'IL' || language === 'he' || modelChoice === 'Teams')) return modelChoice;
-  return null;
+function bookedMeetingReply(language, meeting, fallback) {
+  return meetingBookedReply(language, {
+    date: meeting?.meeting_date || meeting?.date || fallback?.date,
+    time: String(meeting?.meeting_time || meeting?.time || fallback?.time || '').slice(0, 5),
+    location: meeting?.meeting_location || meeting?.location || fallback?.location,
+  });
 }
 
 async function runIntakeCrmActions({
@@ -322,17 +316,46 @@ async function runIntakeCrmActions({
     return result;
   }
 
+  if (nextSession.intake_meeting_id && nextSession.intake_meeting_id !== 'playground') {
+    const currentTurnAboutMeeting = Boolean(
+      normalizeMeetingTime(inboundText)
+      || normalizeMeetingDate(inboundText, { timezone: country?.timezone || nextSession.client_timezone || 'Asia/Jerusalem' })
+      || clientAskedForMeeting(inboundText)
+      || clientAskedToBookMeeting(inboundText)
+      || /^(ok|okay|ok\?|sure)[\s?!.]*$/i.test(String(inboundText || '').trim())
+    );
+    if (currentTurnAboutMeeting) {
+      const existing = persist ? await loadMeetingById(nextSession.intake_meeting_id) : null;
+      if (existing || !persist) {
+        result.meeting = { booked: true, skipped: 'already_booked', meeting: existing || meetingRequest };
+        result.reply = bookedMeetingReply(language, existing, {
+          date: meetingRequest.date,
+          time: meetingRequest.time,
+          location: location || nextSession.meeting_location,
+        });
+      }
+    }
+    result.session = nextSession;
+    return result;
+  }
+
   if (meetingRequest.confirmed && eligible && leadId && (country?.timezone || location === 'Ramat Gan Office') && location) {
-    const confirmation = meetingBookedReply(language, {
-      date: meetingRequest.date,
-      time: meetingRequest.time,
-      location,
-    });
-    const prior = stripModelBookingConfirm(reply);
     if (persist) {
       try {
         const leadRef = leadNumber || leadId;
         const bookingTimezone = country?.timezone || meetingRequest.timezone || nextSession.client_timezone || 'Asia/Jerusalem';
+        const alreadyCreated = await findLeadMeetingAt({
+          leadId,
+          date: meetingRequest.date,
+          time: meetingRequest.time,
+        });
+        if (alreadyCreated) {
+          nextSession.intake_meeting_id = alreadyCreated.id;
+          result.meeting = { booked: true, skipped: 'already_booked', meeting: alreadyCreated };
+          result.reply = bookedMeetingReply(language, alreadyCreated, meetingRequest);
+          result.session = nextSession;
+          return result;
+        }
         const available = await clientSlotAvailable(leadRef, meetingRequest.date, meetingRequest.time, bookingTimezone);
         if (!available) {
           const offers = (await offeredSlotsForDate(leadRef, meetingRequest.date, bookingTimezone).catch(() => []))
@@ -356,10 +379,26 @@ async function runIntakeCrmActions({
         });
         if (result.meeting?.booked) {
           nextSession.intake_meeting_id = result.meeting.meeting?.id || nextSession.intake_meeting_id;
-          result.reply = [prior, confirmation].filter(Boolean).join('\n\n');
+          result.reply = bookedMeetingReply(language, result.meeting.meeting, {
+            date: meetingRequest.date,
+            time: meetingRequest.time,
+            location,
+          });
         }
       } catch (error) {
         console.warn('WhatsApp intake meeting booking failed:', error.message);
+        const created = await findLeadMeetingAt({
+          leadId,
+          date: meetingRequest.date,
+          time: meetingRequest.time,
+        }).catch(() => null);
+        if (created) {
+          nextSession.intake_meeting_id = created.id;
+          result.meeting = { booked: true, meeting: created, recovered: true };
+          result.reply = bookedMeetingReply(language, created, meetingRequest);
+          result.session = nextSession;
+          return result;
+        }
         const offers = result.slots[0]
           ? result.slots
           : await offeredSlotsForDate(leadNumber || leadId, meetingRequest.date, country?.timezone || meetingRequest.timezone || 'Asia/Jerusalem').catch(() => []);
@@ -373,7 +412,7 @@ async function runIntakeCrmActions({
     } else {
       nextSession.intake_meeting_id = 'playground';
       result.meeting = { booked: true, simulated: true, meeting: meetingRequest };
-      result.reply = [prior, confirmation].filter(Boolean).join('\n\n');
+      result.reply = bookedMeetingReply(language, meetingRequest, meetingRequest);
     }
     result.session = nextSession;
     return result;

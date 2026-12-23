@@ -41,30 +41,91 @@ async function offeredSlotsForDate(leadRef, date, timezone) {
   return upcomingOfficeSlots(leadRef, timezone, 5);
 }
 
+async function loadMeetingById(meetingId) {
+  if (!meetingId || meetingId === 'playground') return null;
+  const supabase = require('../config/supabase');
+  const { data } = await supabase
+    .from('meetings')
+    .select('id, meeting_date, meeting_time, meeting_location, status, client_id, legacy_lead_id')
+    .eq('id', meetingId)
+    .maybeSingle();
+  if (!data || String(data.status || '').toLowerCase() === 'canceled') return null;
+  return data;
+}
+
+async function findLeadMeetingAt({ leadId, date, time }) {
+  if (!leadId || leadId === 'playground' || !date) return null;
+  const supabase = require('../config/supabase');
+  const wanted = normalizeSlotTime(time);
+  const { data } = await supabase
+    .from('meetings')
+    .select('id, meeting_date, meeting_time, meeting_location, status, client_id')
+    .eq('client_id', leadId)
+    .eq('meeting_date', date)
+    .or('status.is.null,status.neq.canceled')
+    .order('id', { ascending: false })
+    .limit(8);
+  return (data || []).find((row) => !wanted || normalizeSlotTime(row.meeting_time) === wanted) || null;
+}
+
 async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }) {
   if (session?.intake_meeting_id) {
-    return { booked: false, skipped: 'already_booked', meetingId: session.intake_meeting_id };
+    const existing = await loadMeetingById(session.intake_meeting_id);
+    return {
+      booked: Boolean(existing),
+      skipped: 'already_booked',
+      meetingId: session.intake_meeting_id,
+      meeting: existing,
+    };
+  }
+  const existing = await findLeadMeetingAt({
+    leadId,
+    date: meeting?.date,
+    time: meeting?.time,
+  });
+  if (existing) {
+    try {
+      await store.updateSession(session.id, { intake_meeting_id: existing.id });
+    } catch (error) {
+      console.warn('WhatsApp intake could not store meeting id:', error.message);
+    }
+    return { booked: true, skipped: 'already_booked', meeting: existing };
   }
   const leadRef = leadNumber || leadId;
   if (!leadRef) throw new Error('Lead is required before booking a meeting');
   if (!meeting?.country) throw new Error('Client country is required before booking a meeting');
   if (!meeting?.timezone) throw new Error('Client city is required before booking a meeting');
   if (!meeting?.location) throw new Error('Meeting location is required before booking a meeting');
-  const result = await bookingApi().createOfficeMeeting({
-    lead_ref: leadRef,
-    date: meeting.date,
-    time: meeting.time,
-    client_timezone: meeting.timezone || null,
-    country: meeting.country,
-    meeting_location: meeting.location,
-    notes: notes || 'Booked via WhatsApp intake',
-  });
   try {
-    await store.updateSession(session.id, { intake_meeting_id: result.meeting?.id || null });
+    const result = await bookingApi().createOfficeMeeting({
+      lead_ref: leadRef,
+      date: meeting.date,
+      time: meeting.time,
+      client_timezone: meeting.timezone || null,
+      country: meeting.country,
+      meeting_location: meeting.location,
+      notes: notes || 'Booked via WhatsApp intake',
+    });
+    try {
+      await store.updateSession(session.id, { intake_meeting_id: result.meeting?.id || null });
+    } catch (error) {
+      console.warn('WhatsApp intake could not store meeting id:', error.message);
+    }
+    return { booked: true, meeting: result.meeting, warnings: result.warnings };
   } catch (error) {
-    console.warn('WhatsApp intake could not store meeting id:', error.message);
+    const created = await findLeadMeetingAt({
+      leadId,
+      date: meeting?.date,
+      time: meeting?.time,
+    });
+    if (!created) throw error;
+    try {
+      await store.updateSession(session.id, { intake_meeting_id: created.id });
+    } catch (storeError) {
+      console.warn('WhatsApp intake could not store meeting id:', storeError.message);
+    }
+    return { booked: true, meeting: created, recovered: true };
   }
-  return { booked: true, meeting: result.meeting, warnings: result.warnings };
 }
 
 module.exports = {
@@ -72,4 +133,6 @@ module.exports = {
   clientSlotAvailable,
   offeredSlotsForDate,
   bookIntakeMeeting,
+  loadMeetingById,
+  findLeadMeetingAt,
 };
