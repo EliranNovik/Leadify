@@ -4,6 +4,13 @@ function padTime(hour, minute) {
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 }
 
+function officeHourFromBareClock(hour) {
+  const value = Number(hour);
+  if (!Number.isFinite(value) || value < 0 || value > 23) return null;
+  if (value >= 1 && value <= 7) return value + 12;
+  return value;
+}
+
 function normalizeMeetingTime(value) {
   const raw = String(value || '').trim().toLowerCase();
   if (!raw) return null;
@@ -17,8 +24,15 @@ function normalizeMeetingTime(value) {
     return padTime(hour, minute);
   }
   const match = raw.match(/\b([01]?\d|2[0-3])[:.]([0-5]\d)\b/);
-  if (!match) return null;
-  return padTime(Number(match[1]), Number(match[2]));
+  if (match) return padTime(Number(match[1]), Number(match[2]));
+  if (/(בצהריים|noon|midday)/i.test(raw) && !/(אחרי|after)\s*(?:השעה\s*)?\d/i.test(raw)) {
+    return '12:00';
+  }
+  const bare = raw.match(/(?:בשעה|השעה|ב-|ב|at|hour)\s*([01]?\d|2[0-3])(?![:.\d/])/i)
+    || raw.match(/^([01]?\d|2[0-3])$/);
+  if (!bare) return null;
+  const hour = officeHourFromBareClock(bare[1]);
+  return hour == null ? null : padTime(hour, 0);
 }
 
 function normalizeMeetingDate(value, { timezone = 'Asia/Jerusalem', now = null } = {}) {
@@ -58,13 +72,13 @@ function normalizeMeetingDate(value, { timezone = 'Asia/Jerusalem', now = null }
   if (dayMonth.isValid) return dayMonth.toFormat('yyyy-MM-dd');
 
   const weekdayNames = [
-    ['sunday', 'воскресенье', 'неділя', 'الأحد', 'dimanche', 'domingo', 'sonntag'],
-    ['monday', 'понедельник', 'понеділок', 'الاثنين', 'lundi', 'lunes', 'montag', 'segunda'],
-    ['tuesday', 'вторник', 'вівторок', 'الثلاثاء', 'mardi', 'martes', 'dienstag', 'terça'],
-    ['wednesday', 'среда', 'середа', 'الأربعاء', 'mercredi', 'miércoles', 'mittwoch', 'quarta'],
-    ['thursday', 'четверг', 'четвер', 'الخميس', 'jeudi', 'jueves', 'donnerstag', 'quinta'],
-    ['friday', 'пятница', 'пʼятниця', "п'ятниця", 'الجمعة', 'vendredi', 'viernes', 'freitag', 'sexta'],
-    ['saturday', 'суббота', 'субота', 'السبت', 'samedi', 'sábado', 'samstag'],
+    ['sunday', 'יום ראשון', 'воскресенье', 'неділя', 'الأحد', 'dimanche', 'domingo', 'sonntag'],
+    ['monday', 'יום שני', 'понедельник', 'понеділок', 'الاثنين', 'lundi', 'lunes', 'montag', 'segunda'],
+    ['tuesday', 'יום שלישי', 'вторник', 'вівторок', 'الثلاثاء', 'mardi', 'martes', 'dienstag', 'terça'],
+    ['wednesday', 'יום רביעי', 'среда', 'середа', 'الأربعاء', 'mercredi', 'miércoles', 'mittwoch', 'quarta'],
+    ['thursday', 'יום חמישי', 'четверг', 'четвер', 'الخميس', 'jeudi', 'jueves', 'donnerstag', 'quinta'],
+    ['friday', 'יום שישי', 'пятница', 'пʼятниця', "п'ятниця", 'الجمعة', 'vendredi', 'viernes', 'freitag', 'sexta'],
+    ['saturday', 'יום שבת', 'שבת', 'суббота', 'субота', 'السبت', 'samedi', 'sábado', 'samstag'],
   ];
   const weekday = weekdayNames.findIndex((names) => names.some((name) => (
     /[a-z]/i.test(name) ? new RegExp(`\\b${name}\\b`, 'i').test(raw) : raw.includes(name)

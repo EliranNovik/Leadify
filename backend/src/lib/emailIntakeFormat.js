@@ -114,6 +114,10 @@ function tidyEmailIntakeReply(text) {
       if (!availability.length) availability.push(paragraph);
       continue;
     }
+    if (/^(או אונליין|or online)\??$/i.test(paragraph) && meetingQuestions.length) {
+      meetingQuestions[meetingQuestions.length - 1] = `${meetingQuestions[meetingQuestions.length - 1]}\n\n${paragraph}`;
+      continue;
+    }
     if (isMeetingQuestionParagraph(paragraph)) {
       const key = /date and time|תאריך ושעה/i.test(paragraph)
         ? 'datetime'
@@ -128,7 +132,9 @@ function tidyEmailIntakeReply(text) {
     rest.push(paragraph);
   }
 
-  const hasMeetingQuestions = meetingQuestions.length > 0;
+  const hebrew = /[\u0590-\u05FF]/.test(String(text || ''));
+  const keptMeetingQuestions = hebrew ? meetingQuestions.slice(0, 1) : meetingQuestions;
+  const hasMeetingQuestions = keptMeetingQuestions.length > 0;
   const body = hasMeetingQuestions
     ? rest.map(stripHandoverSentences).filter(Boolean)
     : rest;
@@ -139,7 +145,7 @@ function tidyEmailIntakeReply(text) {
         ? 'אם יש לכם שאלות בינתיים, אני כאן כדי לעזור.'
         : 'I remain available if you have any questions in the meantime.']
       : [];
-  return [...body, ...meetingQuestions, ...closing].join('\n\n').trim();
+  return [...body, ...keptMeetingQuestions, ...closing].join('\n\n').trim();
 }
 
 function emailMeetingPlaceAndTimeQuestion(language) {

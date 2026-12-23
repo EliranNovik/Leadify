@@ -125,6 +125,57 @@ const PLACE_TIMEZONES = {
   kiev: { iso: 'UA', city: 'Kyiv', timezone: 'Europe/Kyiv' },
   'tel aviv': { iso: 'IL', city: 'Tel Aviv', timezone: 'Asia/Jerusalem' },
   jerusalem: { iso: 'IL', city: 'Jerusalem', timezone: 'Asia/Jerusalem' },
+  haifa: { iso: 'IL', city: 'Haifa', timezone: 'Asia/Jerusalem' },
+  'beer sheva': { iso: 'IL', city: 'Beer Sheva', timezone: 'Asia/Jerusalem' },
+  'beersheba': { iso: 'IL', city: 'Beer Sheva', timezone: 'Asia/Jerusalem' },
+  'beer sheba': { iso: 'IL', city: 'Beer Sheva', timezone: 'Asia/Jerusalem' },
+  netanya: { iso: 'IL', city: 'Netanya', timezone: 'Asia/Jerusalem' },
+  herzliya: { iso: 'IL', city: 'Herzliya', timezone: 'Asia/Jerusalem' },
+  ashdod: { iso: 'IL', city: 'Ashdod', timezone: 'Asia/Jerusalem' },
+  ashkelon: { iso: 'IL', city: 'Ashkelon', timezone: 'Asia/Jerusalem' },
+  holon: { iso: 'IL', city: 'Holon', timezone: 'Asia/Jerusalem' },
+  'rishon lezion': { iso: 'IL', city: 'Rishon LeZion', timezone: 'Asia/Jerusalem' },
+  'petah tikva': { iso: 'IL', city: 'Petah Tikva', timezone: 'Asia/Jerusalem' },
+  'bnei brak': { iso: 'IL', city: 'Bnei Brak', timezone: 'Asia/Jerusalem' },
+  'ramat gan': { iso: 'IL', city: 'Ramat Gan', timezone: 'Asia/Jerusalem' },
+  rehovot: { iso: 'IL', city: 'Rehovot', timezone: 'Asia/Jerusalem' },
+  'kfar saba': { iso: 'IL', city: 'Kfar Saba', timezone: 'Asia/Jerusalem' },
+  raanana: { iso: 'IL', city: 'Raanana', timezone: 'Asia/Jerusalem' },
+  modiin: { iso: 'IL', city: 'Modiin', timezone: 'Asia/Jerusalem' },
+  eilat: { iso: 'IL', city: 'Eilat', timezone: 'Asia/Jerusalem' },
+  nazareth: { iso: 'IL', city: 'Nazareth', timezone: 'Asia/Jerusalem' },
+  acre: { iso: 'IL', city: 'Acre', timezone: 'Asia/Jerusalem' },
+  tiberias: { iso: 'IL', city: 'Tiberias', timezone: 'Asia/Jerusalem' },
+  hadera: { iso: 'IL', city: 'Hadera', timezone: 'Asia/Jerusalem' },
+  'bat yam': { iso: 'IL', city: 'Bat Yam', timezone: 'Asia/Jerusalem' },
+  munich: { iso: 'DE', city: 'Munich', timezone: 'Europe/Berlin' },
+  frankfurt: { iso: 'DE', city: 'Frankfurt', timezone: 'Europe/Berlin' },
+  hamburg: { iso: 'DE', city: 'Hamburg', timezone: 'Europe/Berlin' },
+  vienna: { iso: 'AT', city: 'Vienna', timezone: 'Europe/Vienna' },
+  amsterdam: { iso: 'NL', city: 'Amsterdam', timezone: 'Europe/Amsterdam' },
+  madrid: { iso: 'ES', city: 'Madrid', timezone: 'Europe/Madrid' },
+  rome: { iso: 'IT', city: 'Rome', timezone: 'Europe/Rome' },
+  zurich: { iso: 'CH', city: 'Zurich', timezone: 'Europe/Zurich' },
+  geneva: { iso: 'CH', city: 'Geneva', timezone: 'Europe/Zurich' },
+  dubai: { iso: 'AE', city: 'Dubai', timezone: 'Asia/Dubai' },
+  jenin: { iso: 'PS', city: 'Jenin', timezone: 'Asia/Hebron' },
+  nablus: { iso: 'PS', city: 'Nablus', timezone: 'Asia/Hebron' },
+  ramallah: { iso: 'PS', city: 'Ramallah', timezone: 'Asia/Hebron' },
+  hebron: { iso: 'PS', city: 'Hebron', timezone: 'Asia/Hebron' },
+  bethlehem: { iso: 'PS', city: 'Bethlehem', timezone: 'Asia/Hebron' },
+  tulkarm: { iso: 'PS', city: 'Tulkarm', timezone: 'Asia/Hebron' },
+  qalqilya: { iso: 'PS', city: 'Qalqilya', timezone: 'Asia/Hebron' },
+  jericho: { iso: 'PS', city: 'Jericho', timezone: 'Asia/Hebron' },
+  gaza: { iso: 'PS', city: 'Gaza', timezone: 'Asia/Gaza' },
+  'גנין': { iso: 'PS', city: 'Jenin', timezone: 'Asia/Hebron' },
+  'שכם': { iso: 'PS', city: 'Nablus', timezone: 'Asia/Hebron' },
+  'רמאללה': { iso: 'PS', city: 'Ramallah', timezone: 'Asia/Hebron' },
+  'חברון': { iso: 'PS', city: 'Hebron', timezone: 'Asia/Hebron' },
+  'בית לחם': { iso: 'PS', city: 'Bethlehem', timezone: 'Asia/Hebron' },
+  'טולכרם': { iso: 'PS', city: 'Tulkarm', timezone: 'Asia/Hebron' },
+  'קלקיליה': { iso: 'PS', city: 'Qalqilya', timezone: 'Asia/Hebron' },
+  'יריחו': { iso: 'PS', city: 'Jericho', timezone: 'Asia/Hebron' },
+  'עזה': { iso: 'PS', city: 'Gaza', timezone: 'Asia/Gaza' },
   'ניו יורק': { iso: 'US', city: 'New York', timezone: 'America/New_York' },
   'לוס אנג\'לס': { iso: 'US', city: 'Los Angeles', timezone: 'America/Los_Angeles' },
   'לוס אנגלס': { iso: 'US', city: 'Los Angeles', timezone: 'America/Los_Angeles' },
@@ -140,6 +191,43 @@ const PLACE_TIMEZONES = {
   ונקובר: { iso: 'CA', city: 'Vancouver', timezone: 'America/Vancouver' },
   סידני: { iso: 'AU', city: 'Sydney', timezone: 'Australia/Sydney' },
   לונדון: { iso: 'GB', city: 'London', timezone: 'Europe/London' },
+  חיפה: { iso: 'IL', city: 'Haifa', timezone: 'Asia/Jerusalem' },
+  'באר שבע': { iso: 'IL', city: 'Beer Sheva', timezone: 'Asia/Jerusalem' },
+  'באר-שבע': { iso: 'IL', city: 'Beer Sheva', timezone: 'Asia/Jerusalem' },
+  נתניה: { iso: 'IL', city: 'Netanya', timezone: 'Asia/Jerusalem' },
+  הרצליה: { iso: 'IL', city: 'Herzliya', timezone: 'Asia/Jerusalem' },
+  אשדוד: { iso: 'IL', city: 'Ashdod', timezone: 'Asia/Jerusalem' },
+  אשקלון: { iso: 'IL', city: 'Ashkelon', timezone: 'Asia/Jerusalem' },
+  חולון: { iso: 'IL', city: 'Holon', timezone: 'Asia/Jerusalem' },
+  'ראשון לציון': { iso: 'IL', city: 'Rishon LeZion', timezone: 'Asia/Jerusalem' },
+  'פתח תקווה': { iso: 'IL', city: 'Petah Tikva', timezone: 'Asia/Jerusalem' },
+  'בני ברק': { iso: 'IL', city: 'Bnei Brak', timezone: 'Asia/Jerusalem' },
+  'רמת גן': { iso: 'IL', city: 'Ramat Gan', timezone: 'Asia/Jerusalem' },
+  רחובות: { iso: 'IL', city: 'Rehovot', timezone: 'Asia/Jerusalem' },
+  'כפר סבא': { iso: 'IL', city: 'Kfar Saba', timezone: 'Asia/Jerusalem' },
+  רעננה: { iso: 'IL', city: 'Raanana', timezone: 'Asia/Jerusalem' },
+  מודיעין: { iso: 'IL', city: 'Modiin', timezone: 'Asia/Jerusalem' },
+  אילת: { iso: 'IL', city: 'Eilat', timezone: 'Asia/Jerusalem' },
+  נצרת: { iso: 'IL', city: 'Nazareth', timezone: 'Asia/Jerusalem' },
+  עכו: { iso: 'IL', city: 'Acre', timezone: 'Asia/Jerusalem' },
+  טבריה: { iso: 'IL', city: 'Tiberias', timezone: 'Asia/Jerusalem' },
+  חדרה: { iso: 'IL', city: 'Hadera', timezone: 'Asia/Jerusalem' },
+  'בת ים': { iso: 'IL', city: 'Bat Yam', timezone: 'Asia/Jerusalem' },
+  'תל אביב': { iso: 'IL', city: 'Tel Aviv', timezone: 'Asia/Jerusalem' },
+  ירושלים: { iso: 'IL', city: 'Jerusalem', timezone: 'Asia/Jerusalem' },
+  ברלין: { iso: 'DE', city: 'Berlin', timezone: 'Europe/Berlin' },
+  מינכן: { iso: 'DE', city: 'Munich', timezone: 'Europe/Berlin' },
+  פרנקפורט: { iso: 'DE', city: 'Frankfurt', timezone: 'Europe/Berlin' },
+  המבורג: { iso: 'DE', city: 'Hamburg', timezone: 'Europe/Berlin' },
+  פריז: { iso: 'FR', city: 'Paris', timezone: 'Europe/Paris' },
+  וינה: { iso: 'AT', city: 'Vienna', timezone: 'Europe/Vienna' },
+  אמסטרדם: { iso: 'NL', city: 'Amsterdam', timezone: 'Europe/Amsterdam' },
+  מדריד: { iso: 'ES', city: 'Madrid', timezone: 'Europe/Madrid' },
+  רומא: { iso: 'IT', city: 'Rome', timezone: 'Europe/Rome' },
+  ציריך: { iso: 'CH', city: 'Zurich', timezone: 'Europe/Zurich' },
+  זנבה: { iso: 'CH', city: 'Geneva', timezone: 'Europe/Zurich' },
+  "ז'נבה": { iso: 'CH', city: 'Geneva', timezone: 'Europe/Zurich' },
+  דובאי: { iso: 'AE', city: 'Dubai', timezone: 'Asia/Dubai' },
 };
 
 const PLACE_KEYS = Object.keys(PLACE_TIMEZONES).sort((left, right) => right.length - left.length);
@@ -148,7 +236,7 @@ function normalizePlaceText(value) {
   return String(value || '')
     .trim()
     .toLowerCase()
-    .replace(/[״"']/g, '')
+    .replace(/[״"'׳’‘`]/g, '')
     .replace(/[.,]/g, ' ')
     .replace(/\s+/g, ' ');
 }
@@ -199,10 +287,15 @@ function normalizeLocationText(text) {
     .trim();
 }
 
+function looksLikeFamilyOrigin(text) {
+  return /(סבא|סבתא|grandfather|grandmother|נולד|נולדה|born in|family from|המשפחה|הורים|parents from|מוצא)/i.test(String(text || ''));
+}
+
 function looksLikeCurrentLocationAnswer(text) {
   const value = normalizeLocationText(text);
   if (!value) return false;
-  if (/(i am in|i'm in|i live in|i am from|i'm from|currently in|based in|located in|אני ב|אני מ|אני נמצא|אני נמצאת|גר ב|גרה ב|נמצא ב|נמצאת ב)/i.test(value)) {
+  if (looksLikeFamilyOrigin(value)) return false;
+  if (/(i am in|i'm in|i live in|currently in|based in|located in|אני ב|אני נמצא|אני נמצאת|גר ב|גרה ב|נמצא ב|נמצאת ב)/i.test(value)) {
     return true;
   }
   if (value.length > 40 || /\d/.test(value) || /[?؟]/.test(value)) return false;
@@ -211,7 +304,8 @@ function looksLikeCurrentLocationAnswer(text) {
   if (!place) return false;
   const normalized = normalizePlaceText(value);
   const city = normalizePlaceText(place.city);
-  return normalized === city || normalized.split(' ').length <= 3;
+  const hebrewCity = Object.keys(PLACE_TIMEZONES).find((key) => PLACE_TIMEZONES[key].city === place.city && /[\u0590-\u05FF]/.test(key) && normalized === normalizePlaceText(key));
+  return normalized === city || Boolean(hebrewCity) || normalized.split(' ').length <= 3;
 }
 
 function collectPlaceTexts({ session, inboundText, messages }) {
@@ -325,6 +419,7 @@ module.exports = {
   findPlaceInText,
   extractPlaceHint,
   looksLikeCurrentLocationAnswer,
+  looksLikeFamilyOrigin,
   isValidIanaTimezone,
   resolveClientPlace,
 };

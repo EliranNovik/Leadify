@@ -137,6 +137,11 @@ function stripRepeatedLegalReview(text) {
   return kept.join('\n\n').trim();
 }
 
+function isMeetingLocationChoiceQuestion(text) {
+  const value = String(text || '').replace(/\s+/g, ' ');
+  return /(ramat gan|רמת גן).{0,40}(teams|טימס|online|אונליין)|(teams|טימס|online|אונליין).{0,40}(ramat gan|רמת גן)/i.test(value);
+}
+
 function limitFollowUpQuestions(text, maxQuestions = 2) {
   const paragraphs = String(text || '')
     .split(/\n\s*\n/)
@@ -144,7 +149,18 @@ function limitFollowUpQuestions(text, maxQuestions = 2) {
     .filter(Boolean);
   let questions = 0;
   const kept = [];
-  for (const paragraph of paragraphs) {
+  for (let index = 0; index < paragraphs.length; index += 1) {
+    const paragraph = paragraphs[index];
+    const next = paragraphs[index + 1] || '';
+    if (isMeetingLocationChoiceQuestion(`${paragraph} ${next}`)) {
+      questions += 1;
+      if (questions <= maxQuestions) {
+        kept.push(paragraph);
+        kept.push(next);
+      }
+      index += 1;
+      continue;
+    }
     const sentences = paragraph.match(/[^.!?؟]+[.!?؟]+|[^.!?؟]+$/g) || [paragraph];
     const remaining = [];
     for (const sentence of sentences.map((item) => item.trim()).filter(Boolean)) {

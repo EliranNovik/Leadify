@@ -62,6 +62,7 @@ const {
   meetingPlaceQuestion,
   meetingCityQuestion,
   ensureMeetingCityQuestion,
+  ensureMeetingPlaceQuestion,
   meetingBookedReply,
   parseMeetingLocationChoice,
   meetingLocationQuestion,
@@ -73,12 +74,16 @@ const {
   stripOfficeOffer,
   stripModelBookingConfirm,
   resolveMeetingLocation,
+  clientSaidAbroad,
+  keepOneMeetingQuestion,
 } = require('./whatsappIntakeActions');
+const { runIntakeCrmActions } = require('../services/whatsappIntakeCrmActions');
 const { countryIsoFromAlias, extractCountryHint } = require('./whatsappIntakeCountry');
 const {
   resolveMeetingWhen,
   pickOfferedSlotTimes,
   normalizeMeetingDate,
+  normalizeMeetingTime,
   parseMeetingAvailability,
   filterSlotsForAvailability,
 } = require('./whatsappIntakeMeetingTime');
@@ -86,6 +91,7 @@ const {
   countryHasMultipleTimezones,
   findPlaceInText,
   resolveClientPlace,
+  looksLikeCurrentLocationAnswer,
 } = require('./whatsappIntakePlace');
 const { formatWhatsAppIntakeCaseFacts } = require('./whatsappIntakeCaseFacts');
 const { languageFields, intakeLeadDisplayName } = require('../services/whatsappIntakeLeadService');
@@ -590,6 +596,44 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(meetingLocationStep({ language: 'en', countryIso: 'IL', location: null }), 'office_or_online');
     assert.equal(meetingLocationStep({ language: 'en', countryIso: 'CH', location: null }), null);
     assert.equal(meetingLocationStep({ language: 'he', countryIso: 'DE', location: null }), null);
+    assert.equal(meetingLocationStep({ language: 'he', countryIso: null, location: null, saidAbroad: true }), null);
+    assert.equal(clientSaidAbroad('אני גר בחו״ל'), true);
+    assert.equal(clientSaidAbroad('I live abroad'), true);
+    assert.equal(resolveMeetingLocation({
+      session: { meeting_location: 'Teams' },
+      output: { meeting: { location: 'Teams' } },
+      inboundText: 'כן',
+      countryIso: null,
+      language: 'he',
+      messages: [
+        { direction: 'out', message: 'אפשר לקבוע פגישה אונליין.' },
+        { direction: 'in', message: 'כן' },
+      ],
+    }), null);
+    assert.equal(resolveMeetingLocation({
+      session: {},
+      output: {},
+      inboundText: 'אונליין',
+      countryIso: null,
+      language: 'he',
+      messages: [{ direction: 'in', message: 'אונליין' }],
+    }), 'Teams');
+    assert.equal(resolveMeetingLocation({
+      session: {},
+      output: {},
+      inboundText: 'אני גר בחו״ל',
+      countryIso: null,
+      language: 'he',
+      messages: [{ direction: 'in', message: 'אני גר בחו״ל' }],
+    }), 'Teams');
+    assert.equal(
+      ensureMeetingLocationQuestion('באיזו *עיר* אתם נמצאים כעת?\n\nאפשר גם לבחור תאריך ושעה.', 'he'),
+      meetingLocationQuestion('he'),
+    );
+    assert.equal(
+      keepOneMeetingQuestion('אפשר לקבוע פגישה.\n\nבאיזו *עיר* אתם נמצאים?\n\nהאם תרצו פגישה במשרד ב*רמת גן*?\n\nאו אונליין?'),
+      'אפשר לקבוע פגישה.\n\nהאם תרצו פגישה במשרד ב*רמת גן*?\n\nאו אונליין?',
+    );
     assert.match(meetingIsraelQuestion('en'), /currently in \*Israel\*/);
     assert.match(ensureIsraelPresenceQuestion('We can meet in Ramat Gan.', 'en'), /currently in \*Israel\*/);
     assert.equal(/Ramat Gan/i.test(stripOfficeOffer('Your consultation would be on Teams.\n\nWe can also meet in Ramat Gan.')), false);
@@ -637,6 +681,14 @@ describe('whatsapp intake partner referral', () => {
       stripModelBookingConfirm('Unfortunately, 15:00 is unavailable, so no meeting has been booked.\n\nThe meeting is booked. Date: Thursday, 24/12/2026'),
       '',
     );
+    assert.equal(
+      stripModelBookingConfirm('הפגישה המקוונת ב־Teams נקבעה ליום חמישי, 24/12/2026, בשעה *12:00 לפי שעון ג׳נין*.\n\nבאיזו *עיר* אתם נמצאים כעת?'),
+      'באיזו *עיר* אתם נמצאים כעת?',
+    );
+    assert.equal(
+      ensureMeetingPlaceQuestion('הפגישה המקוונת ב־Teams נקבעה ליום חמישי, 24/12/2026.\n\nבאיזו *עיר* אתם נמצאים כעת?', 'he'),
+      meetingPlaceQuestion('he'),
+    );
     assert.equal(intakeLeadDisplayName('Dana', true), 'Dana (test)');
     assert.equal(intakeLeadDisplayName('Dana (test)', true), 'Dana (test)');
     assert.equal(intakeLeadDisplayName('Dana', false), 'Dana');
@@ -656,6 +708,122 @@ describe('whatsapp intake partner referral', () => {
       { name: 'reminder_of_a_meeting', language: 'en_US' },
     ], 'en')?.language, 'en_US');
     assert.match(formatWhatsAppIntakeCaseFacts(session), /Confirmed facts/);
+  });
+
+  it('asks Hebrew clients for Ramat Gan or online before any city', async () => {
+    const session = {
+      id: 'session-he',
+      lifecycle: 'ready_for_review',
+      category_id: 50,
+      classification_status: 'matched',
+      confidence: 0.92,
+      meeting_offer_asked_at: '2026-12-23T10:00:00.000Z',
+      language: 'he',
+      intake_created_lead_id: 'lead-he',
+    };
+    const output = {
+      reply: 'אפשר לקבוע פגישה.\n\nבאיזו *עיר* אתם נמצאים כעת?',
+      eligibilityPlausible: true,
+      classification: { status: 'matched', categoryId: 50, confidence: 0.92 },
+      meeting: { requested: true, location: 'Teams' },
+    };
+    const first = await runIntakeCrmActions({
+      conversation: { id: 'conv-he' },
+      session,
+      output,
+      phone: '972500000000',
+      messages: [
+        { direction: 'out', message: 'האם תרצו לקבוע פגישה עם המשרד?' },
+        { direction: 'in', message: 'כן' },
+      ],
+      inboundText: 'כן',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.match(first.reply, /רמת גן/);
+    assert.match(first.reply, /אונליין/);
+    assert.equal(/באיזו \*?עיר\*?/.test(first.reply), false);
+    assert.equal((first.reply.match(/\?/g) || []).length, 2);
+
+    const online = await runIntakeCrmActions({
+      conversation: { id: 'conv-he' },
+      session: { ...session, meeting_location: null },
+      output: { ...output, reply: 'מעולה.', meeting: { requested: true } },
+      phone: '972500000000',
+      messages: [
+        { direction: 'out', message: first.reply },
+        { direction: 'in', message: 'אונליין' },
+      ],
+      inboundText: 'אונליין',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.match(online.reply, /תאריך ושעה/);
+    assert.equal(/באיזו \*?עיר\*?/.test(online.reply), false);
+    assert.equal(/רמת גן/.test(online.reply), false);
+
+    const abroad = await runIntakeCrmActions({
+      conversation: { id: 'conv-he' },
+      session: { ...session, meeting_location: null },
+      output: { ...output, reply: 'בסדר.', meeting: { requested: true } },
+      phone: '972500000000',
+      messages: [
+        { direction: 'out', message: first.reply },
+        { direction: 'in', message: 'אני גר בחו״ל' },
+      ],
+      inboundText: 'אני גר בחו״ל',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.match(abroad.reply, /באיזו \*?עיר\*?/);
+    assert.equal(/רמת גן/.test(abroad.reply), false);
+    assert.equal(/תאריך ושעה/.test(abroad.reply), false);
+
+    const formatted = formatIntakeWhatsAppReply(first.reply, {
+      alreadyIntroduced: true,
+      phase: 'answering',
+      remainingQuestions: 1,
+      language: 'he',
+    });
+    assert.match(formatted, /רמת גן/);
+    assert.match(formatted, /אונליין/);
+
+    const documents = await runIntakeCrmActions({
+      conversation: { id: 'conv-he' },
+      session,
+      output: { ...output, reply: 'אפשר לשלוח דרכון או תעודת זהות.', meeting: { requested: true } },
+      phone: '972500000000',
+      messages: [
+        { direction: 'out', message: first.reply },
+        { direction: 'in', message: 'מה המסמכים שצריך?' },
+      ],
+      inboundText: 'מה המסמכים שצריך?',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.match(documents.reply, /דרכון|תעודת זהות/);
+    assert.equal(/רמת גן/.test(documents.reply), false);
+
+    const hof = await runIntakeCrmActions({
+      conversation: { id: 'conv-he' },
+      session,
+      output: { ...output, reply: 'בסדר.', meeting: { requested: true } },
+      phone: '972500000000',
+      messages: [
+        { direction: 'out', message: first.reply },
+        { direction: 'in', message: 'אני גר בחוף הכרמל' },
+      ],
+      inboundText: 'אני גר בחוף הכרמל',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.match(hof.reply, /רמת גן/);
+    assert.equal(/באיזו \*?עיר\*?/.test(hof.reply), false);
   });
 
   it('reads tomorrow and a clock time from the client message', () => {
@@ -697,6 +865,19 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(normalizeMeetingDate('מחר', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
     assert.equal(normalizeMeetingDate('היום', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-23');
     assert.equal(normalizeMeetingDate('היום ומחר', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), null);
+    assert.equal(normalizeMeetingDate('יום חמישי', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
+    assert.equal(normalizeMeetingTime('מחר ב-12'), '12:00');
+    assert.equal(normalizeMeetingTime('מחר בשעה 12'), '12:00');
+    assert.equal(normalizeMeetingTime('tomorrow at 12'), '12:00');
+    const hebrewHour = resolveMeetingWhen({
+      inboundText: 'מחר ב-12',
+      messages: [{ direction: 'in', message: 'מחר ב-12' }],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-23T13:19:00',
+    });
+    assert.equal(hebrewHour.date, '2026-12-24');
+    assert.equal(hebrewHour.time, '12:00');
+    assert.equal(hebrewHour.confirmed, true);
 
     const hebrewWindow = resolveMeetingWhen({
       output: { meeting: { requested: true } },
@@ -845,6 +1026,50 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(namedNewYork?.city, 'New York');
     assert.equal(namedNewYork?.timezone, 'America/New_York');
     assert.equal(namedNewYork?.needsCity, false);
+
+    const jenin = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: "ג'נין",
+      messages: [{ direction: 'in', message: "ג'נין" }],
+    });
+    assert.equal(jenin?.iso, 'PS');
+    assert.equal(jenin?.city, 'Jenin');
+    assert.equal(jenin?.timezone, 'Asia/Hebron');
+    assert.equal(jenin?.needsCity, false);
+
+    const jeninGeresh = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'ג׳נין',
+      messages: [
+        { direction: 'in', message: "ג'נין" },
+        { direction: 'in', message: 'אפשר מחר בשעה 12:00 בצהריים' },
+        { direction: 'in', message: 'ג׳נין' },
+      ],
+    });
+    assert.equal(jeninGeresh?.city, 'Jenin');
+    assert.equal(jeninGeresh?.timezone, 'Asia/Hebron');
+
+    const haifa = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'חיפה',
+      messages: [{ direction: 'in', message: 'חיפה' }],
+    });
+    assert.equal(haifa?.iso, 'IL');
+    assert.equal(haifa?.city, 'Haifa');
+    const berlinHe = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'ברלין',
+      messages: [{ direction: 'in', message: 'ברלין' }],
+    });
+    assert.equal(berlinHe?.iso, 'DE');
+    assert.equal(berlinHe?.city, 'Berlin');
+    assert.equal(looksLikeCurrentLocationAnswer('המשפחה מג׳נין'), false);
+    assert.equal(clientSaidAbroad('אני גר בחוף הכרמל'), false);
+    assert.equal(clientSaidAbroad('אני גר בחו״ל'), true);
   });
 
   it('tells the client which other meeting times are available', () => {

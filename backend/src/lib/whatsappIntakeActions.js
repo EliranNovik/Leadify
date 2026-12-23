@@ -226,7 +226,7 @@ function meetingBookedReply(language, { date, time, location, timezone }) {
 }
 
 function looksLikeBookingConflictText(text) {
-  return /(meeting is booked|הפגישה נקבעה|unavailable|not available|no meeting has been booked|already booked|cannot be booked|can't be booked|אינה פנויה|לא נקבעה|כבר נקבעה|scheduling team|צוות התיאום)/i.test(String(text || ''));
+  return /(meeting is booked|the meeting is booked|הפגישה נקבעה|הפגישה.{0,48}נקבעה|הפגישה.{0,48}תואמה|נקבעה ליום|תואמה ליום|unavailable|not available|no meeting has been booked|already booked|cannot be booked|can't be booked|אינה פנויה|לא נקבעה|כבר נקבעה|scheduling team|צוות התיאום)/i.test(String(text || ''));
 }
 
 function stripModelBookingConfirm(reply) {
@@ -374,7 +374,8 @@ function abroadOfficeReply(language) {
 }
 
 function asksMeetingLocation(text) {
-  return /(ramat gan|רמת גן).{0,40}(teams|טימס|online|אונליין)|(teams|טימס|online|אונליין).{0,40}(ramat gan|רמת גן)/i.test(String(text || ''));
+  const value = String(text || '').replace(/\s+/g, ' ');
+  return /(ramat gan|רמת גן).{0,40}(teams|טימס|online|אונליין)|(teams|טימס|online|אונליין).{0,40}(ramat gan|רמת גן)/i.test(value);
 }
 
 function asksIsraelPresence(text) {
@@ -394,8 +395,28 @@ function stripOfficeOffer(reply) {
     .trim();
 }
 
-function meetingLocationStep({ language, countryIso, location }) {
-  const abroad = Boolean(countryIso && countryIso !== 'IL');
+function clientSaidAbroad(text) {
+  const value = String(text || '');
+  if (/(^|[^a-z])(abroad|overseas|outside israel|not in israel|live abroad|living abroad)([^a-z]|$)/i.test(value)) return true;
+  return /(^|[^\u0590-\u05FF])(חו״ל|חו"ל|חו׳׳ל|חול|בחוץ לארץ|בחו"ל|בחו״ל|לא בישראל|לא נמצא בישראל|לא נמצאת בישראל)($|[^\u0590-\u05FF])/i.test(value);
+}
+
+function conversationSaidAbroad(messages, inboundText) {
+  const texts = [inboundText];
+  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
+    if (String(messages[index]?.direction || '') !== 'in') continue;
+    texts.push(messages[index]?.message || messages[index]?.text || messages[index]?.transcript || '');
+  }
+  for (const text of texts) {
+    if (!String(text || '').trim()) continue;
+    if (parseMeetingLocationChoice(text, { allowOfficeAlias: true }) === 'Ramat Gan Office') return false;
+    if (clientSaidAbroad(text)) return true;
+  }
+  return false;
+}
+
+function meetingLocationStep({ language, countryIso, location, saidAbroad = false }) {
+  const abroad = Boolean(saidAbroad || (countryIso && countryIso !== 'IL'));
   if (abroad || location) return null;
   if (!countryIso && !isHebrewLanguage(language)) return null;
   if (isHebrewLanguage(language) || countryIso === 'IL') return 'office_or_online';
@@ -422,7 +443,7 @@ function isOfficialBookingNotice(text) {
   return /(reminder for our scheduled meeting|תזכורת לפגישה שלנו|Place: Teams|Place: Ramat Gan)/i.test(String(text || ''));
 }
 
-function conversationMeetingPlace(messages, { allowOfficeAlias = false } = {}) {
+function conversationMeetingPlace(messages, { allowOfficeAlias = false, allowOutboundChoice = true } = {}) {
   for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
     const row = messages[index] || {};
     const text = String(row.message || row.text || row.transcript || '');
@@ -430,8 +451,10 @@ function conversationMeetingPlace(messages, { allowOfficeAlias = false } = {}) {
     if (String(row.direction || '') === 'in') {
       const inboundChoice = parseMeetingLocationChoice(text, { allowOfficeAlias });
       if (inboundChoice) return inboundChoice;
+      if (clientSaidAbroad(text)) return 'Teams';
       continue;
     }
+    if (!allowOutboundChoice) continue;
     if (String(row.direction || '') !== 'out') continue;
     if (asksMeetingLocation(text) || asksIsraelPresence(text) || isGenericOfficeMeetingOffer(text)) continue;
     const outboundChoice = parseMeetingLocationChoice(text, { allowOfficeAlias: true });
@@ -441,32 +464,32 @@ function conversationMeetingPlace(messages, { allowOfficeAlias = false } = {}) {
 }
 
 function resolveMeetingLocation({ session, output, inboundText, messages, countryIso, language }) {
-  if (countryIso && countryIso !== 'IL') return 'Teams';
-  const allowOfficeAlias = countryIso === 'IL' || isHebrewLanguage(language);
+  const hebrew = isHebrewLanguage(language);
+  const saidAbroad = conversationSaidAbroad(messages, inboundText);
+  const allowOfficeAlias = countryIso === 'IL' || hebrew;
   const inboundChoice = parseMeetingLocationChoice(inboundText, { allowOfficeAlias: true });
   if (inboundChoice) return inboundChoice;
-  const historyChoice = conversationMeetingPlace(messages, { allowOfficeAlias });
+  if (countryIso && countryIso !== 'IL') return 'Teams';
+  if (saidAbroad) return 'Teams';
+  if (clientSaidAbroad(inboundText)) return 'Teams';
+  const historyChoice = conversationMeetingPlace(messages, {
+    allowOfficeAlias,
+    allowOutboundChoice: !hebrew,
+  });
   if (historyChoice) return historyChoice;
-  if (session?.meeting_location === 'Ramat Gan Office' && (countryIso === 'IL' || !countryIso || isHebrewLanguage(language))) {
+  if (session?.meeting_location === 'Ramat Gan Office' && (countryIso === 'IL' || !countryIso || hebrew)) {
     return 'Ramat Gan Office';
   }
-  if (session?.meeting_location === 'Teams') return 'Teams';
+  if (session?.meeting_location === 'Teams' && (!hebrew || historyChoice === 'Teams' || saidAbroad)) return 'Teams';
+  if (hebrew) return null;
   const modelChoice = parseMeetingLocationChoice(output?.meeting?.location || output?.meeting?.meeting_location, { allowOfficeAlias: true });
-  if (modelChoice && (countryIso === 'IL' || isHebrewLanguage(language) || modelChoice === 'Teams')) return modelChoice;
+  if (modelChoice && (countryIso === 'IL' || modelChoice === 'Teams')) return modelChoice;
   return null;
 }
 
 function ensureMeetingLocationQuestion(reply, language) {
-  const text = stripTimezoneAsk(reply);
-  const question = meetingLocationQuestion(language);
-  if (String(text || '').includes(question)) return text;
-  const cleaned = String(text || '')
-    .split(/\n\s*\n/)
-    .map((paragraph) => paragraph.trim())
-    .filter((paragraph) => paragraph && !asksMeetingLocation(paragraph))
-    .join('\n\n')
-    .trim();
-  return [cleaned, question].filter(Boolean).join('\n\n');
+  const text = stripMeetingQuestions(stripModelBookingConfirm(stripTimezoneAsk(reply)));
+  return [text, meetingLocationQuestion(language)].filter(Boolean).join('\n\n');
 }
 
 function ensureIsraelPresenceQuestion(reply, language) {
@@ -513,39 +536,66 @@ function stripPlaceAsk(reply) {
     .trim();
 }
 
+function stripMeetingQuestions(reply) {
+  return String(reply || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => (
+      paragraph
+      && !asksMeetingPlace(paragraph)
+      && !asksMeetingCity(paragraph)
+      && !asksMeetingLocation(paragraph)
+      && !asksIsraelPresence(paragraph)
+      && !asksTimezone(paragraph)
+      && !/[?؟]/.test(paragraph)
+      && !/(date and time|תאריך ושעה|which \*?date\*?|which \*?time\*?|איזה \*?תאריך\*?|איזו \*?שעה\*?)/i.test(paragraph)
+    ))
+    .join('\n\n')
+    .trim();
+}
+
+function keepOneMeetingQuestion(reply) {
+  const paragraphs = String(reply || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  const last = paragraphs[paragraphs.length - 1] || '';
+  const previous = paragraphs[paragraphs.length - 2] || '';
+  const locationPair = Boolean(previous && asksMeetingLocation(`${previous} ${last}`));
+  const keepFrom = locationPair ? paragraphs.length - 2 : paragraphs.length - 1;
+  return paragraphs
+    .filter((paragraph, index) => index >= keepFrom || !/[?؟]/.test(paragraph))
+    .join('\n\n')
+    .trim();
+}
+
 function ensureMeetingCountryQuestion(reply, language) {
   return ensureMeetingPlaceQuestion(reply, language);
 }
 
 function ensureMeetingPlaceQuestion(reply, language) {
-  const text = stripTimezoneAsk(reply);
-  if (/(which \*?city\*?|city and country|באיזו \*?עיר\*?|עיר ומדינה)/i.test(text)) return text;
-  return [stripPlaceAsk(text), meetingPlaceQuestion(language)].filter(Boolean).join('\n\n');
+  const text = stripMeetingQuestions(stripModelBookingConfirm(stripTimezoneAsk(reply)));
+  return [text, meetingPlaceQuestion(language)].filter(Boolean).join('\n\n');
 }
 
 function ensureMeetingCityQuestion(reply, language, countryIso) {
-  const text = stripTimezoneAsk(reply);
-  if (asksMeetingCity(text)) return text;
-  return [stripPlaceAsk(text), meetingCityQuestion(language, countryIso)].filter(Boolean).join('\n\n');
+  const text = stripMeetingQuestions(stripModelBookingConfirm(stripTimezoneAsk(reply)));
+  return [text, meetingCityQuestion(language, countryIso)].filter(Boolean).join('\n\n');
 }
 
 function ensureMeetingDateTimeQuestion(reply, language) {
-  const text = stripTimezoneAsk(reply);
-  const cleaned = stripPlaceAsk(text);
-  if (/(date and time|date and daytime|תאריך ושעה)/i.test(cleaned)) return cleaned;
-  return [cleaned, meetingDateTimeQuestion(language)].filter(Boolean).join('\n\n');
+  const text = stripMeetingQuestions(stripTimezoneAsk(reply));
+  return [text, meetingDateTimeQuestion(language)].filter(Boolean).join('\n\n');
 }
 
 function ensureMeetingDateQuestion(reply, language, time) {
-  const text = stripTimezoneAsk(reply);
-  if (/(which \*?date\*?|איזה \*?תאריך\*?)/i.test(text)) return text;
-  return [stripPlaceAsk(text), meetingDateQuestion(language, time)].filter(Boolean).join('\n\n');
+  const text = stripMeetingQuestions(stripTimezoneAsk(reply));
+  return [text, meetingDateQuestion(language, time)].filter(Boolean).join('\n\n');
 }
 
 function ensureMeetingTimeQuestion(reply, language, dateLabel) {
-  const text = stripTimezoneAsk(reply);
-  if (/(which \*?time\*?|איזו \*?שעה\*?)/i.test(text)) return text;
-  return [stripPlaceAsk(text), meetingTimeQuestion(language, dateLabel)].filter(Boolean).join('\n\n');
+  const text = stripMeetingQuestions(stripTimezoneAsk(reply));
+  return [text, meetingTimeQuestion(language, dateLabel)].filter(Boolean).join('\n\n');
 }
 
 function parseMeetingRequest(output, inboundText) {
@@ -606,6 +656,10 @@ module.exports = {
   mentionsOfficeMeeting,
   stripOfficeOffer,
   meetingLocationStep,
+  isHebrewLanguage,
+  keepOneMeetingQuestion,
+  clientSaidAbroad,
+  conversationSaidAbroad,
   ensureIsraelPresenceQuestion,
   asksMeetingPlace,
   asksMeetingCity,
