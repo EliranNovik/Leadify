@@ -18,6 +18,7 @@ const {
 const { scheduleVoiceTranscripts, transcribeVoiceMessagesById } = require('../services/whatsappVoiceTranscriptService');
 const { handleCoexistenceChange, accessTokenForPhoneNumber } = require('../services/whatsappCoexistenceService');
 const { enqueueInboundIntake, handleManualStaffSend } = require('../services/whatsappIntakeWorker');
+const { shouldPauseIntakeAfterOutbound } = require('../lib/whatsappIntakeLifecycle');
 const { requestTickSoon } = require('../services/whatsappIntakeScheduler');
 
 // Initialize Supabase client
@@ -2455,6 +2456,7 @@ const sendMessage = async (req, res) => {
     });
     const skipMeta = pexCrmChatWebhookService.shouldSkipMetaWhatsAppSend({
       isPexThread: routeViaPex,
+      forceMetaSend: Boolean(req.body?.forceMetaSend),
     });
 
     if (skipMeta) {
@@ -2725,7 +2727,7 @@ const sendMessage = async (req, res) => {
       await pexCrmChatWebhookService.notifyWhatsAppRow(insertedData[0].id);
     }
 
-    if (!req.body?.intakeAssisted) {
+    if (shouldPauseIntakeAfterOutbound(req.body)) {
       handleManualStaffSend(req.body.phoneNumber).catch((error) => {
         console.warn('WhatsApp intake takeover after staff send failed:', error.message || error);
       });

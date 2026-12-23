@@ -147,14 +147,39 @@ function formatMeetingTimePair({ date, time, timezone, language }) {
   };
 }
 
+const MAX_MEETING_SLOT_OFFERS = 5;
+
+function limitMeetingSlotOffers(offers, maxSlots = MAX_MEETING_SLOT_OFFERS) {
+  const limited = [];
+  let used = 0;
+  for (const offer of offers || []) {
+    if (used >= maxSlots) break;
+    const times = (offer?.times || [])
+      .map((time) => String(time || '').trim().slice(0, 5))
+      .filter(Boolean);
+    if (!times.length) continue;
+    const take = times.slice(0, maxSlots - used);
+    limited.push({
+      date: offer.date,
+      times: take,
+      timezone: offer.timezone || null,
+    });
+    used += take.length;
+  }
+  return limited;
+}
+
+function meetingSlotOfferZoneLabel(offers, language) {
+  const zone = (offers || []).map((offer) => offer?.timezone).find((value) => value && value !== BUSINESS_TZ);
+  if (!zone) return '';
+  const place = formatTimezonePlaceName(zone);
+  return isHebrewLanguage(language) ? `שעון ${place}` : `${place} time`;
+}
+
 function formatMeetingSlotOffers(offers, language) {
-  return (offers || []).flatMap((offer) => (offer?.times || []).map((slot) => {
-    const zone = offer?.timezone;
-    if (!zone || zone === BUSINESS_TZ) return `${formatMeetingDate(offer.date, language)} ${slot}`;
-    const place = formatTimezonePlaceName(zone);
-    const suffix = isHebrewLanguage(language) ? `שעון ${place}` : `${place} time`;
-    return `${formatMeetingDate(offer.date, language)} ${slot} ${suffix}`;
-  }));
+  return limitMeetingSlotOffers(offers)
+    .map((offer) => [`*${formatMeetingDate(offer.date, language)}*`, ...offer.times].join('\n'))
+    .join('\n\n');
 }
 
 function meetingPlaceLabel(location, language) {
@@ -172,20 +197,16 @@ function meetingBookedReply(language, { date, time, location, timezone }) {
   const place = meetingPlaceLabel(location, language);
   if (isHebrewLanguage(language)) {
     return [
-      'הפגישה נקבעה.',
-      `*תאריך:* ${dateLabel}`,
-      `*שעה:* ${timeLabel}`,
-      `*מיקום:* ${place}`,
+      '*הפגישה נקבעה.*',
+      [`*תאריך:* ${dateLabel}`, `*שעה:* ${timeLabel}`, `*מיקום:* ${place}`].join('\n'),
       'אני כאן לכל שאלה נוספת.',
-    ].join('\n');
+    ].join('\n\n');
   }
   return [
-    'The meeting is booked.',
-    `*Date:* ${dateLabel}`,
-    `*Time:* ${timeLabel}`,
-    `*Place:* ${place}`,
+    '*The meeting is booked.*',
+    [`*Date:* ${dateLabel}`, `*Time:* ${timeLabel}`, `*Place:* ${place}`].join('\n'),
     'I am here for any follow-up questions.',
-  ].join('\n');
+  ].join('\n\n');
 }
 
 function looksLikeBookingConflictText(text) {
@@ -254,22 +275,23 @@ function meetingUnavailableReply(language, { date, time, offers, timezone }) {
   const timeLabel = requestedIsLocal
     ? `${String(time || '').slice(0, 5)} ${isHebrewLanguage(language) ? `שעון ${formatTimezonePlaceName(zone)}` : `${formatTimezonePlaceName(zone)} time`}`
     : String(time || '').slice(0, 5);
-  const offerText = (offers || []).filter(Boolean).join(', ');
+  const offerBlock = formatMeetingSlotOffers(offers, language);
+  const zoneLabel = meetingSlotOfferZoneLabel(offers, language);
   if (isHebrewLanguage(language)) {
     return [
-      `השעה *${timeLabel}* בתאריך *${dateLabel}* אינה פנויה לפי זמינות המשרד.`,
-      offerText
-        ? `יש שעות פנויות אחרות: ${offerText}.`
+      `השעה *${timeLabel}* ב-*${dateLabel}* אינה פנויה.`,
+      offerBlock
+        ? [`שעות פנויות${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
         : 'לא מצאתי שעות פנויות אחרות בימים הקרובים.',
       'אנא שלחו תאריך ושעה אחרים.',
     ].join('\n\n');
   }
   return [
-    `*${timeLabel}* on *${dateLabel}* is not available according to office availability.`,
-    offerText
-      ? `Other available times include ${offerText}.`
-      : 'I could not find other available times in the coming days.',
-    'Please share another preferred date and time.',
+    `*${timeLabel}* on *${dateLabel}* is not available.`,
+    offerBlock
+      ? [`Available times${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
+      : 'No other times are available in the coming days.',
+    'Please send another date and time.',
   ].join('\n\n');
 }
 
@@ -282,9 +304,9 @@ function meetingDateTimeQuestion(language) {
 
 function meetingLocationQuestion(language) {
   if (isHebrewLanguage(language)) {
-    return 'האם תרצו פגישה במשרד ב*רמת גן*, או *אונליין*?';
+    return 'האם תרצו פגישה במשרד ב*רמת גן*?\n\nאו אונליין?';
   }
-  return 'Would you prefer the meeting at our office in *Ramat Gan*, or *online*?';
+  return 'Would you prefer the meeting at our office in *Ramat Gan*?\n\nOr online?';
 }
 
 function meetingIsraelQuestion(language) {
@@ -380,8 +402,15 @@ function resolveMeetingLocation({ session, output, inboundText, messages, countr
 
 function ensureMeetingLocationQuestion(reply, language) {
   const text = stripTimezoneAsk(reply);
-  if (asksMeetingLocation(text)) return text;
-  return [stripPlaceAsk(text), meetingLocationQuestion(language)].filter(Boolean).join('\n\n');
+  const question = meetingLocationQuestion(language);
+  if (String(text || '').includes(question)) return text;
+  const cleaned = String(text || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph && !asksMeetingLocation(paragraph))
+    .join('\n\n')
+    .trim();
+  return [cleaned, question].filter(Boolean).join('\n\n');
 }
 
 function ensureIsraelPresenceQuestion(reply, language) {
@@ -485,6 +514,8 @@ module.exports = {
   farFetchedMeetingReply,
   formatMeetingDate,
   formatMeetingSlotOffers,
+  limitMeetingSlotOffers,
+  MAX_MEETING_SLOT_OFFERS,
   meetingBookedReply,
   meetingUnavailableReply,
   stripModelBookingConfirm,

@@ -29,9 +29,7 @@ function fillWhatsAppTemplateContent(content, templateParameters) {
   let filled = content || '';
   templateParameters.forEach((param, index) => {
     const text = param?.text != null ? String(param.text) : '';
-    if (text) {
-      filled = filled.replace(new RegExp(`\\{\\{${index + 1}\\}\\}`, 'g'), text);
-    }
+    filled = filled.replace(new RegExp(`\\{\\{${index + 1}\\}\\}`, 'g'), text || 'N/A');
   });
   return filled;
 }
@@ -162,7 +160,9 @@ async function buildBookingWhatsAppTemplateParameters(template, ctx) {
   const staff = await fetchStaffContactForBooking(ctx.hostEmployeeId);
   const locationDisplay = await resolveBookingLocationDisplay(ctx.locationName, ctx.preferEnglish);
   const includeLink = isTeamsBookingLocation(ctx.locationName);
-  const meetingLink = includeLink ? String(ctx.teamsUrl || '').trim() : '';
+  const meetingLink = includeLink
+    ? String(ctx.teamsUrl || '').trim()
+    : (locationDisplay || String(ctx.locationName || 'Office').trim());
 
   const parameters = [];
 

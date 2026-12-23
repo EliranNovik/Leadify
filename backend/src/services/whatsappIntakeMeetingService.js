@@ -11,20 +11,25 @@ function normalizeSlotTime(value) {
   return String(value || '').trim().slice(0, 5);
 }
 
+const MAX_OFFERED_SLOTS = 5;
+
 async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
   const slots = [];
   const zone = timezone || 'Asia/Jerusalem';
   let cursor = DateTime.now().setZone(zone).startOf('day');
-  for (let i = 0; i < days; i += 1) {
+  let remaining = MAX_OFFERED_SLOTS;
+  for (let i = 0; i < days && remaining > 0; i += 1) {
     const date = cursor.plus({ days: i }).toFormat('yyyy-MM-dd');
     try {
       const result = await bookingApi().getOfficeAvailableSlots(leadRef, date, zone);
-      const times = pickOfferedSlotTimes((result.slots || []).map(normalizeSlotTime), 6);
-      if (times.length) slots.push({ date, times, timezone: result.timezone || zone });
+      const times = pickOfferedSlotTimes((result.slots || []).map(normalizeSlotTime), remaining);
+      if (times.length) {
+        slots.push({ date, times, timezone: result.timezone || zone });
+        remaining -= times.length;
+      }
     } catch (error) {
       console.warn('WhatsApp intake slot lookup failed:', error.message);
     }
-    if (slots.length >= 3) break;
   }
   return slots;
 }
@@ -37,7 +42,7 @@ async function clientSlotAvailable(leadRef, date, time, timezone) {
 
 async function offeredSlotsForDate(leadRef, date, timezone) {
   const sameDay = await bookingApi().getOfficeAvailableSlots(leadRef, date, timezone);
-  const sameDayTimes = pickOfferedSlotTimes((sameDay.slots || []).map(normalizeSlotTime), 6);
+  const sameDayTimes = pickOfferedSlotTimes((sameDay.slots || []).map(normalizeSlotTime), MAX_OFFERED_SLOTS);
   if (sameDayTimes.length) return [{ date, times: sameDayTimes, timezone: sameDay.timezone || timezone }];
   return upcomingOfficeSlots(leadRef, timezone, 5);
 }
@@ -110,6 +115,7 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes }
       country: meeting.country,
       meeting_location: meeting.location,
       notes: notes || 'Booked via WhatsApp intake',
+      language: session?.language || null,
     });
     try {
       await store.updateSession(session.id, { intake_meeting_id: result.meeting?.id || null });

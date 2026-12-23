@@ -5,7 +5,7 @@ const { canonicalWhatsAppPhone, collectWhatsAppPhoneVariants, toWhatsAppApiLangu
 const store = require('./whatsappIntakeStore');
 const { canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
 const { automationModeForPhone } = require('../lib/whatsappIntakeTestMode');
-const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, formatIntakeWhatsAppReply, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
+const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, formatIntakeWhatsAppReply, intakeQuestionState, normalizeWhatsAppMarkup } = require('../lib/whatsappIntakeFormat');
 const { selectCurrentIntakeMessages } = require('../lib/whatsappIntakeHistory');
 const { TYPING_GRAPH_VERSION, typingIndicatorPayload } = require('../lib/whatsappIntakeTyping');
 const { resolveIntakeCrmLink } = require('../lib/whatsappIntakeCrmLink');
@@ -97,13 +97,15 @@ async function sendIntakeText({ conversation, session, suggestion, phone, reply,
   const priorMessages = await store.loadConversationMessages(phone);
   const currentMessages = selectCurrentIntakeMessages(priorMessages, session);
   const questionState = intakeQuestionState(currentMessages, session);
-  reply = formatIntakeWhatsAppReply(reply, {
-    alreadyIntroduced: conversationAlreadyIntroduced(currentMessages),
-    alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(currentMessages),
-    phase: preserveReply ? 'collecting' : questionState.phase,
-    remainingQuestions: preserveReply ? 2 : questionState.remainingQuestions,
-    language: questionState.language,
-  });
+  reply = preserveReply
+    ? normalizeWhatsAppMarkup(reply)
+    : formatIntakeWhatsAppReply(reply, {
+      alreadyIntroduced: conversationAlreadyIntroduced(currentMessages),
+      alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(currentMessages),
+      phase: questionState.phase,
+      remainingQuestions: questionState.remainingQuestions,
+      language: questionState.language,
+    });
   const owner = `intake-${sendKind}-${session.id}`;
   const locked = await store.acquireSendLock(conversation.id, owner, 25);
   if (!locked) {

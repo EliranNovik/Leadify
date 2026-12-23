@@ -30,6 +30,12 @@ function canSendAutomatedReply(lifecycle) {
   return ACTIVE_AI_STATES.has(lifecycle) || lifecycle === 'ready_for_review';
 }
 
+function shouldPauseIntakeAfterOutbound(body) {
+  if (body?.intakeAssisted) return false;
+  if (body?.skipIntakeTakeover) return false;
+  return true;
+}
+
 function canCreateCopilotSuggestion(lifecycle) {
   return canSendAutomatedReply(lifecycle) || lifecycle === 'paused';
 }
@@ -56,4 +62,5 @@ module.exports = {
   canSendAutomatedReply,
   canCreateCopilotSuggestion,
   nextLifecycleAfterModel,
+  shouldPauseIntakeAfterOutbound,
 };

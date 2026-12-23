@@ -1124,13 +1124,18 @@ async function sendBookingNotifications({
   durationMinutes,
   calendarEventId,
   calendarType,
+  forceMetaSend = false,
+  languageOverride = null,
 }) {
   const warnings = [];
   const graphToken = graphAuth?.accessToken;
   const mailboxUserId = graphAuth?.userId || null;
   const locationName = meeting.meeting_location || settings.meeting_location || 'Office';
   const invitationType = inferInvitationType(locationName);
-  const isHebrew = await resolveLanguageIsHebrew(lead.language_id, lead.language);
+  const { bookingConfirmationLanguage } = require('../lib/bookingConfirmationLanguage');
+  const isHebrew = languageOverride
+    ? bookingConfirmationLanguage({ language: languageOverride }) === 'he'
+    : await resolveLanguageIsHebrew(lead.language_id, lead.language);
   const templateId = INVITATION_TEMPLATE_IDS[invitationType][isHebrew ? 'he' : 'en'];
 
   const [year, month, day] = meeting.meeting_date.split('-');
@@ -1315,6 +1320,8 @@ async function sendBookingNotifications({
         contactId: contact.id,
         templateParameters,
         message: filledContent || template.content || 'Meeting confirmation',
+        skipIntakeTakeover: true,
+        forceMetaSend: Boolean(forceMetaSend),
       });
     } catch (err) {
       console.error('Booking WhatsApp failed:', err);
@@ -2335,6 +2342,7 @@ async function createOfficeMeeting(payload) {
     client_timezone: clientTimezoneRaw,
     meeting_location: meetingLocationRaw,
     notes,
+    language,
   } = payload;
 
   const resolvedLeadRef = String(leadRef || leadNumber || '').trim();
@@ -2501,6 +2509,8 @@ async function createOfficeMeeting(payload) {
       durationMinutes,
       calendarEventId,
       calendarType,
+      forceMetaSend: true,
+      languageOverride: language || null,
     });
     notificationWarnings.push(...notifyWarnings);
   } catch (notifyErr) {
@@ -2578,6 +2588,7 @@ module.exports = {
   bookMeeting,
   createPartnerMeeting,
   createOfficeMeeting,
+  sendBookingNotifications,
   getOfficeAvailableSlots,
   setPartnerLeadStage,
   PARTNER_STAGES,

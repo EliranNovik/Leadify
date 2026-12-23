@@ -4,6 +4,7 @@ const {
   permittedActionsFor,
   canSendAutomatedReply,
   nextLifecycleAfterModel,
+  shouldPauseIntakeAfterOutbound,
 } = require('./whatsappIntakeLifecycle');
 const { validateStructuredOutput, validateFactRefs, messageLooksLikeOptOut, completenessScore } = require('./whatsappIntakeValidate');
 const { isAuthorizedTestPhone, datasetForPhone, automationModeForPhone } = require('./whatsappIntakeTestMode');
@@ -64,6 +65,7 @@ const {
   meetingBookedReply,
   parseMeetingLocationChoice,
   meetingLocationQuestion,
+  ensureMeetingLocationQuestion,
   meetingUnavailableReply,
   meetingIsraelQuestion,
   meetingLocationStep,
@@ -211,6 +213,10 @@ describe('whatsapp intake send and takeover guards', () => {
     });
     assert.equal(paused.automationPaused, true);
     assert.equal(canSendAutomatedReply('human_owned'), false);
+    assert.equal(canSendAutomatedReply('ready_for_review'), true);
+    assert.equal(shouldPauseIntakeAfterOutbound({}), true);
+    assert.equal(shouldPauseIntakeAfterOutbound({ intakeAssisted: true }), false);
+    assert.equal(shouldPauseIntakeAfterOutbound({ skipIntakeTakeover: true }), false);
   });
 
   it('formats intake replies with line breaks and WhatsApp bold', () => {
@@ -277,6 +283,14 @@ describe('whatsapp intake send and takeover guards', () => {
     assert.match(formatted, /book a meeting/);
     assert.equal(/other documents/i.test(formatted), false);
     assert.equal(/move this inquiry/i.test(formatted), false);
+    assert.match(
+      formatIntakeWhatsAppReply('You are welcome. I am here if you need anything else.', {
+        alreadyIntroduced: true,
+        phase: 'answering',
+        language: 'en',
+      }),
+      /You are welcome/,
+    );
   });
 
   it('keeps intake history on the current inquiry and drops older office threads', () => {
@@ -528,6 +542,14 @@ describe('whatsapp intake partner referral', () => {
     assert.match(meetingLocationQuestion('en'), /online/);
     assert.match(meetingLocationQuestion('he'), /רמת גן/);
     assert.match(meetingLocationQuestion('he'), /אונליין/);
+    assert.match(meetingLocationQuestion('en'), /\*Ramat Gan\*[\s\S]*\n\nOr online\?/);
+    assert.equal(/\*online\*/i.test(meetingLocationQuestion('en')), false);
+    assert.match(meetingLocationQuestion('he'), /\*רמת גן\*[\s\S]*\n\nאו אונליין\?/);
+    assert.equal(/\*אונליין\*/.test(meetingLocationQuestion('he')), false);
+    assert.equal(
+      ensureMeetingLocationQuestion('Would you prefer the meeting at our office in *Ramat Gan*, or *online*?', 'en'),
+      meetingLocationQuestion('en'),
+    );
     assert.equal(meetingLocationStep({ language: 'en', countryIso: null, location: null }), 'israel_presence');
     assert.equal(meetingLocationStep({ language: 'he', countryIso: null, location: null }), 'office_or_online');
     assert.equal(meetingLocationStep({ language: 'en', countryIso: 'IL', location: null }), 'office_or_online');
@@ -536,8 +558,18 @@ describe('whatsapp intake partner referral', () => {
     assert.match(meetingIsraelQuestion('en'), /currently in \*Israel\*/);
     assert.match(ensureIsraelPresenceQuestion('We can meet in Ramat Gan.', 'en'), /currently in \*Israel\*/);
     assert.equal(/Ramat Gan/i.test(stripOfficeOffer('Your consultation would be on Teams.\n\nWe can also meet in Ramat Gan.')), false);
-    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Date:\* Thursday, 24\/12\/2026/);
-    assert.match(meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*תאריך:\* יום חמישי, 24\/12\/2026/);
+    assert.equal(
+      meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }),
+      '*The meeting is booked.*\n\n*Date:* Thursday, 24/12/2026\n*Time:* 11:00\n*Place:* Microsoft Teams\n\nI am here for any follow-up questions.',
+    );
+    assert.equal(
+      meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }),
+      '*הפגישה נקבעה.*\n\n*תאריך:* יום חמישי, 24/12/2026\n*שעה:* 11:00\n*מיקום:* Microsoft Teams\n\nאני כאן לכל שאלה נוספת.',
+    );
+    assert.equal(
+      meetingBookedReply('en', { date: '2026-12-27', time: '17:00', location: 'Ramat Gan Office' }),
+      '*The meeting is booked.*\n\n*Date:* Sunday, 27/12/2026\n*Time:* 17:00\n*Place:* Ramat Gan office\n\nI am here for any follow-up questions.',
+    );
     assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Time:\* 11:00/);
     assert.match(
       meetingBookedReply('en', { date: '2026-12-27', time: '09:00', location: 'Teams', timezone: 'America/New_York' }),
@@ -720,25 +752,37 @@ describe('whatsapp intake partner referral', () => {
     const withOffers = meetingUnavailableReply('en', {
       date: '2026-12-24',
       time: '18:00',
-      offers: ['Thursday, 24/12/2026 15:00', 'Thursday, 24/12/2026 16:30'],
+      offers: [{ date: '2026-12-24', times: ['15:00', '16:30'] }],
     });
-    assert.match(withOffers, /Thursday, 24\/12\/2026/);
-    assert.match(withOffers, /Other available times include Thursday, 24\/12\/2026 15:00, Thursday, 24\/12\/2026 16:30/);
+    assert.match(withOffers, /\*18:00\* on \*Thursday, 24\/12\/2026\* is not available\./);
+    assert.match(withOffers, /Available times:\n\n\*Thursday, 24\/12\/2026\*\n15:00\n16:30/);
+    assert.equal(/Other available times include/.test(withOffers), false);
+    const manyOffers = meetingUnavailableReply('en', {
+      date: '2026-12-23',
+      time: '17:00',
+      offers: [
+        { date: '2026-12-24', times: ['09:00', '11:00', '13:30', '15:30', '18:00', '20:00'] },
+        { date: '2026-12-27', times: ['09:00', '11:00', '13:30'] },
+      ],
+    });
+    assert.equal((manyOffers.match(/\n\d{2}:\d{2}/g) || []).length, 5);
+    assert.equal(/Sunday, 27\/12\/2026/.test(manyOffers), false);
     const newYorkOffers = meetingUnavailableReply('en', {
       date: '2026-12-27',
       time: '20:00',
       timezone: 'America/New_York',
-      offers: ['Sunday, 27/12/2026 08:30 New York time', 'Sunday, 27/12/2026 11:00 New York time'],
+      offers: [{ date: '2026-12-27', times: ['08:30', '11:00'], timezone: 'America/New_York' }],
     });
     assert.match(newYorkOffers, /\*20:00 New York time\*/);
-    assert.match(newYorkOffers, /08:30 New York time/);
+    assert.match(newYorkOffers, /Available times, New York time:/);
+    assert.match(newYorkOffers, /\n08:30\n11:00/);
     assert.equal(/02:00|04:00|06:30/.test(newYorkOffers), false);
     const withoutOffers = meetingUnavailableReply('en', {
       date: '2026-12-24',
       time: '18:00',
       offers: [],
     });
-    assert.match(withoutOffers, /could not find other available times/);
+    assert.match(withoutOffers, /No other times are available/);
   });
 
   it('answers that a meeting is mostly free and that the office will confirm beforehand', () => {

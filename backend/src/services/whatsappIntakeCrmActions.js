@@ -9,7 +9,6 @@ const {
   farFetchedMeetingReply,
   meetingBookedReply,
   meetingUnavailableReply,
-  formatMeetingSlotOffers,
   ensureMeetingCostAnswer,
   ensureMeetingOffer,
   parseMeetingRequest,
@@ -48,10 +47,6 @@ async function loadLeadNumber(leadId) {
 
 function clientAcceptedMeeting(text) {
   return /^(yes|yes please|sure|ok|okay|please|כן|בטח|אשמח|כן בבקשה)[\s!.]*$/i.test(String(text || '').trim());
-}
-
-function formatSlotOffers(offers, language) {
-  return formatMeetingSlotOffers(offers, language);
 }
 
 function meetingBookingInProgress({ session, inboundText, meetingRequest, reply, askedToBook }) {
@@ -387,7 +382,7 @@ async function runIntakeCrmActions({
           result.reply = meetingUnavailableReply(language, {
             date: meetingRequest.date,
             time: meetingRequest.time,
-            offers: formatSlotOffers(result.slots, language),
+            offers: result.slots,
             timezone: bookingTimezone,
           });
           result.session = nextSession;
@@ -430,7 +425,7 @@ async function runIntakeCrmActions({
         result.reply = meetingUnavailableReply(language, {
           date: meetingRequest.date,
           time: meetingRequest.time,
-          offers: formatSlotOffers(offers, language),
+          offers,
           timezone: country?.timezone || meetingRequest.timezone || nextSession.client_timezone || null,
         });
       }
