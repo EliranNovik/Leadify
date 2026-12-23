@@ -9,6 +9,8 @@ const {
   EMAIL_REPLY_FORMAT_RULES,
   OFFICE_WHATSAPP_LINK,
   OFFICE_WHATSAPP_DISPLAY,
+  OFFICE_WHATSAPP_GREEN,
+  OFFICE_WHATSAPP_ICON,
 } = require('./emailIntakeFormat');
 
 describe('email intake format', () => {
@@ -28,6 +30,8 @@ describe('email intake format', () => {
     assert.match(html, new RegExp(OFFICE_WHATSAPP_DISPLAY.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     assert.match(html, new RegExp(OFFICE_WHATSAPP_LINK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     assert.match(html, /Continue on WhatsApp/);
+    assert.match(html, new RegExp(OFFICE_WHATSAPP_GREEN));
+    assert.match(html, new RegExp(OFFICE_WHATSAPP_ICON.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   });
 
   it('uses Hebrew WhatsApp wording for Hebrew replies', () => {

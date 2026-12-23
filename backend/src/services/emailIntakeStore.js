@@ -408,8 +408,21 @@ async function loadConversationMessages(senderEmail) {
     byId.set(String(row.id), row);
   }
   const withBodies = await attachEmailBodies([...byId.values()]);
+  const seen = new Set();
   return withBodies
     .sort((a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime())
+    .filter((row) => {
+      const direction = String(row.direction || '').toLowerCase() === 'outgoing' ? 'out' : 'in';
+      const key = [
+        direction,
+        row.sent_at || '',
+        String(row.sender_email || '').toLowerCase(),
+        String(row.body_preview || row.subject || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+      ].join('|');
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
     .slice(-120)
     .map(mapEmailRow);
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { Mail, RotateCcw, SendHorizontal } from 'lucide-react';
+import { FaWhatsapp } from 'react-icons/fa';
 import { supabase } from '../../lib/supabase';
 import { buildApiUrl } from '../../lib/api';
 import {
@@ -243,7 +244,8 @@ const EmailIntakePlayground: React.FC = () => {
                     <div className="mt-3 border-t border-blue-100 pt-3 text-sm text-slate-700">
                       <p>If you prefer, you can continue this conversation on WhatsApp.</p>
                       <p className="mt-1 font-semibold">+972 55-278-0162</p>
-                      <span className="mt-2 inline-flex rounded-md bg-[#128C7E] px-3 py-1.5 text-xs font-semibold text-white">
+                      <span className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-[#25D366] px-3 py-1.5 text-xs font-semibold text-white">
+                        <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
                         Continue on WhatsApp
                       </span>
                     </div>

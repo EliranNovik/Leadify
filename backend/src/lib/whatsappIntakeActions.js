@@ -226,7 +226,7 @@ function meetingBookedReply(language, { date, time, location, timezone }) {
 }
 
 function looksLikeBookingConflictText(text) {
-  return /(meeting is booked|the meeting is booked|הפגישה נקבעה|הפגישה.{0,48}נקבעה|הפגישה.{0,48}תואמה|נקבעה ליום|תואמה ליום|unavailable|not available|no meeting has been booked|already booked|cannot be booked|can't be booked|אינה פנויה|לא נקבעה|כבר נקבעה|scheduling team|צוות התיאום)/i.test(String(text || ''));
+  return /(meeting is booked|the meeting is booked|הפגישה נקבעה|הפגישה.{0,48}נקבעה|הפגישה.{0,48}תואמה|נקבעה ליום|תואמה ליום|unavailable|not available|no meeting has been booked|already booked|cannot be booked|can't be booked|אינה פנויה|לא נקבעה|כבר נקבעה|scheduling team|צוות התיאום|consultation is (scheduled|confirmed)|(?:meeting|consultation|appointment).{0,48}(scheduled|confirmed) for|no further (?:date )?confirmation|נקבעה ל|מאושרת ל)/i.test(String(text || ''));
 }
 
 function stripModelBookingConfirm(reply) {
@@ -589,12 +589,12 @@ function ensureMeetingDateTimeQuestion(reply, language) {
 }
 
 function ensureMeetingDateQuestion(reply, language, time) {
-  const text = stripMeetingQuestions(stripTimezoneAsk(reply));
+  const text = stripMeetingQuestions(stripModelBookingConfirm(stripTimezoneAsk(reply)));
   return [text, meetingDateQuestion(language, time)].filter(Boolean).join('\n\n');
 }
 
 function ensureMeetingTimeQuestion(reply, language, dateLabel) {
-  const text = stripMeetingQuestions(stripTimezoneAsk(reply));
+  const text = stripMeetingQuestions(stripModelBookingConfirm(stripTimezoneAsk(reply)));
   return [text, meetingTimeQuestion(language, dateLabel)].filter(Boolean).join('\n\n');
 }
 

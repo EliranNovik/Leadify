@@ -686,6 +686,10 @@ describe('whatsapp intake partner referral', () => {
       'באיזו *עיר* אתם נמצאים כעת?',
     );
     assert.equal(
+      stripModelBookingConfirm('Your German citizenship consultation is scheduled for Sunday, 27/12/2026 at 16:30 at our Ramat Gan office.\n\nWhich date would work for 16:30?'),
+      'Which date would work for 16:30?',
+    );
+    assert.equal(
       ensureMeetingPlaceQuestion('הפגישה המקוונת ב־Teams נקבעה ליום חמישי, 24/12/2026.\n\nבאיזו *עיר* אתם נמצאים כעת?', 'he'),
       meetingPlaceQuestion('he'),
     );
@@ -921,6 +925,19 @@ describe('whatsapp intake partner referral', () => {
       ], sundayAfternoon.availability),
       [{ date: '2026-12-27', times: ['12:00', '13:30', '16:30'] }],
     );
+    const sundaySlotPick = resolveMeetingWhen({
+      inboundText: '16:30 Sent from my iPhone',
+      messages: [
+        { direction: 'in', message: 'I am in Tel Aviv and can we do a meeting Sunday afternoon.' },
+        { direction: 'out', message: 'Available times:\n\nSunday, 27/12/2026\n12:00\n13:00\n14:30\n15:30\n16:30\n\nPlease send one of these times.' },
+        { direction: 'in', message: '16:30 Sent from my iPhone' },
+      ],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-23T18:08:34',
+    });
+    assert.equal(sundaySlotPick.date, '2026-12-27');
+    assert.equal(sundaySlotPick.time, '16:30');
+    assert.equal(sundaySlotPick.confirmed, true);
     assert.equal(normalizeMeetingDate('завтра', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
     assert.equal(normalizeMeetingDate('demain', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
     assert.equal(normalizeMeetingDate('mañana', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');

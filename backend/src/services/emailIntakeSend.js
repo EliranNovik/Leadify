@@ -24,6 +24,7 @@ async function sendIntakeEmail({
   subject,
   sendKind,
   config,
+  inboundKey,
 }) {
   const mode = automationModeForEmail(senderEmail, config);
   if (sendKind === 'autopilot' && mode !== 'autopilot') {
@@ -58,7 +59,8 @@ async function sendIntakeEmail({
     console.warn('Office signature unavailable:', signatureError.message || signatureError);
   }
   const hash = replyHash(plain);
-  const idempotencyKey = `${conversation.id}:${session.generation}:${hash}`;
+  const inboundHash = replyHash(inboundKey || `${session.generation}:${hash}`);
+  const idempotencyKey = `${conversation.id}:inbound:${inboundHash}`;
 
   const locked = await store.acquireSendLock(conversation.id, idempotencyKey, 40);
   if (!locked) return { ok: false, error: 'Send lock is busy' };
@@ -68,7 +70,7 @@ async function sendIntakeEmail({
       .from('email_intake_send_attempts')
       .select('id, delivery_state')
       .eq('conversation_id', conversation.id)
-      .eq('reply_hash', hash)
+      .eq('local_idempotency_key', idempotencyKey)
       .eq('delivery_state', 'sent')
       .maybeSingle();
     if (existing) return { ok: true, duplicate: true };

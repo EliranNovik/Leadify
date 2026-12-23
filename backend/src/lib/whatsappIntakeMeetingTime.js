@@ -195,6 +195,23 @@ function collectMeetingTexts({ inboundText, messages }) {
   return texts.filter(Boolean);
 }
 
+function dateFromLatestSlotOffer(messages, time) {
+  const outbound = [...(messages || [])].reverse().filter((row) => String(row?.direction || '') === 'out');
+  for (const row of outbound) {
+    const text = String(row?.message || row?.text || row?.transcript || '');
+    if (!/(available times|please send one of these times|זמנים פנויים|שלחו אחת מהשעות)/i.test(text)) continue;
+    const dates = [...text.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)].map(
+      (match) => `${match[3]}-${String(match[2]).padStart(2, '0')}-${String(match[1]).padStart(2, '0')}`,
+    );
+    const uniqueDates = [...new Set(dates)];
+    if (uniqueDates.length !== 1) return null;
+    const offeredTime = String(time || '').slice(0, 5);
+    if (offeredTime && !text.includes(offeredTime)) return null;
+    return uniqueDates[0];
+  }
+  return null;
+}
+
 function resolveMeetingWhen({ output, inboundText, messages, timezone, now = null } = {}) {
   const availability = parseMeetingAvailability(inboundText, { timezone, now });
   if (availability.window) {
@@ -214,11 +231,16 @@ function resolveMeetingWhen({ output, inboundText, messages, timezone, now = nul
 
   for (const text of texts) {
     const parsed = parseMeetingAvailability(text, { timezone, now });
-    if (parsed.window) continue;
+    if (parsed.window) {
+      if (!date && parsed.dates.length === 1) date = parsed.dates[0];
+      continue;
+    }
     if (!date) date = normalizeMeetingDate(text, { timezone, now });
     if (!time) time = parsed.exactTime || normalizeMeetingTime(text);
     if (date && time) break;
   }
+
+  if (time && !date) date = dateFromLatestSlotOffer(messages, time);
 
   const clientGaveDate = Boolean(date);
   const clientGaveTime = Boolean(time);
@@ -269,6 +291,7 @@ module.exports = {
   parseMeetingAvailability,
   filterSlotsForAvailability,
   resolveMeetingWhen,
+  dateFromLatestSlotOffer,
   intervalSlotTimes,
   pickOfferedSlotTimes,
   clientFriendlySlotTimes,

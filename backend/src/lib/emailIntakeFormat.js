@@ -1,6 +1,8 @@
 const OFFICE_WHATSAPP_DISPLAY = '+972 55-278-0162';
 const OFFICE_WHATSAPP_DIGITS = '972552780162';
 const OFFICE_WHATSAPP_LINK = `https://wa.me/${OFFICE_WHATSAPP_DIGITS}`;
+const OFFICE_WHATSAPP_GREEN = '#25D366';
+const OFFICE_WHATSAPP_ICON = 'https://mtccyevuosqfrcaoztzt.supabase.co/storage/v1/object/public/signature-templates/company/whatsapp-icon-white.png';
 
 function escapeHtml(value) {
   return String(value || '')
@@ -200,8 +202,11 @@ function whatsappContinueHtml(language) {
         <p style="margin:0 0 12px 0;font-weight:700;">${escapeHtml(OFFICE_WHATSAPP_DISPLAY)}</p>
         <table role="presentation" cellpadding="0" cellspacing="0" border="0">
           <tr>
-            <td bgcolor="#128C7E" style="background-color:#128C7E;border-radius:6px;">
-              <a href="${OFFICE_WHATSAPP_LINK}" target="_blank" style="display:inline-block;padding:10px 16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:18px;color:#ffffff;text-decoration:none;font-weight:700;">${escapeHtml(button)}</a>
+            <td bgcolor="${OFFICE_WHATSAPP_GREEN}" style="background-color:${OFFICE_WHATSAPP_GREEN};border-radius:8px;">
+              <a href="${OFFICE_WHATSAPP_LINK}" target="_blank" style="display:inline-block;padding:11px 16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:18px;color:#ffffff;text-decoration:none;font-weight:700;background-color:${OFFICE_WHATSAPP_GREEN};border-radius:8px;">
+                <img src="${OFFICE_WHATSAPP_ICON}" width="18" height="18" alt="" border="0" style="display:inline-block;width:18px;height:18px;border:0;outline:none;text-decoration:none;vertical-align:middle;margin-${hebrew ? 'left' : 'right'}:8px;" />
+                <span style="vertical-align:middle;color:#ffffff;">${escapeHtml(button)}</span>
+              </a>
             </td>
           </tr>
         </table>
@@ -277,4 +282,6 @@ module.exports = {
   EMAIL_REPLY_FORMAT_RULES,
   OFFICE_WHATSAPP_DISPLAY,
   OFFICE_WHATSAPP_LINK,
+  OFFICE_WHATSAPP_GREEN,
+  OFFICE_WHATSAPP_ICON,
 };

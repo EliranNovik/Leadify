@@ -79,6 +79,15 @@ async function processInboundJob(job) {
   const messages = await store.loadConversationMessages(senderEmail);
   const latestInbound = [...messages].reverse().find((row) => row.direction === 'in');
   const inboundText = latestInbound?.message || '';
+  const latestOutbound = [...messages].reverse().find((row) => row.direction === 'out');
+  if (
+    latestInbound
+    && latestOutbound
+    && new Date(latestOutbound.sent_at).getTime() >= new Date(latestInbound.sent_at).getTime()
+  ) {
+    await store.finishJob(job.id, 'succeeded');
+    return;
+  }
 
   if (messageLooksLikeOptOut(inboundText, config.opt_out_phrases)) {
     await store.updateSession(session.id, { lifecycle: 'opted_out' });
@@ -269,6 +278,9 @@ async function processInboundJob(job) {
     }
   }
   output.reply = require('../lib/emailIntakeFormat').tidyEmailIntakeReply(output.reply);
+  if (!updated.intake_meeting_id) {
+    output.reply = require('../lib/whatsappIntakeActions').stripModelBookingConfirm(output.reply);
+  }
 
   if (canCreateCopilotSuggestion(updated.lifecycle) && (mode === 'copilot' || updated.lifecycle === 'paused')) {
     await require('../config/supabase').from('email_intake_suggestions').insert({
@@ -292,6 +304,7 @@ async function processInboundJob(job) {
       subject: latestInbound?.subject,
       sendKind: 'autopilot',
       config,
+      inboundKey: `${latestInbound?.sent_at || ''}:${inboundText}`,
     });
     if (!sent?.ok) throw new Error(sent?.error || 'Email intake reply failed');
   }
@@ -338,18 +351,21 @@ async function enqueueOfficeEmailIntake(row) {
 
   const idempotencyKey = `inbound:${dataset}:${row.message_id || row.id}`;
   if (await store.findJobByKey(idempotencyKey)) return null;
+  const contentKey = `inbound-content:${dataset}:${senderEmail}:${row.sent_at || ''}:${String(row.body_preview || row.subject || '').replace(/\s+/g, ' ').trim().slice(0, 180)}`;
+  if (await store.findJobByKey(contentKey)) return null;
   const conversation = await store.getOrCreateConversation(senderEmail, dataset);
   const session = await ensureSession(conversation);
   return store.enqueueJob({
     conversationId: conversation.id,
     sessionId: session.id,
     dataset,
-    idempotencyKey,
+    idempotencyKey: contentKey,
     payload: {
       senderEmail,
       emailId: row.id,
       messageId: row.message_id || null,
       subject: row.subject || null,
+      messageKey: idempotencyKey,
     },
     availableAt: new Date(Date.now() + Number(config.debounce_ms || 4000)).toISOString(),
     retryLimit: config.job_retry_limit,

@@ -1,4 +1,3 @@
-const fs = require('fs');
 const path = require('path');
 const supabase = require('../config/supabase');
 const { OFFICE_EMAIL } = require('./emailIntakeRelevance');
@@ -21,8 +20,12 @@ const LOGO_HEIGHT = 69;
 const DUNS_WIDTH = 81;
 const DUNS_HEIGHT = 39;
 const DUNS_PULL_UP_PX = 9;
-const PUBLIC_DIR = path.resolve(__dirname, '../../../public');
 const SIGNATURE_TTL_MS = 10 * 60 * 1000;
+const SIGNATURE_BUCKET = 'signature-templates';
+const BOX_BG = '#F3F4F6';
+const BOX_BORDER = '#E5E7EB';
+const BOX_PAD_PX = 14;
+const BOX_RADIUS_PX = 12;
 const DEFAULT_DISCLAIMER =
   '**Confidential. Attorney-Client Privilege This e-mail** (including any attachments) is for the ' +
   'sole use of the intended recipient and may contain confidential information which may be ' +
@@ -83,88 +86,57 @@ function googleMapsHref(address) {
   return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
 }
 
-function contentTypeFor(filePath, header) {
-  const fromHeader = String(header || '').split(';')[0].trim();
-  if (fromHeader.startsWith('image/')) return fromHeader;
-  const ext = path.extname(String(filePath || '')).toLowerCase();
-  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
-  if (ext === '.gif') return 'image/gif';
-  if (ext === '.webp') return 'image/webp';
-  return 'image/png';
+function decodeHtmlAttr(value) {
+  return String(value || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
 }
 
-function localPublicFile(src) {
-  const trimmed = String(src || '').trim();
-  if (!trimmed) return null;
-  const pathOnly = trimmed.replace(/^https?:\/\/[^/]+/i, '').split('?')[0];
-  if (!pathOnly.startsWith('/')) return null;
-  const filePath = path.resolve(PUBLIC_DIR, `.${pathOnly}`);
-  if (!filePath.startsWith(PUBLIC_DIR)) return null;
-  return fs.existsSync(filePath) ? filePath : null;
+function publicStorageUrl(objectPath) {
+  const { data } = supabase.storage.from(SIGNATURE_BUCKET).getPublicUrl(objectPath);
+  return String(data?.publicUrl || '').trim();
 }
 
-async function imageBytes(src) {
-  const trimmed = String(src || '').trim();
-  if (!trimmed || trimmed.startsWith('cid:') || trimmed.startsWith('data:')) return null;
-  const localPath = localPublicFile(trimmed);
-  if (localPath) {
-    return { bytes: fs.readFileSync(localPath), contentType: contentTypeFor(localPath) };
-  }
+function publicSignatureAssetUrl(src) {
+  const trimmed = decodeHtmlAttr(src).trim();
+  if (!trimmed || trimmed.startsWith('cid:') || trimmed.startsWith('data:')) return trimmed;
+
+  let pathOnly = trimmed;
   if (/^https?:\/\//i.test(trimmed)) {
-    const response = await fetch(trimmed);
-    if (!response.ok) return null;
-    const buffer = Buffer.from(await response.arrayBuffer());
-    return { bytes: buffer, contentType: contentTypeFor(trimmed, response.headers.get('content-type')) };
-  }
-  return null;
-}
-
-async function inlineSignatureImages(html) {
-  const attachments = [];
-  const seen = new Map();
-  let index = 0;
-
-  const remember = (src) => {
-    const key = String(src || '').trim();
-    if (!key || key.startsWith('cid:') || key.startsWith('data:')) return key;
-    if (seen.has(key)) return `cid:${seen.get(key)}`;
-    const contentId = `office-signature-${index}`;
-    seen.set(key, contentId);
-    index += 1;
-    attachments.push({ src: key, contentId });
-    return `cid:${contentId}`;
-  };
-
-  let next = html.replace(/<img\b([^>]*?)src=(["'])([^"']+)\2([^>]*)>/gi, (match, before, quote, src, after) => {
-    return `<img${before}src=${quote}${remember(src)}${quote}${after}>`;
-  });
-  next = next.replace(/<v:fill\b([^>]*?)src=(["'])([^"']+)\2([^>]*)>/gi, (match, before, quote, src, after) => {
-    return `<v:fill${before}src=${quote}${remember(src)}${quote}${after}>`;
-  });
-
-  const resolved = [];
-  for (const item of attachments) {
     try {
-      const image = await imageBytes(item.src);
-      if (!image?.bytes?.length) continue;
-      resolved.push({
-        name: `${item.contentId}.${image.contentType.includes('jpeg') ? 'jpg' : 'png'}`,
-        contentType: image.contentType,
-        contentBytes: image.bytes.toString('base64'),
-        contentId: item.contentId,
-        isInline: true,
-      });
+      const url = new URL(trimmed);
+      const host = url.hostname.toLowerCase();
+      if (host !== 'localhost' && host !== '127.0.0.1') return trimmed;
+      pathOnly = `${url.pathname}${url.search}`;
     } catch {
-      /* keep the original src if an image cannot be embedded */
+      return trimmed;
     }
   }
-  const embedded = new Set(resolved.map((item) => item.contentId));
-  const htmlWithFallback = next.replace(/(src=)(["'])cid:([^"']+)\2/g, (match, prefix, quote, contentId) => {
-    if (embedded.has(contentId)) return match;
-    const original = attachments.find((item) => item.contentId === contentId);
-    return original ? `${prefix}${quote}${escapeHtml(original.src)}${quote}` : match;
-  });
-  return { html: htmlWithFallback, attachments: resolved };
+
+  const cleanPath = pathOnly.split('?')[0];
+  if (cleanPath.startsWith('/signature-icons/')) {
+    return publicStorageUrl(`company/signature-icons/${path.basename(cleanPath)}`) || trimmed;
+  }
+  if (cleanPath === '/DPLOGO1.png') {
+    return publicStorageUrl('company/DPLOGO1.png') || trimmed;
+  }
+  return trimmed;
+}
+
+function rewriteSignatureImageUrls(html) {
+  const rewriteAttr = (match, before, quote, src, after, tag) =>
+    `<${tag}${before}src=${quote}${escapeHtml(publicSignatureAssetUrl(src))}${quote}${after}>`;
+
+  let next = html.replace(/<img\b([^>]*?)src=(["'])([^"']+)\2([^>]*)>/gi, (match, before, quote, src, after) =>
+    rewriteAttr(match, before, quote, src, after, 'img'),
+  );
+  next = next.replace(/<v:fill\b([^>]*?)src=(["'])([^"']+)\2([^>]*)>/gi, (match, before, quote, src, after) =>
+    rewriteAttr(match, before, quote, src, after, 'v:fill'),
+  );
+  return { html: next, attachments: [] };
 }
 
 function imgTag(src, width, height, alt, extraStyle = '') {
@@ -370,16 +342,12 @@ function buildSignatureHtml({ settings, employee, profile }) {
           contentHtml: `<a href="${escapeHtml(websiteUrl)}" target="_blank" style="color:${NAVY};text-decoration:none;">${escapeHtml(websiteLabel)}</a>`,
         }
       : null,
-    address
-      ? {
-          iconPath: '/signature-icons/pin.png?v=4',
-          contentHtml: mapsHref
-            ? `<a href="${escapeHtml(mapsHref)}" target="_blank" style="color:${NAVY};text-decoration:none;">${escapeHtml(address)}</a>`
-            : escapeHtml(address),
-          fullWidth: true,
-        }
-      : null,
   ].filter(Boolean);
+  const addressHtml = address
+    ? mapsHref
+      ? `<a href="${escapeHtml(mapsHref)}" target="_blank" style="color:${NAVY};text-decoration:none;">${escapeHtml(address)}</a>`
+      : escapeHtml(address)
+    : '';
 
   const goldAccent = `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="44" style="width:44px;">
           <tr><td height="2" bgcolor="${GOLD}" style="height:2px;line-height:2px;font-size:0;background-color:${GOLD};">&nbsp;</td></tr>
@@ -407,56 +375,75 @@ function buildSignatureHtml({ settings, employee, profile }) {
     <td width="14" style="width:14px;font-size:0;line-height:0;">&nbsp;</td>`
     : '';
   const columnCount = 2 + (ruleCols ? 3 : 0) + (brandingCol ? 1 : 0);
+  const innerWidth = SIGNATURE_WIDTH - BOX_PAD_PX * 2;
   const detailsWidth = Math.max(
     240,
-    SIGNATURE_WIDTH - (leftColWidth + 4 + 16) - (ruleCols ? 29 : 0) - (brandingCol ? brandingWidth + 6 : 0),
+    innerWidth - (leftColWidth + 4 + 16) - (ruleCols ? 29 : 0) - (brandingCol ? brandingWidth + 6 : 0),
   );
+  const addressRow = addressHtml
+    ? `<tr>
+        <td colspan="${columnCount}" style="padding:10px 4px 0 4px;">
+          <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+              ${contactItemCells({ iconPath: '/signature-icons/pin.png?v=4', contentHtml: addressHtml, fullWidth: true })}
+            </tr>
+          </table>
+        </td>
+      </tr>`
+    : '';
   const disclaimerRow = disclaimer
     ? `<tr>
         <td colspan="${columnCount}" style="padding:14px 0 0 0;">
           <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;width:100%;">
             <tr>
-              <td style="border:1px solid ${DIVIDER};padding:8px;font-family:${FONT};font-size:10px;line-height:14px;color:${NAVY};text-align:justify;">${disclaimer}</td>
+              <td style="border:1px solid ${DIVIDER};background-color:#ffffff;padding:8px;font-family:${FONT};font-size:10px;line-height:14px;color:${NAVY};text-align:justify;">${disclaimer}</td>
             </tr>
           </table>
         </td>
       </tr>`
     : '';
 
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${SIGNATURE_WIDTH}" data-email-signature="1" style="border-collapse:collapse;background-color:#ffffff;width:${SIGNATURE_WIDTH}px;max-width:${SIGNATURE_WIDTH}px;">
+  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${SIGNATURE_WIDTH}" data-email-signature="1" style="border-collapse:separate;background-color:${BOX_BG};border:1px solid ${BOX_BORDER};border-radius:${BOX_RADIUS_PX}px;width:${SIGNATURE_WIDTH}px;max-width:${SIGNATURE_WIDTH}px;">
   <tr>
-    <td width="${leftColWidth}" valign="middle" align="left" style="width:${leftColWidth}px;padding:12px 16px 12px 4px;vertical-align:middle;text-align:left;">
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+    <td style="padding:${BOX_PAD_PX}px;background-color:${BOX_BG};border-radius:${BOX_RADIUS_PX}px;">
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${innerWidth}" style="border-collapse:collapse;background-color:${BOX_BG};width:${innerWidth}px;max-width:${innerWidth}px;">
         <tr>
-          <td valign="top" align="left" style="vertical-align:top;text-align:left;">${photoBlock}</td>
-        </tr>
-        <tr>
-          <td valign="top" align="center" style="vertical-align:top;text-align:center;padding-top:${PHOTO_SOCIAL_GAP_PX}px;">
-            ${renderSocialUnderPhoto(settings)}
+          <td width="${leftColWidth}" valign="middle" align="left" style="width:${leftColWidth}px;padding:4px 16px 4px 4px;vertical-align:middle;text-align:left;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td valign="top" align="left" style="vertical-align:top;text-align:left;">${photoBlock}</td>
+              </tr>
+              <tr>
+                <td valign="top" align="center" style="vertical-align:top;text-align:center;padding-top:${PHOTO_SOCIAL_GAP_PX}px;">
+                  ${renderSocialUnderPhoto(settings)}
+                </td>
+              </tr>
+            </table>
           </td>
+          <td width="${detailsWidth}" valign="middle" style="width:${detailsWidth}px;vertical-align:middle;padding:4px 0;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${detailsWidth}" style="width:${detailsWidth}px;">
+              <tr>
+                <td align="left" style="text-align:left;">
+                  <div style="font-family:${FONT};font-size:18px;line-height:22px;font-weight:700;color:${NAVY};letter-spacing:0.08em;text-transform:uppercase;">${escapeHtml(name)}</div>
+                  ${roleLine ? `<div style="font-family:${FONT};font-size:12px;line-height:16px;color:${GRAY};white-space:nowrap;">${roleLine}</div>` : ''}
+                </td>
+              </tr>
+              <tr>
+                <td align="left" style="text-align:left;padding:3px 0 10px 0;">${goldAccent}</td>
+              </tr>
+              <tr>
+                <td align="left" style="text-align:left;">${renderContactGrid(contactItems)}</td>
+              </tr>
+            </table>
+          </td>
+          ${ruleCols}
+          ${brandingCol}
         </tr>
+        ${addressRow}
+        ${disclaimerRow}
       </table>
     </td>
-    <td width="${detailsWidth}" valign="top" style="width:${detailsWidth}px;vertical-align:top;padding:12px 0;">
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${detailsWidth}" style="width:${detailsWidth}px;">
-        <tr>
-          <td align="left" style="text-align:left;">
-            <div style="font-family:${FONT};font-size:18px;line-height:22px;font-weight:700;color:${NAVY};letter-spacing:0.08em;text-transform:uppercase;">${escapeHtml(name)}</div>
-            ${roleLine ? `<div style="font-family:${FONT};font-size:12px;line-height:16px;color:${GRAY};white-space:nowrap;">${roleLine}</div>` : ''}
-          </td>
-        </tr>
-        <tr>
-          <td align="left" style="text-align:left;padding:3px 0 10px 0;">${goldAccent}</td>
-        </tr>
-        <tr>
-          <td align="left" style="text-align:left;">${renderContactGrid(contactItems)}</td>
-        </tr>
-      </table>
-    </td>
-    ${ruleCols}
-    ${brandingCol}
   </tr>
-  ${disclaimerRow}
 </table>`;
 }
 
@@ -471,10 +458,10 @@ async function buildOfficeIntakeSignature() {
     return cachedSignature;
   }
   const rendered = buildSignatureHtml(source);
-  const inlined = await inlineSignatureImages(rendered);
+  const prepared = rewriteSignatureImageUrls(rendered);
   cachedSignature = {
-    html: `<div><br></div><div data-email-signature="1">${inlined.html}</div>`,
-    attachments: inlined.attachments,
+    html: `<div><br></div><div data-email-signature="1">${prepared.html}</div>`,
+    attachments: prepared.attachments,
     fromName: String(source.settings.company_name || 'Decker Pex & Co. Law Offices').trim(),
   };
   cachedAt = Date.now();
@@ -483,4 +470,6 @@ async function buildOfficeIntakeSignature() {
 
 module.exports = {
   buildOfficeIntakeSignature,
+  publicSignatureAssetUrl,
+  rewriteSignatureImageUrls,
 };
