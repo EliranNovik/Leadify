@@ -17,6 +17,9 @@ const {
   categoryConfirmedForReferral,
   pickPartnerReferralTemplate,
   officeDeclineReply,
+  partnerReferralExplanationReply,
+  ensurePartnerReferralExplanation,
+  partnerReferralExplanationAlreadySent,
 } = require('./whatsappIntakePartnerReferral');
 const {
   inboundWhatsAppMessageId,
@@ -40,6 +43,39 @@ const {
   extractDocxText,
 } = require('./whatsappIntakeMedia');
 const { conversationLanguage } = require('./whatsappIntakeFormat');
+const {
+  handoverAlreadySaid,
+  categoryLooksEligible,
+  factsLookFarFetched,
+  shouldCreateIntakeLead,
+  shouldOfferIntakeMeeting,
+  parseMeetingRequest,
+  clientAskedForMeeting,
+  clientAskedMeetingCost,
+  ensureMeetingCostAnswer,
+  meetingCostReply,
+  stripTimezoneAsk,
+  ensureMeetingCountryQuestion,
+  meetingCountryQuestion,
+  meetingPlaceQuestion,
+  meetingCityQuestion,
+  ensureMeetingCityQuestion,
+  meetingBookedReply,
+  parseMeetingLocationChoice,
+  meetingLocationQuestion,
+} = require('./whatsappIntakeActions');
+const { countryIsoFromAlias, extractCountryHint } = require('./whatsappIntakeCountry');
+const {
+  countryHasMultipleTimezones,
+  findPlaceInText,
+  resolveClientPlace,
+} = require('./whatsappIntakePlace');
+const { formatWhatsAppIntakeCaseFacts } = require('./whatsappIntakeCaseFacts');
+const { languageFields, intakeLeadDisplayName } = require('../services/whatsappIntakeLeadService');
+const {
+  bookingConfirmationLanguage,
+  pickBookingWhatsAppTemplate,
+} = require('./bookingConfirmationLanguage');
 
 describe('whatsapp intake lifecycle', () => {
   it('permits only the actions defined for each state', () => {
@@ -134,6 +170,17 @@ describe('whatsapp intake test mode', () => {
       leadStage: 80,
     });
     assert.equal(other.eligible, false);
+
+    const ownLead = evaluateIntakeEligibility({
+      phone: '0509999999',
+      message: { direction: 'in', business_phone_number_id: null },
+      session: { lifecycle: 'ready_for_review', intake_created_lead_id: 'lead-1' },
+      config,
+      linkedToExistingCase: true,
+      linkedLeadId: 'lead-1',
+      leadStage: 10,
+    });
+    assert.equal(ownLead.eligible, true);
   });
 
   it('restores normal list filtering when test mode is off', () => {
@@ -211,11 +258,12 @@ describe('whatsapp intake send and takeover guards', () => {
     ];
     assert.equal(intakeQuestionState(handedOver).phase, 'answering');
     const formatted = formatIntakeWhatsAppReply(
-      'Our office hours are Sunday to Thursday.\n\nWould you like me to ask anything else?',
+      'Our office hours are Sunday to Thursday.\n\nWould you like to book a meeting?\n\nWhich other documents do you have?',
       { alreadyIntroduced: true, phase: 'answering', language: 'en' },
     );
     assert.match(formatted, /Sunday to Thursday/);
-    assert.equal(/\?/.test(formatted), false);
+    assert.match(formatted, /book a meeting/);
+    assert.equal(/other documents/i.test(formatted), false);
     assert.equal(/move this inquiry/i.test(formatted), false);
   });
 
@@ -295,6 +343,222 @@ describe('whatsapp intake partner referral', () => {
     }), null);
     assert.match(officeDeclineReply('he'), /עורך דין/);
     assert.match(officeDeclineReply('en'), /need a lawyer/);
+  });
+
+  it('explains the office referral before the template step', () => {
+    assert.match(partnerReferralExplanationReply('en'), /does not handle this type of case/);
+    assert.match(partnerReferralExplanationReply('en'), /colleagues/);
+    assert.match(partnerReferralExplanationReply('he'), /עמיתים/);
+    assert.equal(
+      ensurePartnerReferralExplanation('Our office does not handle this type of case, but we can refer you to our colleagues.', 'en'),
+      'Our office does not handle this type of case, but we can refer you to our colleagues.',
+    );
+    assert.equal(
+      ensurePartnerReferralExplanation('Please share your full name.', 'en'),
+      partnerReferralExplanationReply('en'),
+    );
+    assert.equal(partnerReferralExplanationAlreadySent([
+      { direction: 'in', message: 'I need this service' },
+      { direction: 'out', message: partnerReferralExplanationReply('en'), message_type: 'text' },
+    ]), true);
+    assert.equal(partnerReferralExplanationAlreadySent([
+      { direction: 'in', message: 'I need this service' },
+      { direction: 'out', message: partnerReferralExplanationReply('en'), message_type: 'text' },
+      { direction: 'out', message: 'Partner template', message_type: 'template' },
+    ]), false);
+  });
+
+  it('opens a lead and offers a meeting only after handover when the category looks eligible', () => {
+    const session = {
+      lifecycle: 'ready_for_review',
+      classification_status: 'matched',
+      category_id: 12,
+      confidence: 0.9,
+      inquiry_summary: 'Client needs help with a real immigration file.',
+      client_name: 'Dana',
+      confirmed_facts: [{ text: 'The process has not started.' }],
+    };
+    const output = {
+      reply: 'I will now move this inquiry to our legal team.',
+      intakeStatus: 'ready_for_review',
+      classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+      eligibilityPlausible: true,
+    };
+    assert.equal(handoverAlreadySaid(session, output), true);
+    assert.equal(categoryLooksEligible({ session, output, categoryConfig: [] }), true);
+    assert.equal(shouldCreateIntakeLead({ session, output, categoryConfig: [], handedOver: true }), true);
+    assert.equal(shouldOfferIntakeMeeting({ session, output, categoryConfig: [], handedOver: true }), true);
+    assert.equal(shouldCreateIntakeLead({
+      session,
+      output: { ...output, eligibilityPlausible: false },
+      categoryConfig: [],
+      handedOver: true,
+    }), false);
+    assert.equal(categoryLooksEligible({
+      session,
+      output: { ...output, eligibilityPlausible: null },
+      categoryConfig: [],
+    }), false);
+    assert.equal(factsLookFarFetched({
+      session: {
+        inquiry_summary: 'Client wants to make Aliyah from India and live in Israel forever.',
+        confirmed_facts: [
+          { text: 'The client just wants to live in Israel.' },
+          { text: 'The client has no Israeli family members.' },
+        ],
+      },
+      output: { eligibilityPlausible: true, intake: { summary: 'Wants to move to Israel permanently.' } },
+      messages: [
+        { direction: 'in', text: 'hi I want to make Aliyah from India' },
+        { direction: 'in', text: 'just want to live in Israel' },
+        { direction: 'in', text: 'for ever' },
+        { direction: 'in', text: 'no' },
+      ],
+      categoryName: 'Aliyah',
+    }), true);
+    assert.equal(categoryLooksEligible({
+      session: { classification_status: 'matched', category_id: 12, confidence: 0.9 },
+      output: {
+        classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+        eligibilityPlausible: true,
+        intake: { summary: 'Wants to live in Israel forever.' },
+      },
+      categoryConfig: [],
+      categoryName: 'Aliyah',
+      messages: [{ direction: 'in', text: 'just want to live in Israel' }],
+    }), false);
+    assert.equal(shouldCreateIntakeLead({
+      session: { ...session, lifecycle: 'collecting' },
+      output: { ...output, intakeStatus: 'collecting' },
+      categoryConfig: [],
+      handedOver: false,
+    }), false);
+    assert.deepEqual(parseMeetingRequest({
+      meeting: { requested: true, confirmed: true, date: '2026-12-28', time: '10:00' },
+    }, 'Yes, please book it'), {
+      requested: true,
+      confirmed: true,
+      date: '2026-12-28',
+      time: '10:00',
+      timezone: null,
+      country: null,
+      city: null,
+      location: null,
+    });
+    assert.equal(
+      stripTimezoneAsk('What date and time would work best for your meeting? Please include your time zone.'),
+      'What date and time would work best for your meeting?',
+    );
+    assert.equal(
+      ensureMeetingCountryQuestion('What date and time would work best for your meeting? Please include your time zone.', 'en'),
+      meetingPlaceQuestion('en'),
+    );
+    assert.match(meetingPlaceQuestion('en'), /city and country/);
+    assert.match(meetingCityQuestion('en', 'US'), /city or state/);
+    assert.match(meetingCityQuestion('en', 'RU'), /city/);
+    assert.equal(
+      ensureMeetingCityQuestion('What date and time would work best for the meeting?', 'en', 'US'),
+      meetingCityQuestion('en', 'US'),
+    );
+    assert.equal(countryHasMultipleTimezones('US'), true);
+    assert.equal(countryHasMultipleTimezones('RU'), true);
+    assert.equal(countryHasMultipleTimezones('IL'), false);
+    assert.equal(findPlaceInText('I live in New York')?.timezone, 'America/New_York');
+    assert.equal(findPlaceInText('California')?.timezone, 'America/Los_Angeles');
+    assert.equal(findPlaceInText('Moscow')?.timezone, 'Europe/Moscow');
+    assert.equal(findPlaceInText('Vladivostok')?.timezone, 'Asia/Vladivostok');
+    assert.equal(findPlaceInText('מוסקבה')?.timezone, 'Europe/Moscow');
+    assert.equal(countryIsoFromAlias('Israel'), 'IL');
+    assert.equal(countryIsoFromAlias('ישראל'), 'IL');
+    assert.equal(extractCountryHint('I am from Canada'), 'Canada');
+    assert.equal(parseMeetingLocationChoice('Ramat Gan please'), 'Ramat Gan Office');
+    assert.equal(parseMeetingLocationChoice('Teams'), 'Teams');
+    assert.match(meetingLocationQuestion('en'), /Ramat Gan/);
+    assert.match(meetingLocationQuestion('en'), /Teams/);
+    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Date:\* Thursday, 24 December 2026/);
+    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /\*Time:\* 11:00/);
+    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /Microsoft Teams/);
+    assert.match(meetingBookedReply('en', { date: '2026-12-24', time: '11:00', location: 'Ramat Gan Office' }), /Ramat Gan office/);
+    assert.match(meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /הפגישה נקבעה/);
+    assert.match(meetingBookedReply('he', { date: '2026-12-24', time: '11:00', location: 'Teams' }), /Microsoft Teams/);
+    assert.equal(intakeLeadDisplayName('Dana', true), 'Dana (test)');
+    assert.equal(intakeLeadDisplayName('Dana (test)', true), 'Dana (test)');
+    assert.equal(intakeLeadDisplayName('Dana', false), 'Dana');
+    assert.deepEqual(languageFields({ language: 'he' }, []), { language: 'HE', language_id: 2 });
+    assert.deepEqual(languageFields({ language: 'en' }, []), { language: 'English', language_id: 1 });
+    assert.deepEqual(languageFields({ language: 'ru' }, []), { language: 'English', language_id: 1 });
+    assert.equal(bookingConfirmationLanguage({ language_id: 2 }), 'he');
+    assert.equal(bookingConfirmationLanguage({ language: 'Hebrew' }), 'he');
+    assert.equal(bookingConfirmationLanguage({ language_id: 1 }), 'en');
+    assert.equal(bookingConfirmationLanguage({ language: 'Russian', language_id: 4 }), 'en');
+    assert.equal(pickBookingWhatsAppTemplate([
+      { name: 'reminder_of_a_meeting', language: 'en' },
+      { name: 'reminder_of_a_meeting', language: 'he' },
+    ], 'he')?.language, 'he');
+    assert.equal(pickBookingWhatsAppTemplate([
+      { name: 'reminder_of_a_meeting', language: 'he' },
+      { name: 'reminder_of_a_meeting', language: 'en_US' },
+    ], 'en')?.language, 'en_US');
+    assert.match(formatWhatsAppIntakeCaseFacts(session), /Confirmed facts/);
+  });
+
+  it('asks for a city when the country has more than one time zone', async () => {
+    const usa = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'USA',
+      messages: [{ direction: 'in', message: 'USA' }],
+    });
+    assert.equal(usa?.iso, 'US');
+    assert.equal(usa?.needsCity, true);
+    assert.equal(usa?.timezone, null);
+
+    const russia = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'Russia',
+      messages: [{ direction: 'in', message: 'Russia' }],
+    });
+    assert.equal(russia?.iso, 'RU');
+    assert.equal(russia?.needsCity, true);
+    assert.equal(russia?.timezone, null);
+
+    const newYork = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'New York',
+      messages: [{ direction: 'in', message: 'New York' }],
+    });
+    assert.equal(newYork?.iso, 'US');
+    assert.equal(newYork?.timezone, 'America/New_York');
+    assert.equal(newYork?.needsCity, false);
+
+    const israel = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'Israel',
+      messages: [{ direction: 'in', message: 'Israel' }],
+    });
+    assert.equal(israel?.iso, 'IL');
+    assert.equal(israel?.timezone, 'Asia/Jerusalem');
+    assert.equal(israel?.needsCity, false);
+  });
+
+  it('answers that a meeting is mostly free and that the office will confirm beforehand', () => {
+    assert.equal(clientAskedMeetingCost('Is the meeting free or paid?'), true);
+    assert.equal(clientAskedMeetingCost('האם הפגישה בחינם או בתשלום?'), true);
+    assert.equal(clientAskedForMeeting('Is the meeting free or paid?'), false);
+    assert.equal(clientAskedForMeeting('I would like to book a meeting'), true);
+    assert.equal(clientAskedMeetingCost('Is it free?', { meeting_offer_asked_at: '2026-12-23T09:00:00.000Z' }), true);
+    assert.match(meetingCostReply('en'), /mostly free/);
+    assert.match(meetingCostReply('en'), /before the meeting/);
+    assert.match(meetingCostReply('he'), /לרוב ללא עלות/);
+    assert.match(meetingCostReply('he'), /לפני הפגישה/);
+    assert.equal(
+      ensureMeetingCostAnswer('Thank you.', 'en'),
+      `Thank you.\n\n${meetingCostReply('en')}`,
+    );
+    assert.equal(ensureMeetingCostAnswer(meetingCostReply('en'), 'en'), meetingCostReply('en'));
   });
 
   it('picks the client language and falls back to English', () => {

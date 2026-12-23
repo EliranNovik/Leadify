@@ -1100,15 +1100,16 @@ async function buildBookingEmailTemplateVars({
   };
 }
 
-async function resolveLanguageIsHebrew(languageId) {
+async function resolveLanguageIsHebrew(languageId, languageName) {
+  const { bookingConfirmationLanguage } = require('../lib/bookingConfirmationLanguage');
+  if (bookingConfirmationLanguage({ language_id: languageId, language: languageName }) === 'he') return true;
   if (!languageId) return false;
   const { data } = await supabase
     .from('misc_language')
     .select('name')
     .eq('id', languageId)
     .maybeSingle();
-  const name = String(data?.name || '').toLowerCase();
-  return name.includes('hebrew') || name.includes('עברית') || name === 'he';
+  return bookingConfirmationLanguage({ language_id: languageId, language: data?.name }) === 'he';
 }
 
 async function sendBookingNotifications({
@@ -1127,7 +1128,7 @@ async function sendBookingNotifications({
   const mailboxUserId = graphAuth?.userId || null;
   const locationName = meeting.meeting_location || settings.meeting_location || 'Office';
   const invitationType = inferInvitationType(locationName);
-  const isHebrew = await resolveLanguageIsHebrew(lead.language_id);
+  const isHebrew = await resolveLanguageIsHebrew(lead.language_id, lead.language);
   const templateId = INVITATION_TEMPLATE_IDS[invitationType][isHebrew ? 'he' : 'en'];
 
   const [year, month, day] = meeting.meeting_date.split('-');
@@ -1278,10 +1279,8 @@ async function sendBookingNotifications({
       if (templateError) throw templateError;
 
       const lang = isHebrew ? 'he' : 'en';
-      const template =
-        templates?.find((t) => t.name === 'reminder_of_a_meeting' && String(t.language).startsWith(lang)) ||
-        templates?.find((t) => String(t.language).startsWith(lang)) ||
-        templates?.[0];
+      const { pickBookingWhatsAppTemplate } = require('../lib/bookingConfirmationLanguage');
+      const template = pickBookingWhatsAppTemplate(templates, lang);
 
       if (!template) throw new Error(`WhatsApp template not found for language ${lang}`);
 
@@ -1478,7 +1477,7 @@ async function bookMeeting(token, payload) {
   try {
     const notifyWarnings = await sendBookingNotifications({
       settings,
-      lead: { ...config.lead, is_legacy: isLegacy, language_id: config.lead?.language_id },
+      lead: { ...config.lead, is_legacy: isLegacy, language_id: config.lead?.language_id, language: config.lead?.language },
       contact,
       meeting: inserted,
       teamsUrl: teamsMeetingUrl,
@@ -1627,10 +1626,11 @@ async function loadPartnerBookingSettings(leadInfo) {
   } else {
     const { data: leadData } = await supabase
       .from('leads')
-      .select('category_id, language_id')
+      .select('category_id, language_id, language')
       .eq('id', newLeadId)
       .maybeSingle();
     merged.language_id = leadData?.language_id ?? null;
+    merged.language = leadData?.language ?? null;
     if (leadData?.category_id) {
       const { data: cat } = await supabase
         .from('misc_category')
@@ -2219,6 +2219,7 @@ async function createPartnerMeeting(payload) {
           display_name: displayName,
           is_legacy: isLegacy,
           language_id: settings.language_id,
+          language: settings.language,
         },
         contact,
         meeting: inserted,
@@ -2273,6 +2274,225 @@ async function createPartnerMeeting(payload) {
     },
     warnings: notificationWarnings.length > 0 ? notificationWarnings : undefined,
     crm_outbound_notifications: shouldSendCrmOutbound,
+  };
+}
+
+/**
+ * Book an office meeting for a lead the intake assistant already created.
+ * Reuses the same availability, calendar, meeting row, stage, and notification path as partner booking.
+ */
+async function getOfficeAvailableSlots(leadRef, dateStr, clientTimezone) {
+  const leadInfo = await resolveLeadByRef(leadRef);
+  const { settings } = await loadPartnerBookingSettings(leadInfo);
+  const businessTz = settings.timezone || BUSINESS_TZ;
+  const clientTz = isValidIanaTimezone(clientTimezone) ? clientTimezone : businessTz;
+
+  if (!dateStr) {
+    return { slots: [], timezone: clientTz, business_timezone: BUSINESS_TZ };
+  }
+
+  if (clientTz === BUSINESS_TZ || clientTz === businessTz) {
+    const jerusalemSlots = await generateJerusalemSlotsForDate(settings, dateStr);
+    return {
+      slots: jerusalemSlots.map((slot) => slot.time),
+      timezone: BUSINESS_TZ,
+      business_timezone: BUSINESS_TZ,
+    };
+  }
+
+  const jerusalemDates = [
+    addDaysToDateKey(dateStr, -1),
+    dateStr,
+    addDaysToDateKey(dateStr, 1),
+  ];
+  const clientSlotSet = new Set();
+  for (const jerusalemDate of jerusalemDates) {
+    const jerusalemSlots = await generateJerusalemSlotsForDate(settings, jerusalemDate);
+    for (const slot of jerusalemSlots) {
+      const local = jerusalemToClientLocal(slot.date, slot.time, clientTz);
+      if (!local || local.date !== dateStr) continue;
+      clientSlotSet.add(local.time);
+    }
+  }
+  return {
+    slots: Array.from(clientSlotSet).sort(),
+    timezone: clientTz,
+    business_timezone: BUSINESS_TZ,
+  };
+}
+
+async function createOfficeMeeting(payload) {
+  const {
+    lead_ref: leadRef,
+    lead_number: leadNumber,
+    date,
+    time,
+    country,
+    client_timezone: clientTimezoneRaw,
+    meeting_location: meetingLocationRaw,
+    notes,
+  } = payload;
+
+  const resolvedLeadRef = String(leadRef || leadNumber || '').trim();
+  if (!resolvedLeadRef) throw new Error('lead_ref (or lead_number) is required');
+  if (!date || !time) throw new Error('date and time are required');
+
+  const leadInfo = await resolveLeadByRef(resolvedLeadRef);
+  const schedulerEmployee = await resolvePartnerSchedulerEmployee();
+  const { settings, isLegacy, newLeadId, legacyLeadId } = await loadPartnerBookingSettings(leadInfo);
+
+  let clientTimezone = isValidIanaTimezone(clientTimezoneRaw) ? clientTimezoneRaw : null;
+  if (!clientTimezone && country) {
+    clientTimezone = await lookupTimezoneFromCountry(country);
+  }
+  if (!clientTimezone) {
+    throw new Error('Client country is required before booking a meeting');
+  }
+
+  let jerusalemDate = date;
+  let jerusalemTime = normalizeTime(time);
+  if (!jerusalemTime) throw new Error('Invalid time format — use HH:MM (24-hour)');
+
+  if (clientTimezone !== BUSINESS_TZ) {
+    const converted = clientLocalToJerusalem(date, time, clientTimezone);
+    if (!converted) throw new Error('Invalid date or time for the provided timezone');
+    jerusalemDate = converted.date;
+    jerusalemTime = converted.time;
+  }
+
+  const busyRanges = await fetchBusyRanges(settings, jerusalemDate);
+  await assertCategoryHourlyCapacity(settings, jerusalemDate, jerusalemTime);
+  const unavailableReason = bookingTimeUnavailableReason(
+    settings,
+    jerusalemDate,
+    jerusalemTime,
+    busyRanges,
+    { graceMinutes: MIN_NOTICE_BOOKING_GRACE_MINUTES },
+  );
+  if (unavailableReason) throw new Error(unavailableReason);
+
+  const contacts = await fetchLeadContactsForPartner(isLegacy, newLeadId, legacyLeadId);
+  const contact = resolvePartnerContact(contacts, {});
+  const locationName = meetingLocationRaw
+    ? resolveClientBookingLocation(meetingLocationRaw)
+    : resolveClientBookingLocation(settings.meeting_location || 'Teams');
+
+  const leadNumberDisplay = leadInfo.lead_number || resolvedLeadRef;
+  const displayName = leadInfo.display_name || contact.name || 'Client';
+  const category = settings.category || 'Meeting';
+  const meetingBrief = notes ? String(notes).trim() : 'Scheduled via WhatsApp intake';
+
+  let teamsMeetingUrl = '';
+  let calendarEventId = null;
+  const notificationWarnings = [];
+  let graphAuth;
+  try {
+    graphAuth = await getGraphAccessToken(settings.host_employee_id);
+  } catch (authErr) {
+    notificationWarnings.push(`Microsoft Graph: ${authErr.message}`);
+    graphAuth = { accessToken: null, userId: null, authMode: null };
+  }
+
+  const graphToken = graphAuth.accessToken;
+  const meetingSubject = `[#${leadNumberDisplay}] ${displayName} - ${category} - Meeting (Intake booked)`;
+  const startIso = `${jerusalemDate}T${jerusalemTime}:00`;
+  const durationMinutes = settings.duration_minutes || 30;
+  const endTime = minutesToTime(parseTimeToMinutes(jerusalemTime) + durationMinutes);
+  const calendarType = settings.calendar_type === 'active_client' ? 'active_client' : 'potential_client';
+
+  try {
+    if (!graphToken) {
+      throw new Error('No connected mailbox for calendar sync. Set BOOKING_MAILBOX_USER_ID or connect the meeting manager mailbox.');
+    }
+    const calendarResult = await createSharedCalendarEvent(graphToken, {
+      calendarType,
+      subject: meetingSubject,
+      startDateTime: startIso,
+      endDateTime: `${jerusalemDate}T${endTime}:00`,
+      location: locationName,
+      description: `<p>${meetingBrief}</p><p>Booked via WhatsApp intake</p>`,
+      timeZone: settings.timezone,
+      isTeams: isTeamsLocation(locationName),
+      sendCalendarInvite: false,
+    });
+    calendarEventId = calendarResult.id;
+    teamsMeetingUrl = isTeamsLocation(locationName) ? calendarResult.joinUrl || '' : '';
+  } catch (err) {
+    notificationWarnings.push(`Teams calendar: ${err.message}`);
+  }
+
+  const meetingRow = {
+    meeting_date: jerusalemDate,
+    meeting_time: `${jerusalemTime}:00`,
+    meeting_location: locationName,
+    meeting_manager: settings.meeting_manager || '',
+    meeting_subject: meetingSubject,
+    meeting_brief: meetingBrief,
+    teams_meeting_url: teamsMeetingUrl,
+    helper: '---',
+    expert: '---',
+    scheduler: 'WhatsApp intake',
+    calendar_type: calendarType,
+    status: 'scheduled',
+    client_booking_timezone: clientTimezone,
+  };
+  if (isLegacy) meetingRow.legacy_lead_id = Number(legacyLeadId);
+  else meetingRow.client_id = newLeadId;
+
+  const { data: inserted, error: insertError } = await supabase
+    .from('meetings')
+    .insert([meetingRow])
+    .select('*')
+    .single();
+  if (insertError) throw insertError;
+
+  try {
+    const currentStage = await readLeadStage(leadInfo);
+    const stageId = stageForPartnerBooking(currentStage);
+    if (stageId != null && currentStage !== stageId) {
+      await writePartnerLeadStage(leadInfo, schedulerEmployee, {
+        stageId,
+        assignScheduler: false,
+      });
+    }
+  } catch (stageErr) {
+    notificationWarnings.push(`Lead stage: ${stageErr.message}`);
+  }
+
+  try {
+    const notifyWarnings = await sendBookingNotifications({
+      settings,
+      lead: {
+        lead_number: leadNumberDisplay,
+        display_name: displayName,
+        is_legacy: isLegacy,
+        language_id: settings.language_id,
+        language: settings.language,
+      },
+      contact,
+      meeting: inserted,
+      teamsUrl: teamsMeetingUrl,
+      graphAuth,
+      durationMinutes,
+      calendarEventId,
+      calendarType,
+    });
+    notificationWarnings.push(...notifyWarnings);
+  } catch (notifyErr) {
+    notificationWarnings.push(notifyErr.message);
+  }
+
+  return {
+    ok: true,
+    meeting: {
+      id: inserted.id,
+      date: inserted.meeting_date,
+      time: inserted.meeting_time,
+      location: inserted.meeting_location,
+      teams_meeting_url: teamsMeetingUrl,
+      subject: inserted.meeting_subject,
+    },
+    warnings: notificationWarnings.length > 0 ? notificationWarnings : undefined,
   };
 }
 
@@ -2332,6 +2552,8 @@ module.exports = {
   getScheduledMeetings,
   bookMeeting,
   createPartnerMeeting,
+  createOfficeMeeting,
+  getOfficeAvailableSlots,
   setPartnerLeadStage,
   PARTNER_STAGES,
   createCrmCalendarEvent,

@@ -46,7 +46,10 @@ async function authorizeAutomatedSend({ config, conversation, session, phone, ge
   }
   if (!isAuthorizedTestPhone(phone, config)) {
     const crmLink = await resolveIntakeCrmLink(phone);
-    if (crmLink.linked) {
+    const ownsLead = session?.intake_created_lead_id
+      && crmLink.leadId
+      && String(session.intake_created_lead_id) === String(crmLink.leadId);
+    if (crmLink.linked && !ownsLead) {
       return { ok: false, error: 'Existing CRM case' };
     }
   }
@@ -90,15 +93,15 @@ async function showIntakeTyping(messageId) {
   }
 }
 
-async function sendIntakeText({ conversation, session, suggestion, phone, reply, sendKind, config }) {
+async function sendIntakeText({ conversation, session, suggestion, phone, reply, sendKind, config, preserveReply = false }) {
   const priorMessages = await store.loadConversationMessages(phone);
   const currentMessages = selectCurrentIntakeMessages(priorMessages, session);
   const questionState = intakeQuestionState(currentMessages, session);
   reply = formatIntakeWhatsAppReply(reply, {
     alreadyIntroduced: conversationAlreadyIntroduced(priorMessages),
     alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(priorMessages),
-    phase: questionState.phase,
-    remainingQuestions: questionState.remainingQuestions,
+    phase: preserveReply ? 'collecting' : questionState.phase,
+    remainingQuestions: preserveReply ? 2 : questionState.remainingQuestions,
     language: questionState.language,
   });
   const owner = `intake-${sendKind}-${session.id}`;
@@ -179,9 +182,9 @@ async function sendIntakeText({ conversation, session, suggestion, phone, reply,
 
     if (deliveryState === 'sent') {
       await supabase.from('whatsapp_messages').insert({
-        lead_id: conversation.dataset === 'test' ? null : conversation.lead_id || null,
-        legacy_id: conversation.dataset === 'test' ? null : conversation.legacy_id || null,
-        contact_id: conversation.dataset === 'test' ? null : conversation.contact_id || null,
+        lead_id: session?.intake_created_lead_id || conversation.lead_id || null,
+        legacy_id: session?.intake_created_lead_id ? null : (conversation.legacy_id || null),
+        contact_id: session?.intake_created_lead_id ? null : (conversation.contact_id || null),
         phone_number: sendTo,
         sender_name: 'Intake Assistant',
         direction: 'out',
@@ -331,9 +334,9 @@ async function sendIntakeTemplate({ conversation, session, suggestion, phone, te
 
     if (deliveryState === 'sent') {
       await supabase.from('whatsapp_messages').insert({
-        lead_id: conversation.dataset === 'test' ? null : conversation.lead_id || null,
-        legacy_id: conversation.dataset === 'test' ? null : conversation.legacy_id || null,
-        contact_id: conversation.dataset === 'test' ? null : conversation.contact_id || null,
+        lead_id: session?.intake_created_lead_id || conversation.lead_id || null,
+        legacy_id: session?.intake_created_lead_id ? null : (conversation.legacy_id || null),
+        contact_id: session?.intake_created_lead_id ? null : (conversation.contact_id || null),
         phone_number: sendTo,
         sender_name: 'Intake Assistant',
         direction: 'out',

@@ -10,7 +10,10 @@ const {
   shouldDeclineOfficeCategory,
   pickPartnerReferralTemplate,
   officeDeclineReply,
+  ensurePartnerReferralExplanation,
 } = require('../lib/whatsappIntakePartnerReferral');
+const { runIntakeCrmActions } = require('../services/whatsappIntakeCrmActions');
+const { intakeMessageText } = require('../lib/whatsappIntakeMedia');
 const {
   authorizedTestPhones,
   datasetForPhone,
@@ -327,28 +330,67 @@ exports.approveSuggestion = async (req, res) => {
     const reply = edited || bundle.suggestion.reply_text;
     const sendKind = edited && edited !== bundle.suggestion.reply_text ? 'copilot_edit' : 'copilot_approve';
     const partnerTemplateId = Number(bundle.suggestion.structured_output?.partnerReferralTemplateId);
-    const sendPartnerTemplate = Number.isFinite(partnerTemplateId) && partnerTemplateId > 0 && sendKind === 'copilot_approve';
-    const result = sendPartnerTemplate
-      ? await sendIntakeTemplate({
+    const sendPartnerTemplate = Number.isFinite(partnerTemplateId) && partnerTemplateId > 0;
+    const textResult = await sendIntakeText({
+      conversation: bundle.conversation,
+      session: bundle.session,
+      suggestion: bundle.suggestion,
+      phone: bundle.conversation.canonical_phone,
+      reply,
+      sendKind,
+      config: { ...config, enabled: true },
+      preserveReply: sendPartnerTemplate,
+    });
+    if (!textResult.ok && !(sendPartnerTemplate && textResult.duplicate)) {
+      return res.status(400).json({ success: false, error: textResult.error, deliveryState: textResult.deliveryState });
+    }
+    let result = textResult;
+    if (sendPartnerTemplate) {
+      const sessionAfterExplanation = await store.getActiveSession(bundle.conversation.id) || bundle.session;
+      result = await sendIntakeTemplate({
         conversation: bundle.conversation,
-        session: bundle.session,
+        session: sessionAfterExplanation,
         suggestion: bundle.suggestion,
         phone: bundle.conversation.canonical_phone,
         templateId: partnerTemplateId,
         sendKind,
         config: { ...config, enabled: true },
-      })
-      : await sendIntakeText({
+      });
+      if (!result.ok) {
+        return res.status(400).json({ success: false, error: result.error, deliveryState: result.deliveryState });
+      }
+    } else {
+      const output = bundle.suggestion.structured_output || {};
+      const messages = await store.loadConversationMessages(bundle.conversation.canonical_phone);
+      const categoryConfig = await store.loadCategoryConfig();
+      const categories = await store.loadActiveCategories();
+      const categoryId = bundle.session.category_override_id || bundle.session.category_id;
+      const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+      const latestInbound = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
+      const crm = await runIntakeCrmActions({
         conversation: bundle.conversation,
         session: bundle.session,
-        suggestion: bundle.suggestion,
+        output: { ...output, reply },
         phone: bundle.conversation.canonical_phone,
-        reply,
-        sendKind,
-        config: { ...config, enabled: true },
+        messages,
+        inboundText: intakeMessageText(latestInbound) || latestInbound?.message || latestInbound?.text || '',
+        categoryConfig,
+        categoryName,
+        persist: true,
       });
-    if (!result.ok) {
-      return res.status(400).json({ success: false, error: result.error, deliveryState: result.deliveryState });
+      if (crm.meeting?.booked && crm.reply && crm.reply !== reply) {
+        const sessionAfterLead = await store.getActiveSession(bundle.conversation.id) || bundle.session;
+        await sendIntakeText({
+          conversation: bundle.conversation,
+          session: sessionAfterLead,
+          suggestion: bundle.suggestion,
+          phone: bundle.conversation.canonical_phone,
+          reply: crm.reply.replace(reply, '').trim() || crm.reply,
+          sendKind,
+          config: { ...config, enabled: true },
+          preserveReply: true,
+        });
+      }
     }
     await supabase
       .from('whatsapp_intake_suggestions')
@@ -367,6 +409,7 @@ function playgroundSession(raw) {
     classification_status: session.classification_status || 'identifying',
     category_id: session.category_id || null,
     category_override_id: session.category_override_id || null,
+    confidence: session.confidence || null,
     inquiry_summary: session.inquiry_summary || null,
     confirmed_facts: Array.isArray(session.confirmed_facts) ? session.confirmed_facts : [],
     missing_information: Array.isArray(session.missing_information) ? session.missing_information : [],
@@ -375,6 +418,13 @@ function playgroundSession(raw) {
     desired_outcome: session.desired_outcome || null,
     jurisdiction: session.jurisdiction || null,
     partner_referral_sent_at: session.partner_referral_sent_at || null,
+    intake_created_lead_id: session.intake_created_lead_id || null,
+    intake_meeting_id: session.intake_meeting_id || null,
+    meeting_offer_asked_at: session.meeting_offer_asked_at || null,
+    client_country: session.client_country || null,
+    client_city: session.client_city || null,
+    client_timezone: session.client_timezone || null,
+    meeting_location: session.meeting_location || null,
   };
 }
 
@@ -415,6 +465,7 @@ exports.playground = async (req, res) => {
       lifecycle: output.intakeStatus,
       classification_status: output.classification.status,
       category_id: categoryId,
+      confidence: output.classification.confidence,
       inquiry_summary: output.intake.summary || session.inquiry_summary,
       confirmed_facts: output.intake.confirmedFacts,
       missing_information: output.intake.missingInformation,
@@ -436,19 +487,44 @@ exports.playground = async (req, res) => {
     };
 
     let reply = output.reply;
+    let replies = [reply];
     if (shouldDeclineOfficeCategory(referralDecision)) {
       reply = reply && /lawyer|עורך דין|פנייה אחרת|another inquiry|other inquiry/i.test(reply)
         ? reply
         : officeDeclineReply(nextSession.language || output.intake.language);
+      replies = [reply];
     } else {
       const partnerReferral = shouldSendPartnerReferral(referralDecision);
       if (partnerReferral) {
+        reply = ensurePartnerReferralExplanation(reply, nextSession.language || output.intake.language);
         const templates = await loadActiveTemplates(partnerReferral.templateIds);
         const chosen = pickPartnerReferralTemplate(templates, nextSession.language || output.intake.language);
-        if (chosen?.content || chosen?.name) {
-          reply = chosen.content || chosen.name;
-          nextSession.partner_referral_sent_at = new Date().toISOString();
+        const templateText = chosen?.content || chosen?.name || '';
+        replies = templateText ? [reply, templateText] : [reply];
+        if (templateText) nextSession.partner_referral_sent_at = new Date().toISOString();
+      } else {
+        const inboundText = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
+        const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+        const crm = await runIntakeCrmActions({
+          conversation: { id: 'playground' },
+          session: nextSession,
+          output: { ...output, reply },
+          phone: 'playground',
+          messages,
+          inboundText: inboundText?.message || inboundText?.text || '',
+          categoryConfig,
+          categoryName,
+          persist: false,
+        });
+        if (crm.reply) {
+          reply = crm.reply;
+          if (crm.reply !== output.reply && crm.reply.startsWith(output.reply)) {
+            replies = [output.reply, crm.reply.slice(output.reply.length).trim()].filter(Boolean);
+          } else {
+            replies = [crm.reply];
+          }
         }
+        if (crm.session) Object.assign(nextSession, crm.session);
       }
     }
 
@@ -456,6 +532,7 @@ exports.playground = async (req, res) => {
       success: true,
       output: { ...output, reply },
       reply,
+      replies,
       session: nextSession,
       error: null,
       sentWhatsApp: false,

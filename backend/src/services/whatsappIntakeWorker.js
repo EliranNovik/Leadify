@@ -27,8 +27,12 @@ const {
   pickPartnerReferralTemplate,
   officeDeclineReply,
   isOfficeDeclinedCategory,
+  partnerReferralConfig,
+  ensurePartnerReferralExplanation,
+  partnerReferralExplanationAlreadySent,
 } = require('../lib/whatsappIntakePartnerReferral');
 const { notifyIntakeStaff } = require('./whatsappIntakeNotify');
+const { runIntakeCrmActions } = require('./whatsappIntakeCrmActions');
 
 function extractJson(text) {
   const raw = String(text || '').trim();
@@ -111,6 +115,13 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
       questionsAsked: questionState.questionsAsked,
       remainingQuestions: questionState.remainingQuestions,
       intakePhase: questionState.phase,
+      createdLeadId: session.intake_created_lead_id || null,
+      meetingId: session.intake_meeting_id || null,
+      meetingOfferAsked: Boolean(session.meeting_offer_asked_at),
+      clientCountry: session.client_country || null,
+      clientCity: session.client_city || null,
+      clientTimezone: session.client_timezone || null,
+      meetingLocation: session.meeting_location || null,
     })}`,
     alreadyIntroduced
       ? 'This phone number has already received the intake introduction. Do not greet again and do not introduce yourself.'
@@ -118,16 +129,24 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
     'The conversation history below is only the current intake exchange. Do not ask about earlier office contact unless the client mentions it.',
     'Client messages may include voice transcripts, image readings, and document text. Treat that material as the client message. Continue the conversation from what the media shows. Do not say you cannot open attachments. Do not give legal advice about a document. Reply in the client language, including a language detected from a voice message.',
     'Some categories are marked partnerReferral. Those services are not handled by this office. First confirm the client need matches that category. Do not invent partner names or send partner details yourself.',
-    'If partnerReferral is true and hasPartnerTemplates is true, the system sends the configured WhatsApp template after the category is confirmed.',
+    'If partnerReferral is true and hasPartnerTemplates is true, after the category is confirmed explain that this office does not handle this type of case and that we can refer the client to our colleagues. Do not invent partner names, phone numbers, or template text. The system sends the configured WhatsApp template only after that explanation.',
     'If partnerReferral is true and hasPartnerTemplates is false, this office no longer handles that category. After the category is confirmed, professionally tell the client that the office does not handle this matter, and ask whether they have any other inquiry for which they need a lawyer. Do not continue intake questions for the declined category.',
     isOfficeDeclinedCategory(categoryConfig, selectedCategoryId)
       ? 'The current category is no longer handled by this office and has no partner template. If the category is already confirmed, professionally say so and ask if the client has another legal inquiry.'
+      : '',
+    partnerReferralConfig(categoryConfig, selectedCategoryId)
+      ? 'The current category is referred to colleagues. If the category is already confirmed, explain that this office does not handle this type of case and that we can refer the client to our colleagues. Do not ask more intake questions for this category.'
       : '',
     questionState.phase === 'answering'
       ? 'Intake is already handed over. Answer the client question if they asked one. Do not ask a new intake question. Do not repeat that the inquiry was moved to the team. Stay available and professional.'
       : questionState.phase === 'handover'
         ? 'You have already asked enough intake questions. Do not ask another intake question. Say once that you are moving this inquiry to the team and that they will get back to the client. Add that you remain available if they have any questions.'
         : `You have asked ${questionState.questionsAsked} intake question(s). You may ask at most ${questionState.remainingQuestions} more, and only one question in this reply unless two are essential. Do not say yet that the inquiry is moving to the team.`,
+    'Set eligibilityPlausible true only when the facts can reasonably fit the matched category. A wish to live in Israel, without a qualifying basis such as Jewish ancestry, conversion, or an eligible family connection, is not enough for Aliyah or citizenship. If the story is far-fetched or does not make sense, set eligibilityPlausible false, do not offer a meeting, do not ask for a date and time, and do not expect a lead to be opened.',
+    'If the client asks whether a meeting is free or paid, say that the meeting is mostly free, and that the office will contact the client before the meeting and let them know. Do not quote a price.',
+    questionState.phase === 'answering' || questionState.phase === 'handover'
+      ? 'If eligibilityPlausible is true and no meeting is booked yet, you may ask once whether the client wants to book a meeting with the office in the meantime. If the client wants a meeting and eligibility is plausible, first ask which city and country they are currently in if that is not already known. Never ask for a time zone. If they give only a country with more than one time zone, such as the United States, Russia, Canada, or Australia, ask which city they are in. If the client is in Israel, ask whether they want the meeting at the office in Ramat Gan or on Teams. If the client is abroad, do not ask that and use Teams. After the city or a single-timezone country, and for Israel the location, are known, ask for a date and time. Put the country in meeting.country, the city in meeting.city, and Teams or Ramat Gan Office in meeting.location. If they confirm a date and time, put them in meeting.date (YYYY-MM-DD) and meeting.time (HH:MM) and set meeting.confirmed true.'
+      : 'Do not offer a meeting and do not create a lead before the legal-team handover.',
   ].filter(Boolean).join('\n\n');
 
   const response = await axios.post(
@@ -135,7 +154,7 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
     {
       model: config.model || 'gpt-6.2-sol',
       reasoning_effort: 'low',
-      max_completion_tokens: 800,
+      max_completion_tokens: 1100,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: system },
@@ -212,6 +231,7 @@ async function processInboundJob(job) {
     session,
     config,
     linkedToExistingCase: Boolean(crmLink.linked || job.payload?.linkedToExistingCase) && !isAuthorizedTestPhone(phone, config),
+    linkedLeadId: crmLink.leadId || null,
     leadStage: crmLink.leadStage ?? job.payload?.leadStage,
   });
 
@@ -232,6 +252,41 @@ async function processInboundJob(job) {
   }
 
   if (eligibility.automationPaused && mode === 'autopilot') {
+    await store.finishJob(job.id, 'succeeded');
+    return;
+  }
+
+  const earlyCategoryConfig = await store.loadCategoryConfig();
+  const earlyCategoryId = session.category_override_id || session.category_id;
+  const pendingPartnerReferral = shouldSendPartnerReferral({
+    session,
+    classification: {
+      status: session.classification_status,
+      categoryId: session.category_id,
+      confidence: session.confidence,
+    },
+    overrideId: session.category_override_id,
+    categoryId: earlyCategoryId,
+    categoryConfig: earlyCategoryConfig,
+  });
+  if (
+    mode === 'autopilot'
+    && pendingPartnerReferral
+    && partnerReferralExplanationAlreadySent(messages)
+    && canSendAutomatedReply(session.lifecycle)
+  ) {
+    const templates = await loadActiveTemplates(pendingPartnerReferral.templateIds);
+    const chosen = pickPartnerReferralTemplate(templates, session.language);
+    if (!chosen?.id) throw new Error('Partner referral template is missing');
+    const templateResult = await sendIntakeTemplate({
+      conversation,
+      session,
+      phone,
+      templateId: chosen.id,
+      sendKind: 'autopilot',
+      config,
+    });
+    if (!templateResult.ok) throw new Error(templateResult.error || 'Partner referral template failed');
     await store.finishJob(job.id, 'succeeded');
     return;
   }
@@ -326,13 +381,33 @@ async function processInboundJob(job) {
         ? output.reply
         : officeDeclineReply(updated.language || output.intake.language);
     }
-    let partnerPreview = null;
     let partnerTemplateId = null;
     if (partnerReferral) {
+      output.reply = ensurePartnerReferralExplanation(
+        output.reply,
+        updated.language || output.intake.language,
+      );
       const templates = await loadActiveTemplates(partnerReferral.templateIds);
       const chosen = pickPartnerReferralTemplate(templates, updated.language || output.intake.language);
       partnerTemplateId = chosen?.id || null;
-      partnerPreview = chosen?.content || chosen?.name || 'Partner referral template';
+    }
+
+    const inboundText = intakeMessageText(latestInbound) || latestInbound?.message || '';
+    const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+    if (!partnerReferral && !officeDeclined) {
+      const prepared = await runIntakeCrmActions({
+        conversation,
+        session: updated,
+        output,
+        phone,
+        messages,
+        inboundText,
+        categoryConfig,
+        categoryName,
+        persist: false,
+        prepareOnly: true,
+      });
+      if (prepared.reply) output.reply = prepared.reply;
     }
 
     if (canCreateCopilotSuggestion(updated.lifecycle) && (mode === 'copilot' || updated.lifecycle === 'paused')) {
@@ -341,7 +416,7 @@ async function processInboundJob(job) {
         conversation_id: conversation.id,
         dataset,
         generation: updated.generation,
-        reply_text: partnerPreview || output.reply,
+        reply_text: output.reply,
         structured_output: partnerTemplateId
           ? { ...output, partnerReferralTemplateId: partnerTemplateId }
           : output,
@@ -353,14 +428,26 @@ async function processInboundJob(job) {
     if (mode === 'autopilot' && canSendAutomatedReply(updated.lifecycle) && !eligibility.automationPaused) {
       await typing.stop();
       if (partnerReferral && partnerTemplateId) {
-        await sendIntakeTemplate({
+        const textResult = await sendIntakeText({
           conversation,
           session: updated,
+          phone,
+          reply: output.reply,
+          sendKind: 'autopilot',
+          config,
+          preserveReply: true,
+        });
+        if (!textResult.ok) throw new Error(textResult.error || 'Partner referral explanation failed');
+        const sessionAfterExplanation = await store.getActiveSession(conversation.id) || updated;
+        const templateResult = await sendIntakeTemplate({
+          conversation,
+          session: sessionAfterExplanation,
           phone,
           templateId: partnerTemplateId,
           sendKind: 'autopilot',
           config,
         });
+        if (!templateResult.ok) throw new Error(templateResult.error || 'Partner referral template failed');
       } else if (!partnerReferral || officeDeclined) {
         await sendIntakeText({
           conversation,
@@ -370,6 +457,46 @@ async function processInboundJob(job) {
           sendKind: 'autopilot',
           config,
         });
+      }
+
+      if (!partnerReferral && !officeDeclined) {
+        const crm = await runIntakeCrmActions({
+          conversation,
+          session: updated,
+          output,
+          phone,
+          messages,
+          inboundText,
+          categoryConfig,
+          categoryName,
+          persist: dataset === 'production' || isAuthorizedTestPhone(phone, config),
+        });
+        if (crm.session?.intake_created_lead_id) {
+          updated.intake_created_lead_id = crm.session.intake_created_lead_id;
+        }
+        if (crm.meeting?.booked && crm.reply && crm.reply !== output.reply) {
+          const sessionAfterLead = await store.getActiveSession(conversation.id) || updated;
+          await sendIntakeText({
+            conversation,
+            session: sessionAfterLead,
+            phone,
+            reply: crm.reply.replace(output.reply, '').trim() || crm.reply,
+            sendKind: 'autopilot',
+            config,
+            preserveReply: true,
+          });
+        } else if (crm.reply && crm.reply !== output.reply && /could not book/i.test(crm.reply)) {
+          const sessionAfterLead = await store.getActiveSession(conversation.id) || updated;
+          await sendIntakeText({
+            conversation,
+            session: sessionAfterLead,
+            phone,
+            reply: crm.reply.replace(output.reply, '').trim() || crm.reply,
+            sendKind: 'autopilot',
+            config,
+            preserveReply: true,
+          });
+        }
       }
     }
 

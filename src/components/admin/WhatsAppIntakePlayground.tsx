@@ -5,7 +5,7 @@ import { supabase } from '../../lib/supabase';
 import { buildApiUrl } from '../../lib/api';
 import {
   playgroundHasHebrew,
-  playgroundReplyText,
+  playgroundReplyTexts,
   splitWhatsAppFormattedText,
   type PlaygroundMessage,
   type PlaygroundSession,
@@ -93,8 +93,8 @@ const WhatsAppIntakePlayground: React.FC = () => {
         session,
       });
       if (json.sentWhatsApp) toast.error('Playground must never send WhatsApp');
-      const reply = playgroundReplyText(json);
-      if (!json.success || !reply) {
+      const replies = playgroundReplyTexts(json);
+      if (!json.success || !replies.length) {
         if (json.error) toast.error(json.error);
         setMessages((current) => [
           ...current,
@@ -111,13 +111,13 @@ const WhatsAppIntakePlayground: React.FC = () => {
       setSession(json.session || session);
       setMessages((current) => [
         ...current,
-        {
-          id: current.length + 1,
-          direction: 'out',
+        ...replies.map((reply, index) => ({
+          id: current.length + 1 + index,
+          direction: 'out' as const,
           message: reply,
           sender_name: 'Intake assistant',
           sent_at: new Date().toISOString(),
-        },
+        })),
       ]);
     } catch (error) {
       toast.error((error as Error).message);

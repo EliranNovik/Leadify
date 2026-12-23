@@ -47,3 +47,16 @@ export function playgroundReplyText(payload: {
   const nested = typeof payload?.output?.reply === 'string' ? payload.output.reply.trim() : '';
   return nested;
 }
+
+export function playgroundReplyTexts(payload: {
+  reply?: unknown;
+  replies?: unknown;
+  output?: { reply?: unknown } | null;
+} | null | undefined): string[] {
+  const listed = Array.isArray(payload?.replies)
+    ? payload.replies.map((row) => String(row || '').trim()).filter(Boolean)
+    : [];
+  if (listed.length) return listed;
+  const single = playgroundReplyText(payload);
+  return single ? [single] : [];
+}

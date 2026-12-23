@@ -112,6 +112,9 @@ function validateStructuredOutput(raw, {
       intakeStatus: phase === 'handover' || phase === 'answering' ? 'ready_for_review' : intakeStatus,
       requiresHuman: phase === 'handover' || phase === 'answering' ? true : Boolean(raw.requiresHuman ?? raw.requires_human),
       handoverReason: raw.handoverReason || raw.handover_reason || (phase === 'handover' || phase === 'answering' ? 'intake_question_limit' : null),
+      eligibilityPlausible: raw.eligibilityPlausible ?? raw.eligibility_plausible ?? null,
+      meeting: raw.meeting && typeof raw.meeting === 'object' ? raw.meeting : null,
+      clientEmail: raw.clientEmail || raw.client_email || raw.intake?.clientEmail || null,
     },
   };
 }

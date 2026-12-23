@@ -50,6 +50,44 @@ function officeDeclineReply(language) {
   return 'Thank you for reaching out. Our office no longer handles this matter. Do you have another inquiry for which you need a lawyer?';
 }
 
+function partnerReferralExplanationReply(language) {
+  if (normalizeTemplateLanguage(language) === 'he') {
+    return 'תודה על הפנייה. המשרד שלנו אינו מטפל בסוג התיק הזה, אך נוכל להפנות אתכם לעמיתים שלנו. מיד לאחר מכן אשלח את פרטי ההפניה.';
+  }
+  return 'Thank you for reaching out. Our office does not handle this type of case, but we can refer you to our colleagues. I will now send the referral details.';
+}
+
+function looksLikePartnerReferralExplanation(reply) {
+  const text = String(reply || '');
+  const declinesOffice = /(does not handle|do not handle|not handling|no longer handl|אינו מטפל|איננו מטפל|לא מטפל|איננו מטפלים)/i.test(text);
+  const offersReferral = /(refer|colleague|referral|עמית|להפנות|הפניה|הפנייה)/i.test(text);
+  return declinesOffice && offersReferral;
+}
+
+function ensurePartnerReferralExplanation(reply, language) {
+  return looksLikePartnerReferralExplanation(reply)
+    ? String(reply).trim()
+    : partnerReferralExplanationReply(language);
+}
+
+function partnerReferralExplanationAlreadySent(messages) {
+  const rows = Array.isArray(messages) ? messages : [];
+  let lastInboundIndex = -1;
+  for (let index = 0; index < rows.length; index += 1) {
+    if (String(rows[index]?.direction || '') === 'in') lastInboundIndex = index;
+  }
+  const afterInbound = rows.slice(lastInboundIndex + 1);
+  const sentTemplate = afterInbound.some((row) => (
+    String(row?.direction || '') === 'out' && String(row?.message_type || '') === 'template'
+  ));
+  if (sentTemplate) return false;
+  return afterInbound.some((row) => {
+    if (String(row?.direction || '') !== 'out') return false;
+    if (String(row?.message_type || '') === 'template') return false;
+    return looksLikePartnerReferralExplanation(row?.message || row?.text || '');
+  });
+}
+
 function pickPartnerReferralTemplate(templates, language) {
   const active = (templates || []).filter((row) => row && row.active !== false);
   if (!active.length) return null;
@@ -105,6 +143,10 @@ module.exports = {
   partnerReferralConfig,
   isOfficeDeclinedCategory,
   officeDeclineReply,
+  partnerReferralExplanationReply,
+  looksLikePartnerReferralExplanation,
+  ensurePartnerReferralExplanation,
+  partnerReferralExplanationAlreadySent,
   pickPartnerReferralTemplate,
   categoryConfirmedForReferral,
   shouldSendPartnerReferral,

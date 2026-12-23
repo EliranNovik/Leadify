@@ -20,12 +20,18 @@ function isInboundClientMessage(message) {
  * Standard intake eligibility. Test phone bypasses CRM-link and stage restrictions only.
  * Company line, inbound direction, opt-out, takeover, and terminal lifecycle still apply.
  */
+function intakeOwnsLinkedLead(session, linkedLeadId) {
+  const created = session?.intake_created_lead_id;
+  return Boolean(created && linkedLeadId && String(created) === String(linkedLeadId));
+}
+
 function evaluateIntakeEligibility({
   phone,
   message,
   session,
   config,
   linkedToExistingCase = false,
+  linkedLeadId = null,
   leadStage = null,
 }) {
   if (!isInboundClientMessage(message) && message) {
@@ -37,7 +43,7 @@ function evaluateIntakeEligibility({
 
   const testBypass = isAuthorizedTestPhone(phone, config);
   if (!testBypass) {
-    if (linkedToExistingCase) {
+    if (linkedToExistingCase && !intakeOwnsLinkedLead(session, linkedLeadId)) {
       return { eligible: false, reason: 'existing_case' };
     }
     if (leadStage != null && Number(leadStage) >= 60) {
@@ -63,6 +69,7 @@ function shouldShowOnWhatsAppLeads({ phone, config, normallyVisible }) {
 module.exports = {
   isCompanyLineMessage,
   isInboundClientMessage,
+  intakeOwnsLinkedLead,
   evaluateIntakeEligibility,
   shouldShowOnWhatsAppLeads,
 };

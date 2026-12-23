@@ -51,10 +51,10 @@ function lastIntakeAssistantText(messages) {
 }
 
 function conversationAlreadyHandedOver(messages, session) {
+  if (String(session?.lifecycle || '') === 'ready_for_review') return true;
   const lastText = lastIntakeAssistantText(messages);
   if (!lastText || /[?؟]/.test(lastText)) return false;
-  if (HANDOVER_CLOSE_RE.test(lastText)) return true;
-  return String(session?.lifecycle || '') === 'ready_for_review';
+  return HANDOVER_CLOSE_RE.test(lastText);
 }
 
 function conversationLanguage(messages, session) {
@@ -237,7 +237,7 @@ function formatIntakeWhatsAppReply(text, {
   if (alreadyIntroduced) formatted = stripRepeatedIntroduction(formatted);
 
   if (phase === 'answering') {
-    formatted = stripIntakeQuestions(formatted);
+    formatted = limitFollowUpQuestions(formatted, 1);
     formatted = stripRepeatedLegalReview(formatted);
     return formatted || availabilityFallback(language);
   }
