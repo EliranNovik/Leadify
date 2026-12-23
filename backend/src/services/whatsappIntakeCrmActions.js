@@ -414,6 +414,20 @@ async function runIntakeCrmActions({
     return result;
   }
 
+  if (persist && nextSession.intake_created_lead_id && nextSession.intake_created_lead_id !== 'playground') {
+    const existingLeadNumber = await loadLeadNumber(nextSession.intake_created_lead_id);
+    if (!existingLeadNumber) {
+      nextSession.intake_created_lead_id = null;
+      if (session?.id) {
+        try {
+          await sessionStore.updateSession(session.id, { intake_created_lead_id: null });
+        } catch (error) {
+          console.warn('Intake could not clear a missing lead id:', error.message);
+        }
+      }
+    }
+  }
+
   if (persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
     try {
       result.lead = await createLead({

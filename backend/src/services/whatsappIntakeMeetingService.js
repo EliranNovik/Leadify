@@ -70,7 +70,11 @@ async function officeSlotsForAvailability(leadRef, timezone, availability, now =
     if (remaining <= 0) break;
     try {
       const result = await bookingApi().getOfficeAvailableSlots(leadRef, date, zone);
-      const times = pickOfferedSlotTimes((result.slots || []).map(normalizeSlotTime), remaining);
+      const rawTimes = (result.slots || []).map(normalizeSlotTime);
+      const windowTimes = availability?.window
+        ? (filterSlotsForAvailability([{ date, times: rawTimes }], { ...availability, dates: dates.length ? dates : availability?.dates })[0]?.times || [])
+        : rawTimes;
+      const times = pickOfferedSlotTimes(windowTimes, remaining);
       if (times.length) {
         offers.push({ date, times, timezone: result.timezone || zone });
         remaining -= times.length;

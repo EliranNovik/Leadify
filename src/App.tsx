@@ -32,6 +32,7 @@ import { MailboxReconnectProvider } from './contexts/MailboxReconnectContext';
 import MoneyRainCelebration from './components/MoneyRainCelebration';
 import MailboxReconnectModal from './components/MailboxReconnectModal';
 import { AgreementNotSignedHost } from './components/proforma/AgreementNotSignedModal';
+import SameDayMeetingAlertHost from './components/SameDayMeetingAlertHost';
 import MailboxHealthMonitor from './components/MailboxHealthMonitor';
 // import PWAUpdateNotification from './components/PWAUpdateNotification';
 import AppUrlBar from './components/AppUrlBar';
@@ -1443,6 +1444,7 @@ const AppContent: React.FC = () => {
               <MoneyRainCelebration />
               <MailboxReconnectModal />
               <AgreementNotSignedHost />
+              <SameDayMeetingAlertHost />
               {/* <PWAUpdateNotification /> */}
               <Toaster
                 position="top-center"

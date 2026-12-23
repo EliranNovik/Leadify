@@ -138,9 +138,18 @@ async function copyPhoneMessagesToLead(phone, leadId) {
   return (inserted.data || []).length;
 }
 
+async function loadExistingIntakeLead(leadId) {
+  if (!leadId) return null;
+  const { data } = await supabase.from('leads').select('id, lead_number').eq('id', leadId).maybeSingle();
+  return data || null;
+}
+
 async function createIntakeLead({ conversation, session, phone, messages, categoryName }) {
   if (session?.intake_created_lead_id) {
-    return { created: false, leadId: session.intake_created_lead_id, leadNumber: null };
+    const existingLead = await loadExistingIntakeLead(session.intake_created_lead_id);
+    if (existingLead) {
+      return { created: false, leadId: existingLead.id, leadNumber: existingLead.lead_number || null };
+    }
   }
 
   const config = await store.loadConfig();
@@ -222,4 +231,5 @@ module.exports = {
   createLeadRow,
   languageFields,
   intakeLeadDisplayName,
+  loadExistingIntakeLead,
 };

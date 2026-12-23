@@ -440,6 +440,7 @@ app.use('/api/ai/transcribe', aiTranscribeRoutes);
 app.use('/api/payments/pelecard', pelecardPaymentRoutes);
 app.use('/api/nine-hour-auto-clock-out', nineHourAutoClockOutRoutes);
 app.use('/api/client-booking', clientBookingRoutes);
+app.use('/api/same-day-meeting-alerts', require('./src/routes/sameDayMeetingAlertRoutes'));
 app.use('/api/clock-in-kiosk', clockInKioskRoutes);
 app.use('/api/clock-in', clockInOvertimeApprovalRoutes);
 app.use('/api/kiosk', kioskRoutes);

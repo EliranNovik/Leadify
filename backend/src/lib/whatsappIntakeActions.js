@@ -299,15 +299,15 @@ function meetingUnavailableReply(language, { date, time, offers, timezone }) {
       offerBlock
         ? [`שעות פנויות${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
         : 'לא מצאתי שעות פנויות אחרות בימים הקרובים.',
-      'אנא שלחו תאריך ושעה אחרים.',
+      offerBlock ? 'אנא שלחו אחת מהשעות האלה, או תאריך ושעה אחרים.' : 'אנא שלחו תאריך ושעה אחרים.',
     ].join('\n\n');
   }
   return [
     `*${timeLabel}* on *${dateLabel}* is not available.`,
     offerBlock
       ? [`Available times${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
-      : 'No other times are available in the coming days.',
-    'Please send another date and time.',
+      : 'I could not find another open time in the coming days.',
+    offerBlock ? 'Please send one of these times, or another date and time.' : 'Please send another date and time.',
   ].join('\n\n');
 }
 
@@ -319,14 +319,14 @@ function meetingAvailabilityReply(language, { offers, timezone }) {
       offerBlock
         ? [`אלה השעות הפנויות${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
         : 'לא מצאתי שעות פנויות בחלון שביקשתם.',
-      'אנא שלחו אחת מהשעות האלה.',
+      offerBlock ? 'אנא שלחו אחת מהשעות האלה.' : 'אנא שלחו תאריך ושעה אחרים.',
     ].join('\n\n');
   }
   return [
     offerBlock
       ? [`Available times${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
-      : 'No times are available in the window you asked for.',
-    'Please send one of these times.',
+      : 'I could not find an open time in the window you asked for.',
+    offerBlock ? 'Please send one of these times.' : 'Please send another date and time.',
   ].join('\n\n');
 }
 

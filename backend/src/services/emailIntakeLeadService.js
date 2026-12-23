@@ -1,19 +1,30 @@
 const supabase = require('../config/supabase');
 const { formatWhatsAppIntakeCaseFacts } = require('../lib/whatsappIntakeCaseFacts');
 const { isAuthorizedTestEmail } = require('../lib/emailIntakeTestMode');
-const { createLeadRow, languageFields, intakeLeadDisplayName } = require('./whatsappIntakeLeadService');
+const { createLeadRow, languageFields, intakeLeadDisplayName, loadExistingIntakeLead } = require('./whatsappIntakeLeadService');
 const store = require('./emailIntakeStore');
 
 async function createEmailIntakeLead({ conversation, session, messages, categoryName }) {
   if (session?.intake_created_lead_id) {
-    return { created: false, leadId: session.intake_created_lead_id, leadNumber: null };
+    const existingLead = await loadExistingIntakeLead(session.intake_created_lead_id);
+    if (existingLead) {
+      return { created: false, leadId: existingLead.id, leadNumber: existingLead.lead_number || null };
+    }
   }
 
   const config = await store.loadConfig();
   const senderEmail = String(conversation?.sender_email || '').trim().toLowerCase();
   const testLead = isAuthorizedTestEmail(senderEmail, config);
   if (!testLead && conversation?.lead_id) {
-    return { created: false, skipped: 'existing_case', leadId: conversation.lead_id };
+    const existingLead = await loadExistingIntakeLead(conversation.lead_id);
+    if (existingLead) {
+      return {
+        created: false,
+        skipped: 'existing_case',
+        leadId: existingLead.id,
+        leadNumber: existingLead.lead_number || null,
+      };
+    }
   }
 
   const langs = languageFields(session, messages);

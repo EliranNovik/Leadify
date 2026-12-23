@@ -25,7 +25,7 @@ function normalizeMeetingTime(value) {
   }
   const match = raw.match(/\b([01]?\d|2[0-3])[:.]([0-5]\d)\b/);
   if (match) return padTime(Number(match[1]), Number(match[2]));
-  if (/(בצהריים|noon|midday)/i.test(raw) && !/(אחרי|after)\s*(?:השעה\s*)?\d/i.test(raw)) {
+  if (/(בצהריים|\bnoon\b|\bmidday\b)/i.test(raw) && !/(אחרי|after)\s*(?:השעה\s*)?\d/i.test(raw)) {
     return '12:00';
   }
   const bare = raw.match(/(?:בשעה|השעה|ב-|ב|at|hour)\s*([01]?\d|2[0-3])(?![:.\d/])/i)
@@ -142,6 +142,8 @@ function parseMeetingAvailability(value, { timezone = 'Asia/Jerusalem', now = nu
   }
   const afterTime = parseAfterTime(raw);
   const evening = /(evening|tonight|בערב|הערב|שעות הערב|вечером|вечер|ввечері|مساء|soir|noche|abend|noite)/i.test(raw);
+  const afternoon = /(?<!good )\bafternoon\b|אחר הצהריים|אחה״צ|אחה"צ|после обеда|пополудни/i.test(raw);
+  const morning = /(?<!good )\bmorning\b|בבוקר|утром|вранці/i.test(raw);
   const nextWeek = /(next week|שבוע הבא|следующ\w*\s+недел|наступн\w*\s+тижн|الأسبوع القادم|semaine prochaine|próxima semana|nächste woche|proxima semana)/i.test(raw);
   const exactTime = afterTime ? null : normalizeMeetingTime(raw);
   const window = Boolean(
@@ -149,6 +151,8 @@ function parseMeetingAvailability(value, { timezone = 'Asia/Jerusalem', now = nu
     || afterTime
     || nextWeek
     || (evening && !exactTime)
+    || (afternoon && !exactTime)
+    || (morning && !exactTime)
     || (dates.length === 1 && !exactTime)
     || (afterTime && !dates.length),
   );
@@ -157,6 +161,8 @@ function parseMeetingAvailability(value, { timezone = 'Asia/Jerusalem', now = nu
     afterTime,
     exactTime,
     evening,
+    afternoon,
+    morning,
     nextWeek,
     window,
   };
@@ -172,6 +178,8 @@ function filterSlotsForAvailability(offers, availability) {
         if (availability.dates?.length && !availability.dates.includes(offer.date)) return false;
         if (availability.afterTime && clock < availability.afterTime) return false;
         if (availability.evening && !availability.afterTime && clock < '17:00') return false;
+        if (availability.afternoon && !availability.afterTime && (clock < '12:00' || clock >= '17:00')) return false;
+        if (availability.morning && !availability.afterTime && clock >= '12:00') return false;
         return true;
       }),
     }))

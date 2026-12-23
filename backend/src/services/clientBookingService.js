@@ -1,4 +1,5 @@
 const supabase = require('../config/supabase');
+const { recordSameDayMeetingAlert } = require('./sameDayMeetingAlertService');
 const graphAuthService = require('./graphAuthService');
 const graphMailboxSyncService = require('./graphMailboxSyncService');
 const mailboxTokenService = require('./mailboxTokenService');
@@ -1484,6 +1485,9 @@ async function bookMeeting(token, payload) {
     .single();
 
   if (insertError) throw insertError;
+  recordSameDayMeetingAlert(inserted).catch((alertErr) => {
+    console.warn('Same-day meeting alert failed:', alertErr.message);
+  });
 
   try {
     const notifyWarnings = await sendBookingNotifications({
@@ -2205,6 +2209,9 @@ async function createPartnerMeeting(payload) {
     .single();
 
   if (insertError) throw insertError;
+  recordSameDayMeetingAlert(inserted).catch((alertErr) => {
+    console.warn('Same-day meeting alert failed:', alertErr.message);
+  });
 
   let stageResult = null;
   try {
@@ -2457,6 +2464,9 @@ async function createOfficeMeeting(payload) {
     .select('*')
     .single();
   if (insertError) throw insertError;
+  recordSameDayMeetingAlert(inserted).catch((alertErr) => {
+    console.warn('Same-day meeting alert failed:', alertErr.message);
+  });
 
   try {
     if (leadInfo.is_legacy) {

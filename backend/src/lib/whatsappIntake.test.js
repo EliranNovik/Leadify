@@ -903,6 +903,24 @@ describe('whatsapp intake partner referral', () => {
       ],
     );
     assert.equal(parseMeetingAvailability('next week', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }).nextWeek, true);
+    assert.equal(normalizeMeetingTime('Sunday afternoon'), null);
+    assert.equal(normalizeMeetingTime('at noon'), '12:00');
+    const sundayAfternoon = resolveMeetingWhen({
+      inboundText: 'I am in Tel Aviv and can we do a meeting Sunday afternoon.',
+      messages: [{ direction: 'in', message: 'I am in Tel Aviv and can we do a meeting Sunday afternoon.' }],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-23T17:55:00',
+    });
+    assert.equal(sundayAfternoon.confirmed, false);
+    assert.equal(sundayAfternoon.availability.window, true);
+    assert.equal(sundayAfternoon.availability.afternoon, true);
+    assert.deepEqual(sundayAfternoon.availability.dates, ['2026-12-27']);
+    assert.deepEqual(
+      filterSlotsForAvailability([
+        { date: '2026-12-27', times: ['09:00', '11:30', '12:00', '13:30', '16:30', '17:00'] },
+      ], sundayAfternoon.availability),
+      [{ date: '2026-12-27', times: ['12:00', '13:30', '16:30'] }],
+    );
     assert.equal(normalizeMeetingDate('завтра', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
     assert.equal(normalizeMeetingDate('demain', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
     assert.equal(normalizeMeetingDate('mañana', { timezone: 'Asia/Jerusalem', now: '2026-12-23T13:19:00' }), '2026-12-24');
@@ -1106,7 +1124,7 @@ describe('whatsapp intake partner referral', () => {
       time: '18:00',
       offers: [],
     });
-    assert.match(withoutOffers, /No other times are available/);
+    assert.match(withoutOffers, /could not find another open time/);
   });
 
   it('answers that a meeting is mostly free and that the office will confirm beforehand', () => {

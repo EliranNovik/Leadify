@@ -3372,3 +3372,203 @@ html.win-taskbar-offset .wa-composer-dock {
   }
 }
 
+.same-day-meeting-alert-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10090;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  overflow-y: auto;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.same-day-meeting-alert-card {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 32rem);
+  max-height: calc(100vh - 2rem);
+  overflow: hidden;
+  border-radius: 1.5rem;
+  background: #ffffff !important;
+  color: #0f172a !important;
+  box-shadow: 0 28px 80px rgba(15, 23, 42, 0.35);
+}
+
+.same-day-meeting-alert-hero {
+  flex-shrink: 0;
+  padding: 1.1rem 1.25rem 1rem;
+  background: linear-gradient(135deg, #be123c 0%, #e11d48 48%, #f59e0b 100%);
+  color: #ffffff !important;
+}
+
+.same-day-meeting-alert-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.same-day-meeting-alert-kicker {
+  margin: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.82) !important;
+}
+
+.same-day-meeting-alert-hero h2 {
+  margin: 0.35rem 0 0;
+  font-size: 1.28rem;
+  line-height: 1.25;
+  font-weight: 700;
+  color: #ffffff !important;
+}
+
+.same-day-meeting-alert-queue,
+.same-day-meeting-alert-live {
+  flex-shrink: 0;
+  border-radius: 999px;
+  padding: 0.3rem 0.7rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff !important;
+}
+
+.same-day-meeting-alert-copy {
+  margin: 0.85rem 0 0;
+  font-size: 0.92rem;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.92) !important;
+}
+
+.same-day-meeting-alert-body {
+  display: grid;
+  gap: 0.65rem;
+  min-height: 0;
+  overflow: auto;
+  padding: 1rem 1.25rem 0.3rem;
+}
+
+.same-day-meeting-alert-client {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 1rem;
+  background: #fff1f2 !important;
+}
+
+.same-day-meeting-alert-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 999px;
+  background: #ffe4e6;
+  color: #be123c;
+}
+
+.same-day-meeting-alert-avatar svg,
+.same-day-meeting-alert-label svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.same-day-meeting-alert-name {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: #0f172a !important;
+}
+
+.same-day-meeting-alert-lead {
+  margin: 0.15rem 0 0;
+  font-size: 0.86rem;
+  color: #64748b !important;
+}
+
+.same-day-meeting-alert-grid {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 640px) {
+  .same-day-meeting-alert-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.same-day-meeting-alert-tile {
+  padding: 0.85rem 0.95rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 1rem;
+  background: #ffffff !important;
+}
+
+.same-day-meeting-alert-label {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #64748b !important;
+}
+
+.same-day-meeting-alert-tile p {
+  margin: 0.35rem 0 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: #0f172a !important;
+}
+
+.same-day-meeting-alert-link {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #be123c !important;
+}
+
+.same-day-meeting-alert-error {
+  margin: 0;
+  font-size: 0.86rem;
+  color: #be123c !important;
+}
+
+.same-day-meeting-alert-footer {
+  flex-shrink: 0;
+  padding: 0.85rem 1.25rem 1rem;
+  background: #ffffff !important;
+}
+
+.same-day-meeting-alert-confirm {
+  width: 100%;
+  height: 3rem;
+  border: 0;
+  border-radius: 1rem;
+  background: #e11d48;
+  color: #ffffff !important;
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.same-day-meeting-alert-confirm:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.same-day-meeting-alert-footer p {
+  margin: 0.55rem 0 0;
+  text-align: center;
+  font-size: 0.75rem;
+  color: #64748b !important;
+}
+
