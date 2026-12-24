@@ -12,6 +12,7 @@ const {
   looksLikeContinueNo,
   extractEmailAddress,
   whatsappSessionLooksFresh,
+  sessionNeedsEmailContinueCopy,
   isContinueCodeShape,
 } = require('./emailWhatsAppContinue');
 
@@ -54,5 +55,42 @@ describe('email WhatsApp continue', () => {
       { direction: 'in' },
       { direction: 'in' },
     ]), true);
+    assert.equal(whatsappSessionLooksFresh({
+      lifecycle: 'opened',
+      created_at: '2026-12-24T08:09:24.000Z',
+    }, [
+      { direction: 'in', sent_at: '2026-12-23T10:00:00.000Z' },
+      { direction: 'in', sent_at: '2026-12-23T11:00:00.000Z' },
+      { direction: 'in', sent_at: '2026-12-23T12:00:00.000Z' },
+      { direction: 'in', sent_at: '2026-12-23T13:00:00.000Z' },
+      { direction: 'in', sent_at: '2026-12-23T14:00:00.000Z' },
+      { direction: 'in', sent_at: '2026-12-23T15:00:00.000Z' },
+      { direction: 'in', sent_at: '2026-12-23T16:00:00.000Z' },
+      { direction: 'in', sent_at: '2026-12-24T08:17:13.000Z' },
+    ]), true);
+  });
+
+  it('recopies the email inquiry when WhatsApp only stored the continue link', () => {
+    assert.equal(sessionNeedsEmailContinueCopy({
+      landing_source: 'test_new_inquiry',
+      inquiry_summary: 'The legal topic is not available in this chat.',
+    }, {
+      inquiry_summary: 'an initial assessment of German citizenship through ancestry',
+      category_id: 129,
+      intake_created_lead_id: 'lead-1',
+      intake_meeting_id: 7493,
+    }), true);
+    assert.equal(sessionNeedsEmailContinueCopy({
+      landing_source: 'email_continue',
+      inquiry_summary: 'Client confirmed the Ramat Gan meeting details on WhatsApp.',
+      category_id: 129,
+      intake_created_lead_id: 'lead-1',
+      intake_meeting_id: 7493,
+    }, {
+      inquiry_summary: 'an initial assessment of German citizenship through ancestry',
+      category_id: 129,
+      intake_created_lead_id: 'lead-1',
+      intake_meeting_id: 7493,
+    }), false);
   });
 });

@@ -390,6 +390,28 @@ function conversationAlreadyOfferedMeeting(messages) {
   });
 }
 
+function inboundHasQualifyingCaseFacts(inboundText, categoryName) {
+  const text = String(inboundText || '');
+  if (inboundRequestsSimpleService(text, categoryName)) return true;
+  if (isSimpleEmailService(categoryName)) return false;
+  const citizenshipLike = /(aliyah|aliya|citizenship|immigra|heritage|ancestry|passport|feasibility|law of return|עלייה|עליה|אזרחות|דרכון)/i.test(
+    `${categoryName || ''} ${text}`,
+  );
+  if (citizenshipLike) {
+    return /(grandmother|grandfather|grandparent|mother|father|parent|born in|left germany|emigrat|document|certificate|passport|naturali[sz]|jewish|convert|spouse|סבא|סבתא|הורה|תעודה|דרכון)/i.test(text);
+  }
+  return text.split(/\s+/).filter(Boolean).length >= 35;
+}
+
+function missingInformationNeedsFollowUp(output) {
+  const missing = Array.isArray(output?.intake?.missingInformation)
+    ? output.intake.missingInformation
+    : Array.isArray(output?.missing_information)
+      ? output.missing_information
+      : [];
+  return missing.some((item) => /(family|ancestor|relative|heritage|ancestry|document|record|born|parent|grand|basis|eligib|משפחה|מסמך|סבא|סבתא)/i.test(String(item || '')));
+}
+
 function emailLooksClearEnough({
   output,
   categoryName,
@@ -405,8 +427,101 @@ function emailLooksClearEnough({
   if (confidence != null && confidence !== '' && Number(confidence) < 0.75) return false;
   const categoryId = output?.classification?.categoryId;
   if (isOfficeDeclinedCategory(categoryConfig, categoryId) || partnerReferralRow(categoryConfig, categoryId)) return false;
-  if (output?.enoughInformation === true) return true;
-  return inboundRequestsSimpleService(inboundText, categoryName);
+  if (inboundRequestsSimpleService(inboundText, categoryName)) return true;
+  if (missingInformationNeedsFollowUp(output)) return false;
+  if (!inboundHasQualifyingCaseFacts(inboundText, categoryName)) return false;
+  return output?.enoughInformation === true;
+}
+
+function countReplyQuestions(text) {
+  return (String(text || '').match(/[?؟]/g) || []).length;
+}
+
+function fallbackEmailFollowUpQuestions({ inboundText, categoryName, missingInformation, language } = {}) {
+  const hebrew = isHebrewEmailLanguage(language);
+  const blob = `${categoryName || ''} ${inboundText || ''} ${(missingInformation || []).join(' ')}`;
+  if (/(german|germany|גרמנ)/i.test(blob) && /(citizen|heritage|ancestry|passport|אזרחות|דרכון)/i.test(blob)) {
+    return hebrew
+      ? [
+        'מי מבני המשפחה היה אזרח גרמני, ומה הקרבה המשפחתית אליו?',
+        'באיזו מדינה נולד אותו קרוב, ומתי עזב את גרמניה אם עזב?',
+        'האם יש ברשותכם מסמכים כמו תעודות לידה או נישואין?',
+        'האם כבר התחלתם הליך לקבלת האזרחות?',
+      ]
+      : [
+        'Which family member was a German citizen, and what is your relationship to that person?',
+        'In which country was that relative born, and when did they leave Germany if they left?',
+        'Do you already have documents such as birth or marriage certificates?',
+        'Have you or your family already started a citizenship application?',
+      ];
+  }
+  if (/(aliyah|aliya|עלייה|עליה|law of return)/i.test(blob)) {
+    return hebrew
+      ? [
+        'מה הבסיס לבקשה, למשל מוצא יהודי, גיור או קשר משפחתי?',
+        'האם כבר התחלתם את התהליך?',
+        'האם יש ברשותכם מסמכים תומכים?',
+      ]
+      : [
+        'What is the basis for the application, such as Jewish ancestry, conversion, or a family connection?',
+        'Have you already started the process?',
+        'Do you have supporting documents?',
+      ];
+  }
+  const fromMissing = (missingInformation || [])
+    .map((item) => String(item || '').replace(/[.]+$/, '').trim())
+    .filter(Boolean)
+    .slice(0, 4)
+    .map((item) => (hebrew ? `האם תוכלו לפרט: ${item}?` : `Could you please share ${item.charAt(0).toLowerCase()}${item.slice(1)}?`));
+  if (fromMissing.length) return fromMissing;
+  return hebrew
+    ? [
+      'מה בדיוק אתם מבקשים שהמשרד יבדוק?',
+      'האם כבר התחלתם טיפול בנושא?',
+      'האם יש ברשותכם מסמכים רלוונטיים?',
+    ]
+    : [
+      'What exactly would you like the office to review?',
+      'Have you already started any process for this matter?',
+      'Do you have any relevant documents?',
+    ];
+}
+
+function ensureEmailFollowUpQuestions(reply, {
+  inboundText,
+  categoryName,
+  categoryConfig,
+  categoryId,
+  missingInformation,
+  language,
+  clearEnough = false,
+  phase = 'collecting',
+} = {}) {
+  const text = String(reply || '').trim();
+  if (!text || clearEnough || phase !== 'collecting') return text;
+  if (countReplyQuestions(text) >= 2) return text;
+  const configured = (categoryConfig || []).find((row) => Number(row.category_id) === Number(categoryId));
+  const configuredQuestions = Array.isArray(configured?.relevant_questions)
+    ? configured.relevant_questions.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 4)
+    : [];
+  const questions = configuredQuestions.length >= 2
+    ? configuredQuestions
+    : fallbackEmailFollowUpQuestions({ inboundText, categoryName, missingInformation, language });
+  if (!questions.length) return text;
+  const hebrew = isHebrewEmailLanguage(language);
+  const intro = hebrew ? 'כדי שנוכל להמשיך, אנא השיבו על השאלות הבאות:' : 'To continue, please reply with the following:';
+  const block = [intro, ...questions.map((question, index) => `${index + 1}. ${/[?؟]$/.test(question) ? question : `${question}?`}`)].join('\n');
+  return `${text}\n\n${block}`;
+}
+
+function selectCurrentEmailIntakeMessages(messages, session) {
+  if (String(session?.landing_source || '') !== 'test_new_inquiry') return messages || [];
+  const sessionStart = session?.created_at ? new Date(session.created_at).getTime() : NaN;
+  if (!Number.isFinite(sessionStart)) return messages || [];
+  return (messages || []).filter((row) => {
+    const sentAt = new Date(row?.sent_at || 0).getTime();
+    return Number.isFinite(sentAt) && sentAt >= sessionStart - 60 * 1000;
+  });
 }
 
 function fallbackEmailNeedPhrase(categoryName, language) {
@@ -630,8 +745,10 @@ const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - Email must not become a long back-and-forth. In each collecting email, ask the useful remaining intake questions together, usually 3 or 4, and never more than the remaining question allowance.
 - Do not ask one intake question and wait for the next email if other useful questions can already be asked.
 - Do not save obvious follow-up questions for a later email.
-- If the email already contains enough information to match a category and eligibility looks plausible, set enoughInformation true. This includes simpler services such as notarized translation, notarization, apostille, document acquisition, power of attorney, or a background check, and any other case whose first email already states a clear qualifying need.
+- If the email already contains enough information to match a category and eligibility looks plausible, set enoughInformation true. This includes simpler services such as notarized translation, notarization, apostille, document acquisition, power of attorney, or a background check. A citizenship, Aliyah, passport, or feasibility email is clear only when it already gives the qualifying family or legal basis, such as which relative, the relationship, and any available records.
+- A short email that only names the service, such as "I want German citizenship by heritage", is not enough. Ask the important follow-up questions in that first reply.
 - When enoughInformation is true, do not start with intake questions. Write a short formal email: acknowledge the need in one summarized phrase, add one or two sentences about the usual procedure, offer to explain more, and leave the meeting step to the usual meeting flow.
+- When enoughInformation is false, ask the useful remaining intake questions together in the first reply. Do not skip those questions just because the category is already clear.
 - Keep intake.summary as a short noun phrase of the request, such as "an initial consultation and a review of the Aliyah paperwork". Do not start the summary with the client's name or with "the client seeks".
 - Keep that clear-case email short. Do not add a questionnaire, a long case analysis, or legal advice.
 - Put each question on its own line. Number the questions when you ask more than one.
@@ -666,6 +783,8 @@ module.exports = {
   replyLanguage,
   isSimpleEmailService,
   emailLooksClearEnough,
+  ensureEmailFollowUpQuestions,
+  selectCurrentEmailIntakeMessages,
   shapeClearEmailIntakeReply,
   resolveEmailClientName,
   ensureEmailClientGreeting,

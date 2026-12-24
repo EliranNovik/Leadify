@@ -105,12 +105,31 @@ function extractEmailAddress(text) {
   return match ? match[0].trim().toLowerCase() : '';
 }
 
+function inboundSinceSessionStart(session, messages) {
+  const inbound = (messages || []).filter((row) => String(row?.direction || '') === 'in');
+  const sessionStart = session?.created_at ? new Date(session.created_at).getTime() : NaN;
+  if (!Number.isFinite(sessionStart)) return inbound;
+  return inbound.filter((row) => {
+    const sentAt = new Date(row?.sent_at || 0).getTime();
+    return Number.isFinite(sentAt) && sentAt >= sessionStart - 60 * 1000;
+  });
+}
+
 function whatsappSessionLooksFresh(session, messages) {
   if (session?.email_intake_conversation_id) return false;
   if (session?.intake_created_lead_id || session?.category_id || session?.inquiry_summary) return false;
   if (String(session?.lifecycle || '') === 'ineligible') return true;
-  const inboundCount = (messages || []).filter((row) => String(row?.direction || '') === 'in').length;
-  return inboundCount <= 6;
+  return inboundSinceSessionStart(session, messages).length <= 6;
+}
+
+function sessionNeedsEmailContinueCopy(session, emailSession) {
+  if (!session || !emailSession) return Boolean(emailSession);
+  if (String(session.landing_source || '') !== 'email_continue') return true;
+  if (emailSession.inquiry_summary && !session.inquiry_summary) return true;
+  if (emailSession.category_id && !session.category_id) return true;
+  if (emailSession.intake_created_lead_id && !session.intake_created_lead_id) return true;
+  if (emailSession.intake_meeting_id && !session.intake_meeting_id) return true;
+  return false;
 }
 
 function isMissingContinueSchema(error) {
@@ -137,6 +156,7 @@ module.exports = {
   looksLikeContinueNo,
   extractEmailAddress,
   whatsappSessionLooksFresh,
+  sessionNeedsEmailContinueCopy,
   isMissingContinueSchema,
   isHebrewContinueLanguage,
 };

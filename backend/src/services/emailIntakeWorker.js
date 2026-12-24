@@ -7,11 +7,17 @@ const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, 
 const {
   combineEmailIntakeAndMeeting,
   emailLooksClearEnough,
+  ensureEmailFollowUpQuestions,
+  selectCurrentEmailIntakeMessages,
   shapeClearEmailIntakeReply,
   replyLanguage,
   resolveEmailClientName,
   ensureEmailClientGreeting,
 } = require('../lib/emailIntakeFormat');
+const {
+  TEST_NEW_INQUIRY_SOURCE,
+  shouldRestartTestInquiry,
+} = require('../lib/whatsappIntakeNewInquiry');
 const { ensureEmailDocumentAcknowledgement } = require('../lib/emailIntakeAttachments');
 const {
   prepareEmailIntakeAttachments,
@@ -52,6 +58,18 @@ async function ensureSession(conversation) {
   return store.createSession(conversation, {
     landing_source: 'email',
     client_name: null,
+  });
+}
+
+async function restartTestInquirySession(conversation, session, latestInbound) {
+  await store.closeSession(session.id, TEST_NEW_INQUIRY_SOURCE);
+  await store.invalidatePendingSuggestions(session.id, TEST_NEW_INQUIRY_SOURCE);
+  const startedAt = latestInbound?.sent_at || new Date().toISOString();
+  return store.createSession(conversation, {
+    landing_source: TEST_NEW_INQUIRY_SOURCE,
+    client_name: null,
+    created_at: startedAt,
+    last_inbound_at: startedAt,
   });
 }
 
@@ -113,6 +131,14 @@ async function processInboundJob(job) {
   if (session.lifecycle === 'paused' && session.handover_reason === 'continued_on_whatsapp') {
     session = await resumeEmailAfterWhatsAppPause(conversation, session);
   }
+  if (shouldRestartTestInquiry({
+    testPhone: isAuthorizedTestEmail(senderEmail, config),
+    session,
+    inboundText,
+  })) {
+    session = await restartTestInquirySession(conversation, session, latestInbound);
+  }
+  messages = selectCurrentEmailIntakeMessages(messages, session);
 
   const linked = Boolean(latestInbound?.client_id || latestInbound?.legacy_id || latestInbound?.contact_id);
   const intakeOwnsLead = Boolean(
@@ -179,7 +205,7 @@ async function processInboundJob(job) {
   const validated = validateStructuredOutput(raw, {
     activeCategoryIds: categories.map((row) => row.id),
     conversationMessageIds: messages.map((row) => row.id),
-    alreadyIntroduced: conversationAlreadyIntroduced(messages),
+    alreadyIntroduced: conversationAlreadyIntroduced(messages, session),
     alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
     phase: questionState.phase,
     remainingQuestions: questionState.remainingQuestions,
@@ -291,7 +317,7 @@ async function processInboundJob(job) {
     output.reply = shapeClearEmailIntakeReply({
       output,
       language: replyLanguage(updated, inboundText),
-      alreadyIntroduced: conversationAlreadyIntroduced(messages),
+      alreadyIntroduced: conversationAlreadyIntroduced(messages, session),
       categoryName,
       clientName: resolveEmailClientName({
         senderName: latestInbound?.sender_name,
@@ -300,6 +326,17 @@ async function processInboundJob(job) {
         modelName: output.intake.clientName,
         sessionName: updated.client_name,
       }),
+    });
+  } else {
+    output.reply = ensureEmailFollowUpQuestions(output.reply, {
+      inboundText,
+      categoryName,
+      categoryConfig,
+      categoryId,
+      missingInformation: output.intake.missingInformation,
+      language: replyLanguage(updated, inboundText),
+      clearEnough,
+      phase: questionState.phase,
     });
   }
   const modelReply = output.reply;
@@ -346,7 +383,7 @@ async function processInboundJob(job) {
   output.reply = ensureEmailDocumentAcknowledgement(output.reply, inboundText, replyLanguage(updated, inboundText), { messages });
   output.reply = ensureEmailClientGreeting(output.reply, {
     language: replyLanguage(updated, inboundText),
-    alreadyIntroduced: conversationAlreadyIntroduced(messages),
+    alreadyIntroduced: conversationAlreadyIntroduced(messages, session),
     senderName: latestInbound?.sender_name,
     senderEmail: latestInbound?.sender_email || senderEmail,
     inboundText,

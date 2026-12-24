@@ -206,6 +206,14 @@ async function attachLeadToConversation(conversationId, lead) {
   await supabase.from('email_intake_conversations').update(patch).eq('id', conversationId);
 }
 
+async function closeSession(sessionId, reason) {
+  if (!sessionId) return null;
+  return updateSession(sessionId, {
+    lifecycle: 'closed',
+    handover_reason: reason || 'closed',
+  });
+}
+
 async function updateSession(sessionId, patch) {
   const { data, error } = await supabase
     .from('email_intake_sessions')
@@ -508,6 +516,7 @@ module.exports = {
   getActiveSession,
   getLatestSession,
   createSession,
+  closeSession,
   attachLeadToConversation,
   updateSession,
   findJobByKey,

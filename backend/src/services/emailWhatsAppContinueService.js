@@ -13,9 +13,11 @@ const {
   looksLikeContinueYes,
   looksLikeContinueNo,
   whatsappSessionLooksFresh,
+  sessionNeedsEmailContinueCopy,
   isMissingContinueSchema,
   whatsappDeepLink,
 } = require('../lib/emailWhatsAppContinue');
+const { emailBodyText } = require('../lib/emailIntakeRelevance');
 
 const EMAIL_SESSION_COPY_FIELDS = [
   'classification_status',
@@ -196,6 +198,9 @@ function copyEmailSessionPatch(emailSession, emailConversation) {
   if (emailSession?.lifecycle && !['closed', 'opted_out', 'ineligible', 'human_owned'].includes(emailSession.lifecycle)) {
     patch.lifecycle = emailSession.lifecycle === 'paused' ? 'collecting' : emailSession.lifecycle;
   }
+  if (emailSession?.handover_reason && emailSession.handover_reason !== 'continued_on_whatsapp') {
+    patch.handover_reason = emailSession.handover_reason;
+  }
   return patch;
 }
 
@@ -205,6 +210,7 @@ async function linkPhoneToEmailConversation({
   whatsappConversation,
   whatsappSession,
   messages,
+  adoptEmailInquiry = false,
 }) {
   const canonical = canonicalWhatsAppPhone(phone);
   if (!emailConversation?.id || !canonical) return { linked: false, reason: 'missing_identity' };
@@ -221,9 +227,14 @@ async function linkPhoneToEmailConversation({
   );
   const freshWhatsApp = whatsappSessionLooksFresh(whatsappSession, messages)
     || String(whatsappSession?.lifecycle || '') === 'ineligible';
+  const shouldCopyEmail = Boolean(emailSession) && (
+    adoptEmailInquiry
+    || freshWhatsApp
+    || sessionNeedsEmailContinueCopy(whatsappSession, emailSession)
+  );
   let nextSession = whatsappSession;
 
-  if (freshWhatsApp && emailSession) {
+  if (shouldCopyEmail) {
     nextSession = await whatsappStore.updateSession(whatsappSession.id, copyEmailSessionPatch(emailSession, emailConversation));
   } else {
     nextSession = await whatsappStore.updateSession(whatsappSession.id, {
@@ -231,7 +242,7 @@ async function linkPhoneToEmailConversation({
       email_continue_pending_id: null,
       email_continue_asked_at: null,
       email_continue_ask_kind: null,
-      landing_source: whatsappSession.landing_source || 'email_continue',
+      landing_source: 'email_continue',
       lifecycle: ['ineligible', 'closed'].includes(String(whatsappSession.lifecycle || ''))
         ? (emailSession?.lifecycle && !['closed', 'opted_out', 'ineligible', 'human_owned'].includes(emailSession.lifecycle)
           ? emailSession.lifecycle
@@ -272,7 +283,38 @@ async function linkPhoneToEmailConversation({
     });
   }
 
-  return { linked: true, session: nextSession, emailSession, copied: Boolean(freshWhatsApp && emailSession) };
+  return { linked: true, session: nextSession, emailSession, copied: Boolean(shouldCopyEmail) };
+}
+
+async function loadEmailContinueContext(conversationId) {
+  if (!conversationId) return null;
+  const conversation = await loadContinueConversation(conversationId);
+  if (!conversation) return null;
+  const session = await emailStore.getActiveSession(conversation.id)
+    || await emailStore.getLatestSession(conversation.id);
+  let messages = [];
+  try {
+    messages = await emailStore.loadConversationMessages(conversation.sender_email);
+  } catch (error) {
+    console.warn('Email continue history could not be loaded:', error.message || error);
+  }
+  const history = (messages || []).slice(-12).map((row) => ({
+    direction: row.direction,
+    sent_at: row.sent_at,
+    subject: row.subject || null,
+    text: String(emailBodyText(row) || '').slice(0, 1200),
+  })).filter((row) => row.text);
+  return {
+    conversationId: conversation.id,
+    senderEmail: conversation.sender_email || null,
+    summary: session?.inquiry_summary || null,
+    facts: session?.confirmed_facts || [],
+    categoryId: session?.category_override_id || session?.category_id || null,
+    leadId: session?.intake_created_lead_id || conversation.lead_id || null,
+    meetingId: session?.intake_meeting_id || null,
+    meetingLocation: session?.meeting_location || null,
+    history,
+  };
 }
 
 async function resolveEmailContinueTarget(inboundText) {
@@ -299,6 +341,21 @@ async function handleWhatsAppEmailContinue({
   const inboundText = String(latestInbound?.transcript || latestInbound?.message || '').trim();
   try {
     if (session?.email_intake_conversation_id) {
+      const emailConversation = await loadContinueConversation(session.email_intake_conversation_id);
+      const emailSession = emailConversation
+        ? (await emailStore.getActiveSession(emailConversation.id) || await emailStore.getLatestSession(emailConversation.id))
+        : null;
+      if (emailConversation && sessionNeedsEmailContinueCopy(session, emailSession)) {
+        const linked = await linkPhoneToEmailConversation({
+          emailConversation,
+          phone,
+          whatsappConversation: conversation,
+          whatsappSession: session,
+          messages,
+          adoptEmailInquiry: true,
+        });
+        return { handled: false, session: linked.session || session, conversation, linked: linked.linked };
+      }
       return { handled: false, session, conversation };
     }
 
@@ -316,6 +373,7 @@ async function handleWhatsAppEmailContinue({
             whatsappConversation: conversation,
             whatsappSession: session,
             messages,
+            adoptEmailInquiry: true,
           });
           return { handled: false, session: linked.session || session, conversation, linked: linked.linked };
         }
@@ -336,6 +394,7 @@ async function handleWhatsAppEmailContinue({
           whatsappConversation: conversation,
           whatsappSession: session,
           messages,
+          adoptEmailInquiry: true,
         });
         if (linked.linked) {
           return { handled: false, session: linked.session || session, conversation, linked: true };
@@ -358,6 +417,7 @@ async function handleWhatsAppEmailContinue({
         whatsappConversation: conversation,
         whatsappSession: session,
         messages,
+        adoptEmailInquiry: true,
       });
       if (linked.linked) {
         return { handled: false, session: linked.session || session, conversation, linked: true };
@@ -422,4 +482,5 @@ module.exports = {
   handleWhatsAppEmailContinue,
   resumeEmailAfterWhatsAppPause,
   linkPhoneToEmailConversation,
+  loadEmailContinueContext,
 };

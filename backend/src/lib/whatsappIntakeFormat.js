@@ -20,6 +20,7 @@ function isIntakeAssistantOutbound(row) {
 
 function conversationAlreadyIntroduced(messages, session) {
   if (String(session?.landing_source || '') === 'email_continue') return true;
+  if (session?.email_intake_conversation_id) return true;
   return (messages || []).some((row) => {
     if (String(row?.direction || '') !== 'out') return false;
     const sender = String(row.sender_name || row.sender || '').trim().toLowerCase();

@@ -31,6 +31,7 @@ const {
   replySubject,
   replyLanguage,
   emailLooksClearEnough,
+  ensureEmailFollowUpQuestions,
   shapeClearEmailIntakeReply,
   resolveEmailClientName,
   ensureEmailClientGreeting,
@@ -392,6 +393,17 @@ exports.playground = async (req, res) => {
             modelName: output.intake.clientName,
             sessionName: nextSession.client_name,
           }),
+        });
+      } else {
+        reply = ensureEmailFollowUpQuestions(reply, {
+          inboundText: inbound?.message || '',
+          categoryName,
+          categoryConfig,
+          categoryId,
+          missingInformation: output.intake.missingInformation,
+          language: replyLanguage(nextSession, inbound?.message || reply),
+          clearEnough,
+          phase: questionState.phase,
         });
       }
       const modelReply = reply;

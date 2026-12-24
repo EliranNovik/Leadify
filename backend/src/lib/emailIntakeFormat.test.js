@@ -16,6 +16,7 @@ const {
   ensureEmailClientGreeting,
   OFFICE_WHATSAPP_ICON,
   emailLooksClearEnough,
+  ensureEmailFollowUpQuestions,
   shapeClearEmailIntakeReply,
 } = require('./emailIntakeFormat');
 
@@ -170,6 +171,35 @@ describe('email intake format', () => {
       categoryConfig: [],
       messages: [],
     }), false);
+    assert.equal(emailLooksClearEnough({
+      output: {
+        classification: { status: 'matched', categoryId: 129, confidence: 0.99 },
+        eligibilityPlausible: true,
+        enoughInformation: true,
+        intake: {
+          summary: 'German citizenship through ancestry',
+          missingInformation: ['Details of the family connection to Germany and availability of supporting records.'],
+        },
+      },
+      categoryName: 'Feasibility',
+      inboundText: 'Hi there. my name is Frank and i want to get the german citizenship by heritage. Thanks.',
+      categoryConfig: [],
+      messages: [],
+    }), false);
+    const reply = ensureEmailFollowUpQuestions(
+      'Thank you for writing, Frank. I understand you are interested in German citizenship through ancestry.',
+      {
+        inboundText: 'Hi there. my name is Frank and i want to get the german citizenship by heritage. Thanks.',
+        categoryName: 'Feasibility',
+        missingInformation: ['Details of the family connection to Germany and availability of supporting records.'],
+        language: 'en',
+        clearEnough: false,
+        phase: 'collecting',
+      },
+    );
+    assert.match(reply, /Which family member was a German citizen/);
+    assert.match(reply, /birth or marriage certificates/);
+    assert.match(reply, /already started a citizenship application/);
   });
 
   it('greets the client by a name taken from the email', () => {
@@ -228,5 +258,6 @@ describe('email intake format', () => {
   it('tells email intake to skip questions when the first email is already clear', () => {
     assert.match(EMAIL_REPLY_FORMAT_RULES, /enoughInformation true/);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /do not start with intake questions/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /german citizenship by heritage/i);
   });
 });
