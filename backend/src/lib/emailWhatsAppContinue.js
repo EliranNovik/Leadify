@@ -111,8 +111,9 @@ function extractEmailAddress(text) {
 function whatsappSessionLooksFresh(session, messages) {
   if (session?.email_intake_conversation_id) return false;
   if (session?.intake_created_lead_id || session?.category_id || session?.inquiry_summary) return false;
+  if (String(session?.lifecycle || '') === 'ineligible') return true;
   const inboundCount = (messages || []).filter((row) => String(row?.direction || '') === 'in').length;
-  return inboundCount <= 2;
+  return inboundCount <= 6;
 }
 
 function isMissingContinueSchema(error) {

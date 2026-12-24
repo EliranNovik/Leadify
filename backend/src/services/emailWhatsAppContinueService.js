@@ -44,29 +44,53 @@ const EMAIL_SESSION_COPY_FIELDS = [
   'partner_referral_template_id',
 ];
 
+async function loadContinueConversation(conversationId) {
+  const { data, error } = await supabase
+    .from('email_intake_conversations')
+    .select('*')
+    .eq('id', conversationId)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
 async function ensureContinueIdentity(conversation) {
   if (!conversation?.id) return conversation;
-  if (conversation.whatsapp_continue_code && conversation.whatsapp_continue_token) return conversation;
+  let current = conversation;
+  try {
+    current = await loadContinueConversation(conversation.id) || conversation;
+  } catch (error) {
+    if (isMissingContinueSchema(error)) return conversation;
+    throw error;
+  }
+  if (current.whatsapp_continue_code && current.whatsapp_continue_token) return current;
+
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const patch = {
-      whatsapp_continue_code: conversation.whatsapp_continue_code || generateContinueCode(),
-      whatsapp_continue_token: conversation.whatsapp_continue_token || generateContinueToken(),
-      updated_at: new Date().toISOString(),
-    };
-    const { data, error } = await supabase
+    const patch = { updated_at: new Date().toISOString() };
+    if (!current.whatsapp_continue_code) patch.whatsapp_continue_code = generateContinueCode();
+    if (!current.whatsapp_continue_token) patch.whatsapp_continue_token = generateContinueToken();
+    let query = supabase
       .from('email_intake_conversations')
       .update(patch)
-      .eq('id', conversation.id)
-      .select('*')
-      .maybeSingle();
-    if (!error && data) return data;
-    if (isMissingContinueSchema(error)) return conversation;
-    if (!/duplicate|unique/i.test(error?.message || '')) {
-      console.warn('Email WhatsApp continue identity failed:', error?.message || error);
-      return conversation;
+      .eq('id', current.id);
+    if (patch.whatsapp_continue_code) query = query.is('whatsapp_continue_code', null);
+    if (patch.whatsapp_continue_token) query = query.is('whatsapp_continue_token', null);
+    const { data, error } = await query.select('*').maybeSingle();
+    if (!error && data?.whatsapp_continue_code && data?.whatsapp_continue_token) return data;
+    if (isMissingContinueSchema(error)) return current;
+    if (error && !/duplicate|unique/i.test(error.message || '')) {
+      console.warn('Email WhatsApp continue identity failed:', error.message || error);
+      return current;
     }
+    try {
+      current = await loadContinueConversation(conversation.id) || current;
+    } catch (reloadError) {
+      if (isMissingContinueSchema(reloadError)) return current;
+      throw reloadError;
+    }
+    if (current.whatsapp_continue_code && current.whatsapp_continue_token) return current;
   }
-  return conversation;
+  return current;
 }
 
 async function recordContinueClick(token, { userAgent } = {}) {
@@ -194,13 +218,11 @@ async function linkPhoneToEmailConversation({
     || await emailStore.getLatestSession(emailConversation.id);
   const emailLeadId = emailSession?.intake_created_lead_id || emailConversation.lead_id || null;
   const crmLink = await resolveIntakeCrmLink(canonical, messages);
-  if (crmLink.linked && emailLeadId && String(crmLink.leadId) !== String(emailLeadId)) {
-    return { linked: false, reason: 'phone_belongs_to_other_case' };
-  }
-  if (crmLink.linked && !emailLeadId && !whatsappSessionLooksFresh(whatsappSession, messages)) {
-    return { linked: false, reason: 'phone_belongs_to_other_case' };
-  }
-  const freshWhatsApp = whatsappSessionLooksFresh(whatsappSession, messages);
+  const phoneBelongsToOtherCase = Boolean(
+    crmLink.linked && emailLeadId && String(crmLink.leadId) !== String(emailLeadId),
+  );
+  const freshWhatsApp = whatsappSessionLooksFresh(whatsappSession, messages)
+    || String(whatsappSession?.lifecycle || '') === 'ineligible';
   let nextSession = whatsappSession;
 
   if (freshWhatsApp && emailSession) {
@@ -212,11 +234,16 @@ async function linkPhoneToEmailConversation({
       email_continue_asked_at: null,
       email_continue_ask_kind: null,
       landing_source: whatsappSession.landing_source || 'email_continue',
+      lifecycle: ['ineligible', 'closed'].includes(String(whatsappSession.lifecycle || ''))
+        ? (emailSession?.lifecycle && !['closed', 'opted_out', 'ineligible', 'human_owned'].includes(emailSession.lifecycle)
+          ? emailSession.lifecycle
+          : 'collecting')
+        : whatsappSession.lifecycle,
     });
   }
 
   const leadId = emailSession?.intake_created_lead_id || emailConversation.lead_id || null;
-  if (leadId) {
+  if (leadId && !phoneBelongsToOtherCase) {
     await writePhoneToLead(leadId, canonical);
     await whatsappStore.attachLeadToConversation(whatsappConversation.id, { lead_id: leadId });
     if (!nextSession.intake_created_lead_id) {
@@ -316,10 +343,11 @@ async function handleWhatsAppEmailContinue({
           return { handled: false, session: linked.session || session, conversation, linked: true };
         }
       }
+      const reopen = await reopenSessionForContinue(session);
       return {
         handled: true,
-        reply: continueConfirmationReply(language || session.language, session.email_continue_ask_kind || 'single'),
-        session,
+        reply: continueConfirmationReply(language || reopen.language || session.language, session.email_continue_ask_kind || 'single'),
+        session: reopen,
         conversation,
       };
     }
@@ -361,6 +389,7 @@ async function handleWhatsAppEmailContinue({
       email_continue_pending_id: pendingId,
       email_continue_asked_at: new Date().toISOString(),
       email_continue_ask_kind: askKind,
+      lifecycle: String(session.lifecycle || '') === 'ineligible' ? 'identifying' : session.lifecycle,
     });
     return {
       handled: true,
@@ -373,6 +402,11 @@ async function handleWhatsAppEmailContinue({
     console.warn('Email WhatsApp continue handling failed:', error.message || error);
     return { handled: false, session, conversation };
   }
+}
+
+async function reopenSessionForContinue(session) {
+  if (!session?.id || String(session.lifecycle || '') !== 'ineligible') return session;
+  return whatsappStore.updateSession(session.id, { lifecycle: 'identifying' });
 }
 
 async function resumeEmailAfterWhatsAppPause(conversation, session) {

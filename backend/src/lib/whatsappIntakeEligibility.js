@@ -43,7 +43,11 @@ function evaluateIntakeEligibility({
 
   const testBypass = isAuthorizedTestPhone(phone, config);
   if (!testBypass) {
-    if (linkedToExistingCase && !intakeOwnsLinkedLead(session, linkedLeadId)) {
+    if (
+      linkedToExistingCase
+      && !intakeOwnsLinkedLead(session, linkedLeadId)
+      && !session?.email_intake_conversation_id
+    ) {
       return { eligible: false, reason: 'existing_case' };
     }
     if (leadStage != null && Number(leadStage) >= 60) {

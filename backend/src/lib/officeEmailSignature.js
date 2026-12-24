@@ -237,7 +237,7 @@ function renderSocialUnderPhoto(settings) {
 function contactItemCells(item, topGapPx = 0) {
   const iconTop = 3 + 2 + topGapPx;
   const textTop = 3 + topGapPx;
-  const wrap = item.fullWidth ? 'white-space:nowrap;' : '';
+  const wrap = item.fullWidth ? 'white-space:normal;' : '';
   return `<td width="${ICON_PX}" valign="top" style="width:${ICON_PX}px;padding:${iconTop}px 7px 3px 0;vertical-align:top;line-height:0;font-size:0;">${imgTag(item.iconPath, ICON_PX, ICON_PX, '', 'object-fit:contain;vertical-align:middle;')}</td>
           <td valign="top" style="padding:${textTop}px 0 3px 0;vertical-align:top;font-family:${FONT};font-size:${CONTACT_FONT_PX}px;line-height:${CONTACT_LINE_PX}px;color:${NAVY};${wrap}">${item.contentHtml}</td>`;
 }
@@ -383,14 +383,21 @@ function buildSignatureHtml({ settings, employee, profile }) {
     : '';
   const columnCount = 2 + (ruleCols ? 3 : 0) + (brandingCol ? 1 : 0);
   const detailsWidth = '100%';
-  const addressRow = addressHtml
+  const socialHtml = renderSocialUnderPhoto(settings);
+  const addressSpan = Math.max(1, columnCount - 1);
+  const addressRow = addressHtml || socialHtml
     ? `<tr>
-        <td colspan="${columnCount}" style="padding:10px 4px 0 4px;">
-          <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+        <td width="${leftColWidth}" valign="middle" align="center" style="width:${leftColWidth}px;padding:${PHOTO_SOCIAL_GAP_PX}px 16px 0 4px;vertical-align:middle;text-align:center;">
+          ${socialHtml}
+        </td>
+        <td colspan="${addressSpan}" valign="middle" style="padding:2px 4px 0 0;vertical-align:middle;">
+          ${addressHtml
+            ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:collapse;">
             <tr>
               ${contactItemCells({ iconPath: '/signature-icons/pin.png?v=4', contentHtml: addressHtml, fullWidth: true })}
             </tr>
-          </table>
+          </table>`
+            : ''}
         </td>
       </tr>`
     : '';
@@ -412,16 +419,7 @@ function buildSignatureHtml({ settings, employee, profile }) {
       <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;background-color:${BOX_BG};width:100%;max-width:100%;">
         <tr>
           <td width="${leftColWidth}" valign="middle" align="left" style="width:${leftColWidth}px;padding:4px 16px 4px 4px;vertical-align:middle;text-align:left;">
-            <table role="presentation" cellpadding="0" cellspacing="0" border="0">
-              <tr>
-                <td valign="top" align="left" style="vertical-align:top;text-align:left;">${photoBlock}</td>
-              </tr>
-              <tr>
-                <td valign="top" align="center" style="vertical-align:top;text-align:center;padding-top:${PHOTO_SOCIAL_GAP_PX}px;">
-                  ${renderSocialUnderPhoto(settings)}
-                </td>
-              </tr>
-            </table>
+            ${photoBlock}
           </td>
           <td width="${detailsWidth}" valign="middle" style="width:${detailsWidth};vertical-align:middle;padding:4px 0;">
             <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;">

@@ -192,6 +192,12 @@ async function ensureSession(conversation, phone, config) {
   let session = await store.getActiveSession(conversation.id);
   if (session) return session;
   const latest = await store.getLatestSession(conversation.id);
+  if (latest && latest.lifecycle === 'ineligible' && isAuthorizedTestPhone(phone, config)) {
+    return store.createSession(conversation, {
+      landing_source: TEST_NEW_INQUIRY_SOURCE,
+      client_name: null,
+    });
+  }
   if (latest && (latest.lifecycle === 'ineligible' || latest.lifecycle === 'opted_out')) {
     return latest;
   }
@@ -267,6 +273,17 @@ async function processInboundJob(job) {
     });
   }
 
+  const continueResult = await handleWhatsAppEmailContinue({
+    conversation,
+    session,
+    phone,
+    messages,
+    latestInbound,
+    language: session.language || latestInbound?.detectedLanguage || '',
+  });
+  session = continueResult.session || session;
+  modelMessages = selectCurrentIntakeMessages(messages, session);
+
   const eligibility = evaluateIntakeEligibility({
     phone,
     message: latestInbound,
@@ -277,7 +294,7 @@ async function processInboundJob(job) {
     leadStage: crmLink.leadStage ?? job.payload?.leadStage,
   });
 
-  if (!eligibility.eligible) {
+  if (!eligibility.eligible && !continueResult.handled && !continueResult.linked) {
     if (session.lifecycle !== 'ineligible' && !isAuthorizedTestPhone(phone, config)) {
       await store.updateSession(session.id, { lifecycle: 'ineligible' });
     }
@@ -298,15 +315,6 @@ async function processInboundJob(job) {
     return;
   }
 
-  const continueResult = await handleWhatsAppEmailContinue({
-    conversation,
-    session,
-    phone,
-    messages,
-    latestInbound,
-    language: session.language || latestInbound?.detectedLanguage || '',
-  });
-  session = continueResult.session || session;
   if (continueResult.handled) {
     if (mode === 'copilot' && continueResult.reply) {
       await require('../config/supabase').from('whatsapp_intake_suggestions').insert({

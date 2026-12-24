@@ -46,5 +46,10 @@ describe('email WhatsApp continue', () => {
       lifecycle: 'collecting',
       inquiry_summary: 'Needs a translation',
     }, [{ direction: 'in' }]), false);
+    assert.equal(whatsappSessionLooksFresh({ lifecycle: 'ineligible' }, [
+      { direction: 'in' },
+      { direction: 'in' },
+      { direction: 'in' },
+    ]), true);
   });
 });
