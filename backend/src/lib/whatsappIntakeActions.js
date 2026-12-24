@@ -101,6 +101,10 @@ function clientAskedToBookMeeting(text) {
   return /(book|schedule|appointment|לקבוע|לתאם|want (to )?(a |the )?meeting|רוצה.{0,16}פגישה|встреч|записаться|зустріч|موعد| rendez-vous|rendez-vous|cita|reunión|termin|reunião)/i.test(String(text || ''));
 }
 
+function clientAskedForConsultation(text) {
+  return /(initial consultation|consultation|your availability|availability for|ייעוץ|פגישת ייעוץ)/i.test(String(text || ''));
+}
+
 function clientAskedMeetingCost(text, session) {
   const value = String(text || '');
   const asksCost = /\b(free|paid|cost|price|fee|charge|payment|how much)\b|חינם|בחינם|בתשלום|עלות|מחיר|כמה עולה|תשלום/i.test(value);
@@ -111,7 +115,8 @@ function clientAskedMeetingCost(text, session) {
 
 function clientAskedForMeeting(text) {
   const value = String(text || '');
-  if (clientAskedMeetingCost(value) && !clientAskedToBookMeeting(value)) return false;
+  if (clientAskedToBookMeeting(value) || clientAskedForConsultation(value)) return true;
+  if (clientAskedMeetingCost(value)) return false;
   return /(meeting|appointment|schedule|book|פגישה|לקבוע|לתאם|встреч|зустріч|موعد|rendez-vous|cita|termin|reunião)/i.test(value);
 }
 
@@ -626,6 +631,7 @@ module.exports = {
   shouldCreateIntakeLead,
   shouldOfferIntakeMeeting,
   clientAskedForMeeting,
+  clientAskedForConsultation,
   clientAskedMeetingCost,
   clientAskedToBookMeeting,
   meetingOfferText,

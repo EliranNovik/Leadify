@@ -12,6 +12,7 @@ router.use((req, res, next) => {
   next();
 });
 
+router.get('/continue-whatsapp/:token', controller.continueWhatsApp);
 router.get('/runtime', requireStaff, controller.getRuntime);
 router.get('/session', requireStaff, controller.getSession);
 router.post('/takeover', requireStaff, controller.takeover);

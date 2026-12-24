@@ -360,6 +360,7 @@ function mapEmailRow(row) {
     client_id: row.client_id || null,
     legacy_id: row.legacy_id || null,
     contact_id: row.contact_id || null,
+    attachments: row.attachments || [],
   };
 }
 
@@ -373,7 +374,7 @@ async function loadConversationMessages(senderEmail) {
 
   const { data: incomingRaw, error: inError } = await supabase
     .from('emails')
-    .select('id, message_id, sender_name, sender_email, recipient_list, subject, body_html, body_preview, sent_at, direction, client_id, legacy_id, contact_id')
+    .select('id, message_id, sender_name, sender_email, recipient_list, subject, body_html, body_preview, sent_at, direction, client_id, legacy_id, contact_id, attachments')
     .eq('sender_email', sender)
     .eq('direction', 'incoming')
     .gte('sent_at', since)
@@ -393,7 +394,7 @@ async function loadConversationMessages(senderEmail) {
   } else {
     const { data: outgoingRaw, error: outError } = await supabase
       .from('emails')
-      .select('id, message_id, sender_name, sender_email, recipient_list, subject, body_html, body_preview, sent_at, direction, client_id, legacy_id, contact_id')
+      .select('id, message_id, sender_name, sender_email, recipient_list, subject, body_html, body_preview, sent_at, direction, client_id, legacy_id, contact_id, attachments')
       .eq('direction', 'outgoing')
       .gte('sent_at', since)
       .order('sent_at', { ascending: false })

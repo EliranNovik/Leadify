@@ -71,6 +71,12 @@ async function createEmailIntakeLead({ conversation, session, messages, category
 
   await store.attachLeadToConversation(conversation.id, { lead_id: created.id });
   try {
+    const { linkEmailThreadToLead } = require('./emailIntakeAttachmentService');
+    await linkEmailThreadToLead(senderEmail, created.id);
+  } catch (error) {
+    console.warn('Email intake could not link emails to the new lead:', error.message);
+  }
+  try {
     await store.updateSession(session.id, { intake_created_lead_id: created.id });
   } catch (error) {
     console.warn('Email intake could not store created lead id:', error.message);

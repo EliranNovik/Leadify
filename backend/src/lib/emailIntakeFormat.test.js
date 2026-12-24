@@ -5,12 +5,18 @@ const {
   appendWhatsAppContinue,
   combineEmailIntakeAndMeeting,
   tidyEmailIntakeReply,
+  polishEmailIntakeReply,
+  applyEmailKeywordBold,
   replyLanguage,
   EMAIL_REPLY_FORMAT_RULES,
   OFFICE_WHATSAPP_LINK,
-  OFFICE_WHATSAPP_DISPLAY,
   OFFICE_WHATSAPP_GREEN,
+  ensureEmailMeetingLocationOffer,
+  resolveEmailClientName,
+  ensureEmailClientGreeting,
   OFFICE_WHATSAPP_ICON,
+  emailLooksClearEnough,
+  shapeClearEmailIntakeReply,
 } = require('./emailIntakeFormat');
 
 describe('email intake format', () => {
@@ -24,11 +30,17 @@ describe('email intake format', () => {
     assert.match(html, /supporting documents/);
   });
 
-  it('always appends a WhatsApp continue button with the office number', () => {
+  it('always appends a WhatsApp continue button without showing the office number', () => {
     const html = appendWhatsAppContinue(formatIntakeEmailReply('Thank you for your inquiry.'), 'en');
     assert.match(html, /data-email-whatsapp-continue/);
-    assert.match(html, new RegExp(OFFICE_WHATSAPP_DISPLAY.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.doesNotMatch(html, /\+972 55-278-0162/);
     assert.match(html, new RegExp(OFFICE_WHATSAPP_LINK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    const tracked = appendWhatsAppContinue(formatIntakeEmailReply('Thank you for your inquiry.'), 'en', {
+      href: 'https://leadify-crm-backend.onrender.com/api/email-intake/continue-whatsapp/abc123',
+      code: 'K7M2QP',
+    });
+    assert.match(tracked, /continue-whatsapp\/abc123/);
+    assert.match(tracked, /send code K7M2QP/);
     assert.match(html, /Continue on WhatsApp/);
     assert.match(html, new RegExp(OFFICE_WHATSAPP_GREEN));
     assert.match(html, new RegExp(OFFICE_WHATSAPP_ICON.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -76,7 +88,145 @@ describe('email intake format', () => {
 
   it('tells email intake to batch questions and allow a meeting early', () => {
     assert.match(EMAIL_REPLY_FORMAT_RULES, /ask the useful remaining intake questions together/i);
-    assert.match(EMAIL_REPLY_FORMAT_RULES, /If the client asks to book a meeting, answer that request/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /If the client asks to book a meeting, asks for availability, or asks for a consultation/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /start the meeting during collecting/i);
+  });
+
+  it('treats a clear translation email as ready without intake questions', () => {
+    const output = {
+      classification: { status: 'matched', categoryId: 105, confidence: 0.92 },
+      eligibilityPlausible: true,
+      enoughInformation: true,
+      intake: { summary: 'Client requests a notarized translation of their birth certificate and asks how to proceed.' },
+    };
+    assert.equal(emailLooksClearEnough({
+      output,
+      categoryName: 'Notarized translat',
+      inboundText: 'Hello, I need a notarized translation of my birth certificate from Hebrew to English.',
+      categoryConfig: [],
+      messages: [],
+    }), true);
+    const reply = shapeClearEmailIntakeReply({
+      output,
+      language: 'en',
+      alreadyIntroduced: false,
+      categoryName: 'Notarized translat',
+      clientName: 'Jane Cohen',
+    });
+    assert.match(reply, /^Dear Jane Cohen,/);
+    assert.match(reply, /I understand that you need a notarized translation of your birth certificate/i);
+    assert.match(reply, /usual next steps/i);
+    assert.match(reply, /explain more/i);
+    assert.doesNotMatch(reply, /\?/);
+    assert.ok(reply.length < 520);
+  });
+
+  it('does not treat the client name as the requested service', () => {
+    const reply = shapeClearEmailIntakeReply({
+      output: {
+        classification: { status: 'matched', categoryId: 121, confidence: 0.92 },
+        eligibilityPlausible: true,
+        enoughInformation: true,
+        intake: {
+          clientName: 'Bernhard',
+          summary: 'Bernhard seeks an initial consultation, a pre-submission review of your conversion-based Aliyah paperwork, and information on fees for further assistance.',
+        },
+      },
+      language: 'en',
+      alreadyIntroduced: false,
+      categoryName: 'Aliyah',
+      clientName: 'Bernhard',
+    });
+    assert.match(reply, /^Dear Bernhard,/);
+    assert.match(reply, /I understand that you need an initial consultation/i);
+    assert.doesNotMatch(reply, /need a bernhard/i);
+    assert.doesNotMatch(reply, /bernhard seeks/i);
+  });
+
+  it('does not reshape a later meeting-time reply as a new clear intake', () => {
+    assert.equal(emailLooksClearEnough({
+      output: {
+        classification: { status: 'matched', categoryId: 105, confidence: 0.92 },
+        eligibilityPlausible: true,
+        enoughInformation: true,
+      },
+      categoryName: 'Notarized translat',
+      inboundText: '16:30',
+      categoryConfig: [],
+      messages: [{ direction: 'out', message: 'Would you like to book a meeting with the office?' }],
+    }), false);
+  });
+
+  it('still asks questions when a citizenship email is not yet clear', () => {
+    assert.equal(emailLooksClearEnough({
+      output: {
+        classification: { status: 'matched', categoryId: 121, confidence: 0.9 },
+        eligibilityPlausible: true,
+        enoughInformation: false,
+        intake: { summary: 'Wants a German passport' },
+      },
+      categoryName: 'Lived bef 1933,le af',
+      inboundText: 'Hi, I am interested in a German passport.',
+      categoryConfig: [],
+      messages: [],
+    }), false);
+  });
+
+  it('greets the client by a name taken from the email', () => {
+    assert.equal(resolveEmailClientName({
+      senderName: 'Jane Cohen',
+      senderEmail: 'jane.cohen@example.com',
+      inboundText: 'Hello, I need a notarized translation.',
+    }), 'Jane Cohen');
+    assert.equal(resolveEmailClientName({
+      senderName: 'jane.cohen@example.com',
+      senderEmail: 'jane.cohen@example.com',
+      inboundText: 'My name is David Levi.\nI need a translation.',
+    }), 'David Levi');
+    assert.equal(resolveEmailClientName({
+      senderName: 'jane.cohen@example.com',
+      senderEmail: 'jane.cohen@example.com',
+      inboundText: 'I am interested in a German passport.',
+    }), '');
+    assert.equal(resolveEmailClientName({
+      senderName: 'Account Display Name',
+      senderEmail: 'client@example.com',
+      inboundText: 'Hello, I need help.',
+    }), 'Account Display Name');
+    const reply = ensureEmailClientGreeting('Thank you for your email.\n\nI understand that you need a translation.', {
+      language: 'en',
+      senderName: 'Jane Cohen',
+      inboundText: 'Hello, I need a translation.',
+    });
+    assert.match(reply, /^Dear Jane Cohen,/);
+    assert.doesNotMatch(reply, /Thank you for your email/);
+  });
+
+  it('asks Ramat Gan or online when offering an email meeting', () => {
+    const reply = ensureEmailMeetingLocationOffer(
+      'I understand that you need a notarized translation.\n\nIn the meantime, would you like to book a meeting with the office to discuss the case?',
+      'en',
+    );
+    assert.match(reply, /Ramat Gan/);
+    assert.match(reply, /or online/i);
+    assert.doesNotMatch(reply, /would you like to book a meeting/i);
+    const bookedAsk = ensureEmailMeetingLocationOffer(
+      'I understand that you need An initial consultation.\n\nYou may send the documents to this email. We will review them with your inquiry.\n\nThe meeting is mostly free. The office will contact you before the meeting and let you know.',
+      'en',
+      { askDateTime: true },
+    );
+    const polished = applyEmailKeywordBold(polishEmailIntakeReply(bookedAsk));
+    assert.match(polished, /you need an initial consultation/i);
+    assert.match(polished, /To arrange the meeting/);
+    assert.match(polished, /\*Ramat Gan\*/);
+    assert.match(polished, /or online/i);
+    assert.match(polished, /\*date and time\*/i);
+    assert.doesNotMatch(polished, /\*meeting\*/i);
+    assert.doesNotMatch(polished, /you need An/);
+  });
+
+  it('tells email intake to skip questions when the first email is already clear', () => {
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /enoughInformation true/);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /do not start with intake questions/i);
   });
 });

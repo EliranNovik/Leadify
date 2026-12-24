@@ -4,9 +4,22 @@ const { sendIntakeEmail } = require('./emailIntakeSend');
 const { validateStructuredOutput, messageLooksLikeOptOut, completenessScore } = require('../lib/whatsappIntakeValidate');
 const { nextLifecycleAfterModel, canCreateCopilotSuggestion, canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
 const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
-const { combineEmailIntakeAndMeeting } = require('../lib/emailIntakeFormat');
+const {
+  combineEmailIntakeAndMeeting,
+  emailLooksClearEnough,
+  shapeClearEmailIntakeReply,
+  replyLanguage,
+  resolveEmailClientName,
+  ensureEmailClientGreeting,
+} = require('../lib/emailIntakeFormat');
+const { ensureEmailDocumentAcknowledgement } = require('../lib/emailIntakeAttachments');
+const {
+  prepareEmailIntakeAttachments,
+  fileEmailIntakeAttachmentsToLead,
+} = require('./emailIntakeAttachmentService');
 const { runIntakeCrmActions } = require('./whatsappIntakeCrmActions');
 const { createEmailIntakeLead } = require('./emailIntakeLeadService');
+const { resumeEmailAfterWhatsAppPause } = require('./emailWhatsAppContinueService');
 const {
   datasetForEmail,
   automationModeForEmail,
@@ -76,7 +89,8 @@ async function processInboundJob(job) {
 
   const conversation = await store.getOrCreateConversation(senderEmail, dataset);
   let session = await ensureSession(conversation);
-  const messages = await store.loadConversationMessages(senderEmail);
+  let messages = await store.loadConversationMessages(senderEmail);
+  messages = await prepareEmailIntakeAttachments(messages, { model: config.model });
   const latestInbound = [...messages].reverse().find((row) => row.direction === 'in');
   const inboundText = latestInbound?.message || '';
   const latestOutbound = [...messages].reverse().find((row) => row.direction === 'out');
@@ -96,8 +110,17 @@ async function processInboundJob(job) {
     return;
   }
 
+  if (session.lifecycle === 'paused' && session.handover_reason === 'continued_on_whatsapp') {
+    session = await resumeEmailAfterWhatsAppPause(conversation, session);
+  }
+
   const linked = Boolean(latestInbound?.client_id || latestInbound?.legacy_id || latestInbound?.contact_id);
-  if (linked && dataset === 'production' && !isAuthorizedTestEmail(senderEmail, config)) {
+  const intakeOwnsLead = Boolean(
+    session.intake_created_lead_id
+    && conversation.lead_id
+    && String(session.intake_created_lead_id) === String(conversation.lead_id),
+  );
+  if (linked && dataset === 'production' && !isAuthorizedTestEmail(senderEmail, config) && !intakeOwnsLead) {
     await skipWithoutReply({
       job,
       session,
@@ -108,7 +131,6 @@ async function processInboundJob(job) {
     });
     return;
   }
-
   if (session.lifecycle === 'human_owned' || session.lifecycle === 'paused') {
     await store.finishJob(job.id, 'succeeded');
     return;
@@ -192,13 +214,32 @@ async function processInboundJob(job) {
     return;
   }
 
+  const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+  const clearEnough = emailLooksClearEnough({
+    output,
+    categoryName,
+    inboundText,
+    categoryConfig,
+    messages,
+  });
+  if (clearEnough) {
+    output.enoughInformation = true;
+    output.intakeStatus = 'ready_for_review';
+  }
+
   const nextLifecycle = nextLifecycleAfterModel(session.lifecycle, output);
   const updated = await store.updateSession(session.id, {
     lifecycle: nextLifecycle,
     classification_status: overrideId ? 'matched' : output.classification.status,
     category_id: categoryId,
     confidence: output.classification.confidence,
-    client_name: output.intake.clientName || session.client_name || latestInbound?.sender_name || null,
+    client_name: resolveEmailClientName({
+      senderName: latestInbound?.sender_name,
+      senderEmail: latestInbound?.sender_email || senderEmail,
+      inboundText,
+      modelName: output.intake.clientName,
+      sessionName: session.client_name,
+    }) || session.client_name || null,
     language: output.intake.language || session.language,
     inquiry_summary: output.intake.summary || session.inquiry_summary,
     desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
@@ -246,7 +287,21 @@ async function processInboundJob(job) {
     );
   }
 
-  const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+  if (clearEnough) {
+    output.reply = shapeClearEmailIntakeReply({
+      output,
+      language: replyLanguage(updated, inboundText),
+      alreadyIntroduced: conversationAlreadyIntroduced(messages),
+      categoryName,
+      clientName: resolveEmailClientName({
+        senderName: latestInbound?.sender_name,
+        senderEmail: latestInbound?.sender_email || senderEmail,
+        inboundText,
+        modelName: output.intake.clientName,
+        sessionName: updated.client_name,
+      }),
+    });
+  }
   const modelReply = output.reply;
   if (!shouldDeclineOfficeCategory(referralDecision) && !shouldSendPartnerReferral(referralDecision)) {
     const persistCrm = dataset === 'production' || isAuthorizedTestEmail(senderEmail, config);
@@ -272,12 +327,35 @@ async function processInboundJob(job) {
       updated.intake_meeting_id = crm.session.intake_meeting_id;
     }
     if (crm.reply) {
-      output.reply = questionState.phase === 'collecting'
+      output.reply = !clearEnough && questionState.phase === 'collecting'
         ? combineEmailIntakeAndMeeting(modelReply, crm.reply)
         : crm.reply;
     }
+    if (persistCrm && mode === 'autopilot' && updated.intake_created_lead_id) {
+      try {
+        await fileEmailIntakeAttachmentsToLead({
+          senderEmail,
+          leadId: updated.intake_created_lead_id,
+          messages,
+        });
+      } catch (error) {
+        console.warn('Email intake could not file attachments on the lead:', error.message || error);
+      }
+    }
   }
-  output.reply = require('../lib/emailIntakeFormat').tidyEmailIntakeReply(output.reply);
+  output.reply = ensureEmailDocumentAcknowledgement(output.reply, inboundText, replyLanguage(updated, inboundText), { messages });
+  output.reply = ensureEmailClientGreeting(output.reply, {
+    language: replyLanguage(updated, inboundText),
+    alreadyIntroduced: conversationAlreadyIntroduced(messages),
+    senderName: latestInbound?.sender_name,
+    senderEmail: latestInbound?.sender_email || senderEmail,
+    inboundText,
+    modelName: output.intake.clientName,
+    sessionName: updated.client_name,
+  });
+  output.reply = require('../lib/emailIntakeFormat').polishEmailIntakeReply(
+    require('../lib/emailIntakeFormat').tidyEmailIntakeReply(output.reply),
+  );
   if (!updated.intake_meeting_id) {
     output.reply = require('../lib/whatsappIntakeActions').stripModelBookingConfirm(output.reply);
   }

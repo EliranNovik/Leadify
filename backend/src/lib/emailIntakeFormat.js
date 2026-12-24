@@ -1,3 +1,6 @@
+const { isOfficeDeclinedCategory, partnerReferralRow } = require('./whatsappIntakePartnerReferral');
+const { continueBackupLine } = require('./emailWhatsAppContinue');
+
 const OFFICE_WHATSAPP_DISPLAY = '+972 55-278-0162';
 const OFFICE_WHATSAPP_DIGITS = '972552780162';
 const OFFICE_WHATSAPP_LINK = `https://wa.me/${OFFICE_WHATSAPP_DIGITS}`;
@@ -40,18 +43,18 @@ function applyEmailKeywordBold(text) {
   const phrases = [
     'German citizenship',
     'German passport',
-    'legal team',
+    'notarized translation',
     'Ramat Gan',
     'date and time',
-    'current city',
+    'mostly free',
     'אזרחות גרמנית',
     'דרכון גרמני',
-    'הצוות המשפטי',
+    'תרגום נוטריוני',
     'רמת גן',
     'תאריך ושעה',
+    'לרוב ללא עלות',
   ];
   for (const phrase of phrases) next = boldEmailPhrase(next, phrase);
-  next = next.replace(/(^|[^*\w])(city|meeting|עיר|פגישה)(?![*\w])/gi, '$1*$2*');
   return next.replace(/\*{2,}/g, '*');
 }
 
@@ -134,8 +137,7 @@ function tidyEmailIntakeReply(text) {
     rest.push(paragraph);
   }
 
-  const hebrew = /[\u0590-\u05FF]/.test(String(text || ''));
-  const keptMeetingQuestions = hebrew ? meetingQuestions.slice(0, 1) : meetingQuestions;
+  const keptMeetingQuestions = meetingQuestions;
   const hasMeetingQuestions = keptMeetingQuestions.length > 0;
   const body = hasMeetingQuestions
     ? rest.map(stripHandoverSentences).filter(Boolean)
@@ -147,7 +149,91 @@ function tidyEmailIntakeReply(text) {
         ? 'אם יש לכם שאלות בינתיים, אני כאן כדי לעזור.'
         : 'I remain available if you have any questions in the meantime.']
       : [];
-  return [...body, ...keptMeetingQuestions, ...closing].join('\n\n').trim();
+  return polishEmailIntakeReply([...body, ...keptMeetingQuestions, ...closing].join('\n\n').trim());
+}
+
+function normalizeNeedCasing(text) {
+  return String(text || '')
+    .replace(/\byou need An\b/g, 'you need an')
+    .replace(/\byou need A\b/g, 'you need a')
+    .replace(/\byou need The\b/g, 'you need the');
+}
+
+function mergeRelatedEmailParagraphs(paragraphs) {
+  const merged = [];
+  for (const paragraph of paragraphs) {
+    const previous = merged[merged.length - 1] || '';
+    const canJoinDocuments = /understand that you need|מבין שאתם זקוקים/i.test(previous)
+      && /send the documents to this email|לשלוח את המסמכים למייל/i.test(paragraph);
+    if (canJoinDocuments) {
+      merged[merged.length - 1] = `${previous} ${paragraph}`;
+      continue;
+    }
+    merged.push(paragraph);
+  }
+  return merged;
+}
+
+function professionalMeetingBlock(meetingQuestions, hebrew) {
+  const joined = meetingQuestions.join('\n');
+  const hasLocation = /(ramat gan|רמת גן)/i.test(joined);
+  const hasDateTime = /(date and time|תאריך ושעה)/i.test(joined);
+  if (hasLocation && hasDateTime) {
+    return hebrew
+      ? [
+        'כדי לקבוע את הפגישה, אנא השיבו על הפרטים הבאים:',
+        'האם תרצו להיפגש במשרד ברמת גן, או אונליין?',
+        'איזה תאריך ושעה יתאימו לכם?',
+      ]
+      : [
+        'To arrange the meeting, please reply with the following:',
+        'Would you prefer to meet at our office in Ramat Gan, or online?',
+        'What date and time would work best?',
+      ];
+  }
+  if (hasLocation) {
+    return hebrew
+      ? ['האם תרצו להיפגש במשרד ברמת גן, או אונליין?']
+      : ['Would you prefer to meet at our office in Ramat Gan, or online?'];
+  }
+  return meetingQuestions;
+}
+
+function polishEmailIntakeReply(text) {
+  const hebrew = /[\u0590-\u05FF]/.test(String(text || ''));
+  let next = normalizeNeedCasing(text)
+    .replace(
+      /The meeting is \*?mostly free\*?\. The office will contact you before the meeting and let you know\./gi,
+      'The consultation is mostly free. The office will contact you beforehand and let you know.',
+    )
+    .replace(
+      /הפגישה \*?לרוב ללא עלות\*?\. המשרד ייצור איתכם קשר לפני הפגישה ויעדכן אתכם\./g,
+      'הייעוץ לרוב ללא עלות. המשרד ייצור איתכם קשר לפני כן ויעדכן אתכם.',
+    );
+  const paragraphs = next
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  if (!paragraphs.length) return '';
+
+  const meetingQuestions = [];
+  const rest = [];
+  for (const paragraph of paragraphs) {
+    if (
+      isMeetingQuestionParagraph(paragraph)
+      || /^(או אונליין|or online)\??$/i.test(paragraph)
+      || /to arrange the meeting|כדי לקבוע את הפגישה/i.test(paragraph)
+    ) {
+      meetingQuestions.push(paragraph);
+      continue;
+    }
+    rest.push(paragraph);
+  }
+
+  const body = mergeRelatedEmailParagraphs(rest.filter((paragraph) => !isAvailabilityParagraph(paragraph)));
+  const closing = paragraphs.filter(isAvailabilityParagraph).slice(0, 1);
+  const meetingBlock = meetingQuestions.length ? professionalMeetingBlock(meetingQuestions, hebrew) : [];
+  return [...body, ...meetingBlock, ...closing].join('\n\n').trim();
 }
 
 function emailMeetingPlaceAndTimeQuestion(language) {
@@ -158,6 +244,28 @@ function emailMeetingPlaceAndTimeQuestion(language) {
     return 'באיזו *עיר* אתם נמצאים כעת?\n\nאיזה *תאריך ושעה* יתאימו לכם לפגישה?';
   }
   return 'Which *city* are you currently in?\n\nWhat *date and time* would work best for the meeting?';
+}
+
+function isGenericEmailMeetingOffer(paragraph) {
+  return /(would you like to book a \*?meeting\*?|האם תרצו לקבוע \*?פגישה\*?)/i.test(String(paragraph || ''));
+}
+
+function ensureEmailMeetingLocationOffer(reply, language, { askDateTime = false } = {}) {
+  const { meetingLocationQuestion, meetingDateTimeQuestion } = require('./whatsappIntakeActions');
+  const kept = String(reply || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph && !isGenericEmailMeetingOffer(paragraph) && !isMeetingQuestionParagraph(paragraph));
+  const text = kept.join('\n\n').trim();
+  const questions = [meetingLocationQuestion(language)];
+  if (askDateTime) questions.push(meetingDateTimeQuestion(language));
+  if (
+    !askDateTime
+    && /(ramat gan|רמת גן).{0,40}(online|אונליין)|(online|אונליין).{0,40}(ramat gan|רמת גן)/i.test(String(reply || ''))
+  ) {
+    return tidyEmailIntakeReply(String(reply || '').replace(/(would you like to book a \*?meeting\*?[^.?\n]*\??|האם תרצו לקבוע \*?פגישה\*?[^.?\n]*\??)/gi, '').trim());
+  }
+  return tidyEmailIntakeReply([text, ...questions].filter(Boolean).join('\n\n'));
 }
 
 function ensureEmailMeetingPlaceAndTime(reply, language) {
@@ -171,7 +279,7 @@ function ensureEmailMeetingPlaceAndTime(reply, language) {
 }
 
 function formatIntakeEmailReply(text) {
-  const cleaned = applyEmailKeywordBold(tidyEmailIntakeReply(cleanReplyText(text)));
+  const cleaned = applyEmailKeywordBold(polishEmailIntakeReply(tidyEmailIntakeReply(cleanReplyText(text))));
   if (!cleaned) return '';
   return cleaned
     .split(/\n{2,}/)
@@ -187,7 +295,7 @@ function replyLanguage(session, text) {
   return 'en';
 }
 
-function whatsappContinueHtml(language) {
+function whatsappContinueHtml(language, continueInfo = {}) {
   const hebrew = language === 'he';
   const question = hebrew
     ? 'אם נוח לכם, אפשר להמשיך את השיחה בוואטסאפ.'
@@ -195,31 +303,33 @@ function whatsappContinueHtml(language) {
   const button = hebrew ? 'המשך בוואטסאפ' : 'Continue on WhatsApp';
   const align = hebrew ? 'right' : 'left';
   const dir = hebrew ? 'rtl' : 'ltr';
+  const href = continueInfo.href || OFFICE_WHATSAPP_LINK;
+  const backup = continueInfo.code ? continueBackupLine(continueInfo.code, language) : '';
   return `<table role="presentation" data-email-whatsapp-continue="1" cellpadding="0" cellspacing="0" border="0" width="100%" dir="${dir}" style="border-collapse:collapse;margin:18px 0 8px 0;">
     <tr>
       <td align="${align}" style="padding:14px 0 0 0;border-top:1px solid #E5E7EB;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:20px;color:#1B2A4A;text-align:${align};">
-        <p style="margin:0 0 8px 0;">${escapeHtml(question)}</p>
-        <p style="margin:0 0 12px 0;font-weight:700;">${escapeHtml(OFFICE_WHATSAPP_DISPLAY)}</p>
+        <p style="margin:0 0 12px 0;">${escapeHtml(question)}</p>
         <table role="presentation" cellpadding="0" cellspacing="0" border="0">
           <tr>
             <td bgcolor="${OFFICE_WHATSAPP_GREEN}" style="background-color:${OFFICE_WHATSAPP_GREEN};border-radius:8px;">
-              <a href="${OFFICE_WHATSAPP_LINK}" target="_blank" style="display:inline-block;padding:11px 16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:18px;color:#ffffff;text-decoration:none;font-weight:700;background-color:${OFFICE_WHATSAPP_GREEN};border-radius:8px;">
+              <a href="${escapeHtml(href)}" target="_blank" style="display:inline-block;padding:11px 16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:18px;color:#ffffff;text-decoration:none;font-weight:700;background-color:${OFFICE_WHATSAPP_GREEN};border-radius:8px;">
                 <img src="${OFFICE_WHATSAPP_ICON}" width="18" height="18" alt="" border="0" style="display:inline-block;width:18px;height:18px;border:0;outline:none;text-decoration:none;vertical-align:middle;margin-${hebrew ? 'left' : 'right'}:8px;" />
                 <span style="vertical-align:middle;color:#ffffff;">${escapeHtml(button)}</span>
               </a>
             </td>
           </tr>
         </table>
+        ${backup ? `<p style="margin:10px 0 0 0;font-size:13px;line-height:18px;color:#4B5563;">${escapeHtml(backup)}</p>` : ''}
       </td>
     </tr>
   </table>`;
 }
 
-function appendWhatsAppContinue(html, language) {
+function appendWhatsAppContinue(html, language, continueInfo = {}) {
   const body = String(html || '');
-  if (!body) return whatsappContinueHtml(language);
+  if (!body) return whatsappContinueHtml(language, continueInfo);
   if (body.includes('data-email-whatsapp-continue')) return body;
-  return `${body}${whatsappContinueHtml(language)}`;
+  return `${body}${whatsappContinueHtml(language, continueInfo)}`;
 }
 
 function combineEmailIntakeAndMeeting(intakeReply, meetingReply) {
@@ -244,21 +354,296 @@ function replySubject(subject) {
   return /^re:/i.test(value) ? value : `Re: ${value}`;
 }
 
+function isHebrewEmailLanguage(language) {
+  const value = String(language || '').toLowerCase();
+  return value.startsWith('he') || value.includes('hebrew') || value.includes('עבר');
+}
+
+function isSimpleEmailService(categoryName) {
+  return /(translat|notar|apostille|power of attorney|\bpoa\b|document acquisition|doc\.?\s*acqui|background check|\bfbi\b|תרגום|נוטריון|ייפוי כוח|אפוסטיל)/i.test(
+    String(categoryName || ''),
+  );
+}
+
+function inboundLooksLikeMeetingDetail(text) {
+  const value = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!value) return false;
+  if (value.length > 80) return false;
+  return /^(yes|no|ok|okay|sure|online|teams|ramat gan|רמת גן|אונליין|כן|לא)[\s!.]*$/i.test(value)
+    || /^\d{1,2}[:.]\d{2}(\s|$)/.test(value)
+    || /^(sunday|monday|tuesday|wednesday|thursday|friday|saturday|יום )/i.test(value);
+}
+
+function inboundRequestsSimpleService(text, categoryName) {
+  if (!isSimpleEmailService(categoryName)) return false;
+  return /(translat|notar|apostille|power of attorney|\bpoa\b|document|background check|\bfbi\b|תרגום|נוטריון|ייפוי כוח|אפוסטיל|מסמך)/i.test(
+    String(text || ''),
+  );
+}
+
+function conversationAlreadyOfferedMeeting(messages) {
+  return (messages || []).some((row) => {
+    if (String(row?.direction || '') !== 'out') return false;
+    return /(book a \*?meeting\*?|would you like to book|which \*?city\*?|date and time|ramat gan|לקבוע פגישה|פגישה עם המשרד|תאריך ושעה|רמת גן)/i.test(
+      String(row.message || row.text || row.transcript || ''),
+    );
+  });
+}
+
+function emailLooksClearEnough({
+  output,
+  categoryName,
+  inboundText,
+  categoryConfig,
+  messages,
+} = {}) {
+  if (inboundLooksLikeMeetingDetail(inboundText)) return false;
+  if (conversationAlreadyOfferedMeeting(messages)) return false;
+  if (String(output?.classification?.status || '') !== 'matched') return false;
+  if (output?.eligibilityPlausible !== true) return false;
+  const confidence = output?.classification?.confidence;
+  if (confidence != null && confidence !== '' && Number(confidence) < 0.75) return false;
+  const categoryId = output?.classification?.categoryId;
+  if (isOfficeDeclinedCategory(categoryConfig, categoryId) || partnerReferralRow(categoryConfig, categoryId)) return false;
+  if (output?.enoughInformation === true) return true;
+  return inboundRequestsSimpleService(inboundText, categoryName);
+}
+
+function fallbackEmailNeedPhrase(categoryName, language) {
+  const category = String(categoryName || '').trim();
+  if (category) {
+    return isHebrewEmailLanguage(language)
+      ? `סיוע בנושא ${category}`
+      : `assistance with ${category}`;
+  }
+  return isHebrewEmailLanguage(language) ? 'הפנייה ששלחתם' : 'the matter described in your email';
+}
+
+function stripNeedSummaryLead(summary, clientName) {
+  let text = String(summary || '').replace(/\s+/g, ' ').trim();
+  const escapedName = usableClientName(clientName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const englishSubject = escapedName
+    ? `(?:(?:the\\s+)?(?:client|sender|applicant|inquirer)|${escapedName}|[A-Z][A-Za-z'’-]+(?:\\s+[A-Z][A-Za-z'’-]+){0,3})`
+    : `(?:(?:the\\s+)?(?:client|sender|applicant|inquirer)|[A-Z][A-Za-z'’-]+(?:\\s+[A-Z][A-Za-z'’-]+){0,3})`;
+  text = text.replace(
+    new RegExp(`^${englishSubject}\\s+(?:is\\s+)?(?:seeking|seeks|requesting|requests|wanting|wants|needing|needs|asking for|asks for|asked for|would like|inquires about|enquires about)\\s+`, 'i'),
+    '',
+  );
+  text = text.replace(
+    /^(?:(?:the\s+)?(?:client|sender|applicant|inquirer))\s+(?:is\s+)?(?:seeking|seeks|requesting|requests|wanting|wants|needing|needs|asking for|asks for|asked for|would like)\s+/i,
+    '',
+  );
+  if (escapedName) {
+    text = text.replace(
+      new RegExp(`^${escapedName}\\s+(מבקש|מבקשת|צריך|צריכה|מעוניין|מעוניינת)\\s+`, 'u'),
+      '',
+    );
+  }
+  return text
+    .replace(/^(הלקוח|הלקוחה|הפונה)\s+(מבקש|מבקשת|צריך|צריכה|מעוניין|מעוניינת)\s+/u, '')
+    .trim();
+}
+
+function needPhraseLooksLikeSentence(summary) {
+  return /\b(seeks|seeking|wants|wanting|requests|requesting|needs|needing|would like|is asking)\b/i.test(summary)
+    || /(מבקש|מבקשת|מעוניין|מעוניינת)\s/u.test(summary);
+}
+
+function clearEmailNeedPhrase(output, categoryName, language, clientName) {
+  let summary = stripNeedSummaryLead(
+    output?.intake?.summary || output?.intake?.desiredOutcome || '',
+    clientName || output?.intake?.clientName,
+  );
+  summary = summary
+    .replace(/\s+and asks how to proceed\.?$/i, '')
+    .replace(/\s+והנחיות להמשך\.?$/u, '')
+    .replace(/\btheir\b/gi, 'your')
+    .replace(/\b(his|her)\b/gi, 'your')
+    .replace(/שלו(?=\s|$|[.,])/g, 'שלכם')
+    .replace(/שלה(?=\s|$|[.,])/g, 'שלכם')
+    .replace(/[.]+$/, '')
+    .trim();
+  if (summary && !needPhraseLooksLikeSentence(summary)) {
+    if (!isHebrewEmailLanguage(language) && /^(a|an|the)\b/i.test(summary)) {
+      summary = summary.charAt(0).toLowerCase() + summary.slice(1);
+    } else if (
+      !isHebrewEmailLanguage(language)
+      && !/^(help|assistance|information|review|consultation|legal)\b/i.test(summary)
+    ) {
+      summary = `a ${summary.charAt(0).toLowerCase()}${summary.slice(1)}`;
+    }
+    return summary.slice(0, 180);
+  }
+  return fallbackEmailNeedPhrase(categoryName, language);
+}
+
+function clearEmailProcedureSentence(categoryName, language) {
+  const name = String(categoryName || '');
+  const hebrew = isHebrewEmailLanguage(language);
+  if (/(translat|תרגום)/i.test(name)) {
+    return hebrew
+      ? 'המשרד יכול לבדוק את המסמכים ולהסביר את הליך *התרגום הנוטריוני* ואת השלבים הבאים.'
+      : 'The office can review the documents and explain the *notarized translation* procedure and the usual next steps.';
+  }
+  if (/(notar|נוטריון|apostille|אפוסטיל)/i.test(name)) {
+    return hebrew
+      ? 'המשרד יכול לבדוק את המסמכים ולהסביר את הליך האישור והשלבים הבאים.'
+      : 'The office can review the documents and explain the certification procedure and the usual next steps.';
+  }
+  if (/(power of attorney|\bpoa\b|ייפוי כוח)/i.test(name)) {
+    return hebrew
+      ? 'המשרד יכול להסביר את הליך *ייפוי הכוח* ואת המסמכים הנדרשים בדרך כלל.'
+      : 'The office can explain the *power of attorney* procedure and the documents usually required.';
+  }
+  if (/(document acquisition|doc\.?\s*acqui|background check|\bfbi\b|מסמך)/i.test(name)) {
+    return hebrew
+      ? 'המשרד יכול להסביר כיצד מתבצע הטיפול במסמכים ומה נדרש בדרך כלל.'
+      : 'The office can explain how the document work is handled and what is usually required.';
+  }
+  return hebrew
+    ? 'המשרד יכול לבדוק את הפנייה ולהסביר את ההליך המקובל בתיק מסוג זה.'
+    : 'The office can review the matter and explain the usual procedure for this type of case.';
+}
+
+function usableClientName(value) {
+  const name = String(value || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/["']/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!name || name.includes('@') || name.length < 2 || name.length > 60) return '';
+  if (/^(client|unknown|user|sender|test|email lead|intake assistant)$/i.test(name)) return '';
+  if (!/[A-Za-z\u0590-\u05FF]/.test(name)) return '';
+  return name;
+}
+
+function looksLikePersonName(value) {
+  const name = usableClientName(value);
+  if (!name) return '';
+  const parts = name.split(' ').filter(Boolean);
+  if (!parts.length || parts.length > 4) return '';
+  if (parts.some((part) => /^(interested|writing|looking|asking|contacting|need|needs)$/i.test(part))) return '';
+  return name;
+}
+
+function extractNameFromEmailBody(text) {
+  const source = String(text || '');
+  const labeled = source.match(/(?:my name is|this is|i am|i'm)\s+([A-Za-z\u0590-\u05FF'’-]+(?:\s+[A-Za-z\u0590-\u05FF'’-]+){0,3})/i);
+  if (labeled && labeled[1].split(/\s+/).every((part) => /^[A-Z\u0590-\u05FF]/.test(part))) {
+    return looksLikePersonName(labeled[1]);
+  }
+  const hebrew = source.match(/(?:שמי|קוראים לי)\s+([^\n,]{2,40})/);
+  if (hebrew) return looksLikePersonName(hebrew[1]);
+  const lines = source.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  const last = lines[lines.length - 1] || '';
+  if (/^(thanks|thank you|best|regards|sincerely|בברכה|תודה)[,!.]?$/i.test(lines[lines.length - 2] || '')) {
+    return looksLikePersonName(last);
+  }
+  return '';
+}
+
+function accountNameFromEmail(senderName, senderEmail) {
+  const name = usableClientName(senderName);
+  const email = String(senderEmail || '').trim().toLowerCase();
+  if (!name) return '';
+  if (email && name.toLowerCase() === email) return '';
+  if (email && name.toLowerCase() === email.split('@')[0]) return '';
+  return name;
+}
+
+function resolveEmailClientName({
+  senderName,
+  senderEmail,
+  inboundText,
+  modelName,
+  sessionName,
+} = {}) {
+  return accountNameFromEmail(senderName, senderEmail)
+    || extractNameFromEmailBody(inboundText)
+    || looksLikePersonName(modelName)
+    || looksLikePersonName(sessionName)
+    || '';
+}
+
+function emailClientGreeting(name, language) {
+  const hebrew = isHebrewEmailLanguage(language);
+  const safeName = usableClientName(name);
+  if (hebrew) return safeName ? `שלום ${safeName},` : 'שלום,';
+  return safeName ? `Dear ${safeName},` : 'Hello,';
+}
+
+function isEmailGreetingParagraph(paragraph) {
+  return /^(dear\b.+|hello\b.*|hi\b.*|thank you for your email\.?|שלום\b.*)$/i.test(String(paragraph || '').trim());
+}
+
+function ensureEmailClientGreeting(reply, {
+  language,
+  alreadyIntroduced = false,
+  senderName,
+  senderEmail,
+  inboundText,
+  modelName,
+  sessionName,
+} = {}) {
+  if (alreadyIntroduced) return String(reply || '').trim();
+  const name = resolveEmailClientName({ senderName, senderEmail, inboundText, modelName, sessionName });
+  const greeting = emailClientGreeting(name, language);
+  const paragraphs = String(reply || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean)
+    .filter((paragraph, index) => !(index === 0 && isEmailGreetingParagraph(paragraph)));
+  const intro = isHebrewEmailLanguage(language)
+    ? 'אני העוזר הווירטואלי של המשרד.'
+    : 'I am the firm’s virtual intake assistant.';
+  const hasIntro = paragraphs.some((paragraph) => /virtual intake assistant|העוזר הווירטואלי/i.test(paragraph));
+  return [greeting, hasIntro ? '' : intro, ...paragraphs].filter(Boolean).join('\n\n');
+}
+
+function shapeClearEmailIntakeReply({
+  output,
+  language,
+  alreadyIntroduced = false,
+  categoryName,
+  clientName,
+} = {}) {
+  const hebrew = isHebrewEmailLanguage(language);
+  const need = clearEmailNeedPhrase(output, categoryName, language, clientName);
+  const procedure = clearEmailProcedureSentence(categoryName, language);
+  const explain = hebrew ? 'אוכל להרחיב אם תרצו.' : 'I can explain more if you wish.';
+  const acknowledgement = hebrew
+    ? `אני מבין שאתם זקוקים ל${need.startsWith('סיוע') || need.startsWith('הפנייה') ? need : `*${need}*`}.`
+    : `I understand that you need ${need}.`;
+  const intro = alreadyIntroduced
+    ? ''
+    : `${emailClientGreeting(clientName, language)}\n\n${hebrew ? 'אני העוזר הווירטואלי של המשרד.' : 'I am the firm’s virtual intake assistant.'}`;
+  return [intro, acknowledgement, `${procedure} ${explain}`].filter(Boolean).join('\n\n');
+}
+
 const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - Write a professional law-office email with a clear structure and real line breaks.
 - Use this order: a short greeting only on the first reply, a brief acknowledgement of what the client wrote, then the questions and any meeting next step.
+- Keep the email calm and formal. Do not bold ordinary words such as meeting or city. Bold only the details the client must notice, such as Ramat Gan, date and time, or mostly free.
+- Put meeting questions in one short block. Ask Ramat Gan or online in one sentence, then ask for the date and time.
+- On the first reply, greet the client by name when the email account has a display name, the same name shown on the Email Leads contact panel. A name written in the message may also be used. Do not invent a name from an email address. If no name is available, use Hello or שלום.
 - Separate the greeting, the acknowledgement, the questions, and the meeting step with a blank line.
 - Email must not become a long back-and-forth. In each collecting email, ask the useful remaining intake questions together, usually 3 or 4, and never more than the remaining question allowance.
 - Do not ask one intake question and wait for the next email if other useful questions can already be asked.
 - Do not save obvious follow-up questions for a later email.
+- If the email already contains enough information to match a category and eligibility looks plausible, set enoughInformation true. This includes simpler services such as notarized translation, notarization, apostille, document acquisition, power of attorney, or a background check, and any other case whose first email already states a clear qualifying need.
+- When enoughInformation is true, do not start with intake questions. Write a short formal email: acknowledge the need in one summarized phrase, add one or two sentences about the usual procedure, offer to explain more, and leave the meeting step to the usual meeting flow.
+- Keep intake.summary as a short noun phrase of the request, such as "an initial consultation and a review of the Aliyah paperwork". Do not start the summary with the client's name or with "the client seeks".
+- Keep that clear-case email short. Do not add a questionnaire, a long case analysis, or legal advice.
 - Put each question on its own line. Number the questions when you ask more than one.
 - Mark important words and the matter in bold with single asterisks, for example *German citizenship*, *meeting*, *city*, or *date and time*. Do not bold a whole sentence.
 - Do not use markdown headings, HTML, slang, emoji, or exclamation marks.
 - Introduce yourself only once per sender, in the first reply. Later replies must not greet again or repeat who you are.
 - While collecting, do not keep saying that the legal team will review the matter.
 - You do not need every fact before moving forward. If the direction already looks correct for the matched category, continue with the remaining useful questions and allow a meeting in the same email.
-- If the client asks to book a meeting, answer that request in this email. Do not ignore it and do not continue only with more intake questions.
-- If eligibility looks plausible, you may start the meeting during collecting. Ask the current city and the preferred date and time together in the same email, and keep any remaining intake questions with them.
+- If the client asks to book a meeting, asks for availability, or asks for a consultation, answer that request in this email. Ask whether they prefer the *Ramat Gan* office or online, and ask for the *date and time* so the meeting can be booked. Do not ignore it and do not continue only with more intake questions. A fee question does not cancel that meeting request.
+- If the client offers to share documents, acknowledge that offer and tell them they may send the documents to this email. If attachments are already included, read them and thank the client for sending them.
+- Client messages may include attachment readings. Treat that material as part of the client email. Do not say you cannot open attachments. Do not give legal advice about a document.
+- If eligibility looks plausible, you may start the meeting during collecting. Ask whether they prefer the meeting at the *Ramat Gan* office or online. If the client already asked for a meeting or consultation, also ask for the *date and time*. Do not ask only whether they want a meeting. After they choose, continue with the next missing meeting detail.
 - Put those meeting questions together. Write "I remain available if you have any questions in the meantime." only once, as the last line of the email.
 - If the story is far-fetched or does not fit the category, do not offer or book a meeting.
 - After 2 collecting emails, stop asking new intake questions. If a meeting is already in progress, continue only the meeting step. Otherwise say once that you are moving the inquiry to the team and that they will get back to the client.
@@ -273,10 +658,17 @@ module.exports = {
   formatIntakeEmailReply,
   combineEmailIntakeAndMeeting,
   tidyEmailIntakeReply,
+  polishEmailIntakeReply,
   applyEmailKeywordBold,
   ensureEmailMeetingPlaceAndTime,
+  ensureEmailMeetingLocationOffer,
   replySubject,
   replyLanguage,
+  isSimpleEmailService,
+  emailLooksClearEnough,
+  shapeClearEmailIntakeReply,
+  resolveEmailClientName,
+  ensureEmailClientGreeting,
   whatsappContinueHtml,
   appendWhatsAppContinue,
   EMAIL_REPLY_FORMAT_RULES,

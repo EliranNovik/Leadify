@@ -39,6 +39,7 @@ const {
   parseMeetingLocationChoice,
   clientSaidAbroad,
 } = require('../lib/whatsappIntakeActions');
+const { ensureEmailMeetingLocationOffer } = require('../lib/emailIntakeFormat');
 const { resolveClientPlace, looksLikeCurrentLocationAnswer } = require('../lib/whatsappIntakePlace');
 const { createIntakeLead } = require('./whatsappIntakeLeadService');
 const { bookIntakeMeeting, upcomingOfficeSlots, clientSlotAvailable, offeredSlotsForDate, officeSlotsForAvailability, loadMeetingById, findLeadMeetingAt } = require('./whatsappIntakeMeetingService');
@@ -372,7 +373,7 @@ async function runIntakeCrmActions({
   }
 
   reply = withCostAnswer(reply);
-  if (askedCost) {
+  if (askedCost && !askedToBook) {
     result.reply = reply;
     result.session = nextSession;
     return result;
@@ -383,7 +384,9 @@ async function runIntakeCrmActions({
       reply = [reply, abroadOfficeReply(language)].filter(Boolean).join('\n\n');
     }
   }
-  if (bookingInProgress && locationStep === 'office_or_online') {
+  if (bookingInProgress && channel === 'email' && !location) {
+    reply = ensureEmailMeetingLocationOffer(reply, language, { askDateTime: true });
+  } else if (bookingInProgress && locationStep === 'office_or_online') {
     reply = ensureMeetingLocationQuestion(reply, language);
   } else if (bookingInProgress && locationStep === 'israel_presence') {
     reply = ensureIsraelPresenceQuestion(reply, language);
@@ -404,10 +407,22 @@ async function runIntakeCrmActions({
   }
   if (channel !== 'email' && bookingInProgress) reply = keepOneMeetingQuestion(reply);
   result.reply = reply;
+  if (bookingInProgress && !nextSession.meeting_offer_asked_at) {
+    nextSession.meeting_offer_asked_at = new Date().toISOString();
+    if (persist && !optionsPrepareOnly && session?.id) {
+      try {
+        await sessionStore.updateSession(session.id, { meeting_offer_asked_at: nextSession.meeting_offer_asked_at });
+      } catch (error) {
+        console.warn('Intake could not store meeting offer:', error.message);
+      }
+    }
+  }
 
   if (optionsPrepareOnly) {
     if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
-      result.reply = ensureMeetingOffer(reply, language);
+      result.reply = channel === 'email'
+        ? ensureEmailMeetingLocationOffer(reply, language, { askDateTime: askedToBook })
+        : ensureMeetingOffer(reply, language);
       result.offeredMeeting = true;
     }
     result.session = nextSession;
@@ -625,7 +640,9 @@ async function runIntakeCrmActions({
   }
 
   if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
-    result.reply = ensureMeetingOffer(reply, language);
+    result.reply = channel === 'email'
+      ? ensureEmailMeetingLocationOffer(reply, language, { askDateTime: askedToBook })
+      : ensureMeetingOffer(reply, language);
     result.offeredMeeting = true;
     if (persist) {
       try {

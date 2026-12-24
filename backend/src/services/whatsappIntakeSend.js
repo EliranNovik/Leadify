@@ -100,7 +100,7 @@ async function sendIntakeText({ conversation, session, suggestion, phone, reply,
   reply = preserveReply
     ? normalizeWhatsAppMarkup(reply)
     : formatIntakeWhatsAppReply(reply, {
-      alreadyIntroduced: conversationAlreadyIntroduced(currentMessages),
+      alreadyIntroduced: conversationAlreadyIntroduced(currentMessages, session),
       alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(currentMessages),
       phase: questionState.phase,
       remainingQuestions: questionState.remainingQuestions,

@@ -9,12 +9,19 @@ const GRAY = '#6B7280';
 const GOLD = '#C4A574';
 const DIVIDER = '#E5E7EB';
 const FONT = 'Arial, Helvetica, sans-serif';
-const SIGNATURE_WIDTH = 740;
 const PHOTO_PX = 120;
 const SOCIAL_PX = 28;
 const SOCIAL_GAP_PX = 8;
 const PHOTO_SOCIAL_GAP_PX = 8;
-const ICON_PX = 13;
+const ICON_PX = 15;
+const NAME_FONT_PX = 20;
+const NAME_LINE_PX = 24;
+const ROLE_FONT_PX = 14;
+const ROLE_LINE_PX = 18;
+const CONTACT_FONT_PX = 14;
+const CONTACT_LINE_PX = 20;
+const DISCLAIMER_FONT_PX = 12;
+const DISCLAIMER_LINE_PX = 16;
 const LOGO_WIDTH = 180;
 const LOGO_HEIGHT = 69;
 const DUNS_WIDTH = 81;
@@ -232,7 +239,7 @@ function contactItemCells(item, topGapPx = 0) {
   const textTop = 3 + topGapPx;
   const wrap = item.fullWidth ? 'white-space:nowrap;' : '';
   return `<td width="${ICON_PX}" valign="top" style="width:${ICON_PX}px;padding:${iconTop}px 7px 3px 0;vertical-align:top;line-height:0;font-size:0;">${imgTag(item.iconPath, ICON_PX, ICON_PX, '', 'object-fit:contain;vertical-align:middle;')}</td>
-          <td valign="top" style="padding:${textTop}px 0 3px 0;vertical-align:top;font-family:${FONT};font-size:12px;line-height:17px;color:${NAVY};${wrap}">${item.contentHtml}</td>`;
+          <td valign="top" style="padding:${textTop}px 0 3px 0;vertical-align:top;font-family:${FONT};font-size:${CONTACT_FONT_PX}px;line-height:${CONTACT_LINE_PX}px;color:${NAVY};${wrap}">${item.contentHtml}</td>`;
 }
 
 function renderContactGrid(items) {
@@ -375,11 +382,7 @@ function buildSignatureHtml({ settings, employee, profile }) {
     <td width="14" style="width:14px;font-size:0;line-height:0;">&nbsp;</td>`
     : '';
   const columnCount = 2 + (ruleCols ? 3 : 0) + (brandingCol ? 1 : 0);
-  const innerWidth = SIGNATURE_WIDTH - BOX_PAD_PX * 2;
-  const detailsWidth = Math.max(
-    240,
-    innerWidth - (leftColWidth + 4 + 16) - (ruleCols ? 29 : 0) - (brandingCol ? brandingWidth + 6 : 0),
-  );
+  const detailsWidth = '100%';
   const addressRow = addressHtml
     ? `<tr>
         <td colspan="${columnCount}" style="padding:10px 4px 0 4px;">
@@ -396,17 +399,17 @@ function buildSignatureHtml({ settings, employee, profile }) {
         <td colspan="${columnCount}" style="padding:14px 0 0 0;">
           <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;width:100%;">
             <tr>
-              <td style="border:1px solid ${DIVIDER};background-color:#ffffff;padding:8px;font-family:${FONT};font-size:10px;line-height:14px;color:${NAVY};text-align:justify;">${disclaimer}</td>
+              <td style="border:1px solid ${DIVIDER};background-color:#ffffff;padding:10px;font-family:${FONT};font-size:${DISCLAIMER_FONT_PX}px;line-height:${DISCLAIMER_LINE_PX}px;color:${NAVY};text-align:justify;">${disclaimer}</td>
             </tr>
           </table>
         </td>
       </tr>`
     : '';
 
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${SIGNATURE_WIDTH}" data-email-signature="1" style="border-collapse:separate;background-color:${BOX_BG};border:1px solid ${BOX_BORDER};border-radius:${BOX_RADIUS_PX}px;width:${SIGNATURE_WIDTH}px;max-width:${SIGNATURE_WIDTH}px;">
+  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" data-email-signature="1" style="border-collapse:separate;background-color:${BOX_BG};border:1px solid ${BOX_BORDER};border-radius:${BOX_RADIUS_PX}px;width:100%;max-width:100%;">
   <tr>
     <td style="padding:${BOX_PAD_PX}px;background-color:${BOX_BG};border-radius:${BOX_RADIUS_PX}px;">
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${innerWidth}" style="border-collapse:collapse;background-color:${BOX_BG};width:${innerWidth}px;max-width:${innerWidth}px;">
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;background-color:${BOX_BG};width:100%;max-width:100%;">
         <tr>
           <td width="${leftColWidth}" valign="middle" align="left" style="width:${leftColWidth}px;padding:4px 16px 4px 4px;vertical-align:middle;text-align:left;">
             <table role="presentation" cellpadding="0" cellspacing="0" border="0">
@@ -420,12 +423,12 @@ function buildSignatureHtml({ settings, employee, profile }) {
               </tr>
             </table>
           </td>
-          <td width="${detailsWidth}" valign="middle" style="width:${detailsWidth}px;vertical-align:middle;padding:4px 0;">
-            <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="${detailsWidth}" style="width:${detailsWidth}px;">
+          <td width="${detailsWidth}" valign="middle" style="width:${detailsWidth};vertical-align:middle;padding:4px 0;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;">
               <tr>
                 <td align="left" style="text-align:left;">
-                  <div style="font-family:${FONT};font-size:18px;line-height:22px;font-weight:700;color:${NAVY};letter-spacing:0.08em;text-transform:uppercase;">${escapeHtml(name)}</div>
-                  ${roleLine ? `<div style="font-family:${FONT};font-size:12px;line-height:16px;color:${GRAY};white-space:nowrap;">${roleLine}</div>` : ''}
+                  <div style="font-family:${FONT};font-size:${NAME_FONT_PX}px;line-height:${NAME_LINE_PX}px;font-weight:700;color:${NAVY};letter-spacing:0.08em;text-transform:uppercase;">${escapeHtml(name)}</div>
+                  ${roleLine ? `<div style="font-family:${FONT};font-size:${ROLE_FONT_PX}px;line-height:${ROLE_LINE_PX}px;color:${GRAY};white-space:nowrap;">${roleLine}</div>` : ''}
                 </td>
               </tr>
               <tr>
@@ -460,7 +463,7 @@ async function buildOfficeIntakeSignature() {
   const rendered = buildSignatureHtml(source);
   const prepared = rewriteSignatureImageUrls(rendered);
   cachedSignature = {
-    html: `<div><br></div><div data-email-signature="1">${prepared.html}</div>`,
+    html: `<div><br></div><div data-email-signature="1" style="width:100%;max-width:100%;">${prepared.html}</div>`,
     attachments: prepared.attachments,
     fromName: String(source.settings.company_name || 'Decker Pex & Co. Law Offices').trim(),
   };
@@ -472,4 +475,5 @@ module.exports = {
   buildOfficeIntakeSignature,
   publicSignatureAssetUrl,
   rewriteSignatureImageUrls,
+  buildSignatureHtml,
 };

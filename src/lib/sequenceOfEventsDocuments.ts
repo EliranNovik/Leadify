@@ -667,7 +667,19 @@ export async function fetchCaseCategoryDocumentCount(
       ...casePaths,
       ...uniqueSub.map((d) => d.path?.trim()).filter((p): p is string => Boolean(p)),
     ]);
+    const caseNames = new Set(
+      caseRows.map((row) => String(row.file_name || '').trim().toLowerCase()).filter(Boolean),
+    );
     emailCount = emailPaths.filter((p) => !known.has(p)).length;
+    if (caseNames.size) {
+      const emailFiles = await fetchLeadEmailAttachments({ clientId, leadNumber: lead });
+      emailCount = emailFiles.filter((file) => {
+        const path = String(file.storagePath || '').trim();
+        if (path && known.has(path)) return false;
+        const name = String(file.name || '').trim().toLowerCase();
+        return !name || !caseNames.has(name);
+      }).length;
+    }
   }
 
   return caseRows.length + uniqueSub.length + emailCount;
@@ -769,9 +781,16 @@ export async function fetchCaseCategoryDocuments(
       .map((d) => d.storagePath?.trim())
       .filter((p): p is string => Boolean(p)),
   );
+  const knownNames = new Set(
+    [...caseDocs, ...subEffortDocs]
+      .map((d) => String(d.name || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
   const emailDocs = mapEmailAttachmentsToCaseDocuments(emailFiles).filter((d) => {
     const p = d.storagePath?.trim();
-    return !p || !knownPaths.has(p);
+    if (p && knownPaths.has(p)) return false;
+    const name = String(d.name || '').trim().toLowerCase();
+    return !name || !knownNames.has(name);
   });
 
   return [...caseDocs, ...subEffortDocs, ...emailDocs].sort(

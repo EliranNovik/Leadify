@@ -26,9 +26,17 @@ const { createEmailIntakeLead } = require('../services/emailIntakeLeadService');
 const {
   combineEmailIntakeAndMeeting,
   tidyEmailIntakeReply,
+  polishEmailIntakeReply,
   applyEmailKeywordBold,
   replySubject,
+  replyLanguage,
+  emailLooksClearEnough,
+  shapeClearEmailIntakeReply,
+  resolveEmailClientName,
+  ensureEmailClientGreeting,
 } = require('../lib/emailIntakeFormat');
+const { ensureEmailDocumentAcknowledgement } = require('../lib/emailIntakeAttachments');
+const { prepareEmailIntakeAttachments } = require('../services/emailIntakeAttachmentService');
 
 function playgroundSession(raw) {
   const session = raw && typeof raw === 'object' ? raw : {};
@@ -271,14 +279,16 @@ exports.playground = async (req, res) => {
     const categoryConfig = await store.loadCategoryConfig();
     const incoming = Array.isArray(req.body.messages) ? req.body.messages : [];
     const session = playgroundSession(req.body.session);
-    const messages = incoming.map((row, index) => ({
+    let messages = incoming.map((row, index) => ({
       id: row.id || index + 1,
       direction: row.direction === 'out' ? 'out' : 'in',
       message: String(row.message || row.text || ''),
       sender_name: row.sender_name || (row.direction === 'out' ? 'Intake Assistant' : 'Client'),
       sent_at: row.sent_at || new Date().toISOString(),
       subject: row.subject || req.body.subject || null,
+      attachments: Array.isArray(row.attachments) ? row.attachments : [],
     }));
+    messages = await prepareEmailIntakeAttachments(messages, { model: config.model });
     const raw = await callIntakeModel({
       config,
       categories,
@@ -359,6 +369,31 @@ exports.playground = async (req, res) => {
     } else {
       const inbound = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
       const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+      const clearEnough = emailLooksClearEnough({
+        output,
+        categoryName,
+        inboundText: inbound?.message || '',
+        categoryConfig,
+        messages,
+      });
+      if (clearEnough) {
+        output.enoughInformation = true;
+        output.intakeStatus = 'ready_for_review';
+        nextSession.lifecycle = 'ready_for_review';
+        reply = shapeClearEmailIntakeReply({
+          output,
+          language: replyLanguage(nextSession, inbound?.message || reply),
+          alreadyIntroduced: conversationAlreadyIntroduced(messages),
+          categoryName,
+          clientName: resolveEmailClientName({
+            senderName: inbound?.sender_name,
+            senderEmail: inbound?.sender_email,
+            inboundText: inbound?.message || '',
+            modelName: output.intake.clientName,
+            sessionName: nextSession.client_name,
+          }),
+        });
+      }
       const modelReply = reply;
       const crm = await runIntakeCrmActions({
         conversation: { id: 'playground', sender_email: 'playground@example.com' },
@@ -376,14 +411,30 @@ exports.playground = async (req, res) => {
         createLead: createEmailIntakeLead,
       });
       if (crm.reply) {
-        reply = questionState.phase === 'collecting'
+        reply = !clearEnough && questionState.phase === 'collecting'
           ? combineEmailIntakeAndMeeting(modelReply, crm.reply)
           : crm.reply;
       }
       if (crm.session) Object.assign(nextSession, crm.session);
     }
 
-    reply = applyEmailKeywordBold(tidyEmailIntakeReply(reply));
+    const latestInbound = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
+    reply = ensureEmailDocumentAcknowledgement(
+      reply,
+      latestInbound?.message || '',
+      replyLanguage(nextSession, latestInbound?.message || reply),
+      { messages },
+    );
+    reply = ensureEmailClientGreeting(reply, {
+      language: replyLanguage(nextSession, latestInbound?.message || reply),
+      alreadyIntroduced: conversationAlreadyIntroduced(messages),
+      senderName: latestInbound?.sender_name,
+      senderEmail: latestInbound?.sender_email,
+      inboundText: latestInbound?.message || '',
+      modelName: output.intake.clientName,
+      sessionName: nextSession.client_name,
+    });
+    reply = applyEmailKeywordBold(polishEmailIntakeReply(tidyEmailIntakeReply(reply)));
     const subject = replySubject(req.body.subject || messages.find((row) => row.subject)?.subject);
     res.json({
       success: true,
@@ -397,6 +448,19 @@ exports.playground = async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message, sentEmail: false });
+  }
+};
+
+exports.continueWhatsApp = async (req, res) => {
+  try {
+    const { recordContinueClick } = require('../services/emailWhatsAppContinueService');
+    const result = await recordContinueClick(req.params.token, {
+      userAgent: req.get('user-agent'),
+    });
+    return res.redirect(302, result.redirect || 'https://wa.me/972552780162');
+  } catch (error) {
+    console.warn('Email WhatsApp continue redirect failed:', error.message || error);
+    return res.redirect(302, 'https://wa.me/972552780162');
   }
 };
 

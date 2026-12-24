@@ -4,6 +4,7 @@ const store = require('./emailIntakeStore');
 const {
   formatIntakeEmailReply,
   tidyEmailIntakeReply,
+  polishEmailIntakeReply,
   replySubject,
   replyLanguage,
   appendWhatsAppContinue,
@@ -11,6 +12,8 @@ const {
 const { buildOfficeIntakeSignature } = require('../lib/officeEmailSignature');
 const { canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
 const { automationModeForEmail } = require('../lib/emailIntakeTestMode');
+const { ensureContinueIdentity } = require('./emailWhatsAppContinueService');
+const { continueRedirectUrl } = require('../lib/emailWhatsAppContinue');
 
 function replyHash(text) {
   return crypto.createHash('sha256').update(String(text || '')).digest('hex');
@@ -42,11 +45,25 @@ async function sendIntakeEmail({
     return { ok: false, error: 'Office mailbox is not connected' };
   }
 
-  const plain = tidyEmailIntakeReply(String(reply || '').trim());
+  const plain = polishEmailIntakeReply(tidyEmailIntakeReply(String(reply || '').trim()));
   if (!plain) return { ok: false, error: 'Reply is empty' };
+  const language = replyLanguage(session, plain);
+  let continueInfo = {};
+  try {
+    const identified = await ensureContinueIdentity(conversation);
+    if (identified?.whatsapp_continue_code && identified?.whatsapp_continue_token) {
+      continueInfo = {
+        code: identified.whatsapp_continue_code,
+        href: continueRedirectUrl(identified.whatsapp_continue_token),
+      };
+    }
+  } catch (continueError) {
+    console.warn('Email WhatsApp continue identity unavailable:', continueError.message || continueError);
+  }
   let html = appendWhatsAppContinue(
     formatIntakeEmailReply(plain),
-    replyLanguage(session, plain),
+    language,
+    continueInfo,
   );
   let signatureAttachments = [];
   let fromName = 'Decker Pex & Co. Law Offices';

@@ -18,7 +18,8 @@ function isIntakeAssistantOutbound(row) {
   return INTRO_RE.test(messageText(row));
 }
 
-function conversationAlreadyIntroduced(messages) {
+function conversationAlreadyIntroduced(messages, session) {
+  if (String(session?.landing_source || '') === 'email_continue') return true;
   return (messages || []).some((row) => {
     if (String(row?.direction || '') !== 'out') return false;
     const sender = String(row.sender_name || row.sender || '').trim().toLowerCase();

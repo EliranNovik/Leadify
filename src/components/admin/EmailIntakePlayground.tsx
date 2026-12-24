@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
-import { Mail, RotateCcw, SendHorizontal } from 'lucide-react';
+import { Mail, Paperclip, RotateCcw, SendHorizontal, X } from 'lucide-react';
 import { FaWhatsapp } from 'react-icons/fa';
 import { supabase } from '../../lib/supabase';
 import { buildApiUrl } from '../../lib/api';
@@ -59,8 +59,10 @@ const EmailIntakePlayground: React.FC = () => {
   const [subject, setSubject] = useState('Immigration inquiry');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const threadRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
   const threadSubject = messages[0]?.subject || subject;
 
   useEffect(() => {
@@ -75,25 +77,55 @@ const EmailIntakePlayground: React.FC = () => {
     setSession(null);
     setSubject('Immigration inquiry');
     setDraft('');
+    setPendingFiles([]);
     inputRef.current?.focus();
   };
+
+  const readFileAsAttachment = (file: File) =>
+    new Promise<{ name: string; contentType: string; contentBase64: string }>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        resolve({
+          name: file.name,
+          contentType: file.type || 'application/octet-stream',
+          contentBase64: result.replace(/^data:[^;]+;base64,/, ''),
+        });
+      };
+      reader.onerror = () => reject(reader.error || new Error('Could not read attachment'));
+      reader.readAsDataURL(file);
+    });
 
   const sendClientEmail = async (raw?: { subject?: string; body?: string }) => {
     const text = String(raw?.body ?? draft).trim();
     const nextSubject = emailPlaygroundSubject(raw?.subject || threadSubject);
-    if (!text || sending) return;
+    if ((!text && !pendingFiles.length) || sending) return;
+    if (pendingFiles.some((file) => file.size > 3 * 1024 * 1024)) {
+      toast.error('Each playground attachment must be 3 MB or smaller');
+      return;
+    }
+
+    let attachments: PlaygroundMessage['attachments'] = [];
+    try {
+      attachments = await Promise.all(pendingFiles.slice(0, 4).map(readFileAsAttachment));
+    } catch (error) {
+      toast.error((error as Error).message || 'Could not read attachment');
+      return;
+    }
 
     const inbound: PlaygroundMessage = {
       id: messages.length + 1,
       direction: 'in',
-      message: text,
+      message: text || 'Please find the attached documents.',
       sender_name: 'Client',
       sent_at: new Date().toISOString(),
       subject: messages.length ? emailPlaygroundReplySubject(nextSubject) : nextSubject,
+      attachments,
     };
     const nextMessages = [...messages, inbound];
     setMessages(nextMessages);
     setDraft('');
+    setPendingFiles([]);
     setSending(true);
 
     try {
@@ -239,17 +271,32 @@ const EmailIntakePlayground: React.FC = () => {
                 >
                   <FormattedEmailText text={row.message} />
                 </div>
+                {incoming && row.attachments?.length ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {row.attachments.map((file) => (
+                      <span
+                        key={`${row.id}-${file.name}`}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-600"
+                      >
+                        <Paperclip className="h-3 w-3" />
+                        {file.name}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
                 {!incoming && !row.system && (
                   <>
                     <div className="mt-3 border-t border-blue-100 pt-3 text-sm text-slate-700">
                       <p>If you prefer, you can continue this conversation on WhatsApp.</p>
-                      <p className="mt-1 font-semibold">+972 55-278-0162</p>
                       <span className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-[#25D366] px-3 py-1.5 text-xs font-semibold text-white">
                         <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
                         Continue on WhatsApp
                       </span>
+                      <p className="mt-2 text-xs text-slate-500">
+                        If WhatsApp opens without this message, send the continue code shown in the email.
+                      </p>
                     </div>
-                    <div className="mt-3 rounded-xl border border-gray-200 bg-gray-100 px-3 py-2.5 text-xs leading-snug text-gray-500">
+                    <div className="mt-3 w-full rounded-xl border border-gray-200 bg-gray-100 px-4 py-3 text-sm leading-snug text-gray-600">
                       <p className="font-semibold text-gray-600">Ai Agent</p>
                       <p>Intake Assistant · Administration</p>
                       <p>{OFFICE_EMAIL}</p>
@@ -304,11 +351,55 @@ const EmailIntakePlayground: React.FC = () => {
           disabled={sending}
           onChange={(event) => setDraft(event.target.value)}
         />
-        <div className="flex justify-end">
+        {pendingFiles.length ? (
+          <div className="flex flex-wrap gap-1.5">
+            {pendingFiles.map((file) => (
+              <span
+                key={`${file.name}-${file.size}`}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-600"
+              >
+                <Paperclip className="h-3 w-3" />
+                {file.name}
+                <button
+                  type="button"
+                  className="text-slate-400 hover:text-slate-700"
+                  onClick={() => setPendingFiles((current) => current.filter((item) => item !== file))}
+                  aria-label={`Remove ${file.name}`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <input
+              ref={fileRef}
+              type="file"
+              className="hidden"
+              multiple
+              accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.txt,.csv,.docx,application/pdf,image/*"
+              onChange={(event) => {
+                const files = Array.from(event.target.files || []);
+                setPendingFiles((current) => [...current, ...files].slice(0, 4));
+                event.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm gap-1.5 text-slate-700"
+              disabled={sending}
+              onClick={() => fileRef.current?.click()}
+            >
+              <Paperclip className="h-4 w-4" />
+              Attach
+            </button>
+          </div>
           <button
             type="submit"
             className="btn btn-sm gap-2 bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-300"
-            disabled={sending || !draft.trim()}
+            disabled={sending || (!draft.trim() && !pendingFiles.length)}
           >
             <SendHorizontal className="h-4 w-4" />
             Send email

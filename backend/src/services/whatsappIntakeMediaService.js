@@ -192,4 +192,6 @@ module.exports = {
   detectedLanguageFromMessages,
   transcribeVoiceRow,
   analyzeMediaRow,
+  analyzeImageBuffer,
+  analyzePdfWithVision,
 };

@@ -1150,6 +1150,8 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(clientAskedForMeeting('Is the meeting free or paid?'), false);
     assert.equal(clientAskedForMeeting('I would like to book a meeting'), true);
     assert.equal(clientAskedForMeeting('Can we book a meeting?'), true);
+    assert.equal(clientAskedForMeeting('Could you please let me know your availability for an initial consultation, as well as your fee structure?'), true);
+    assert.equal(clientAskedMeetingCost('Could you please let me know your availability for an initial consultation, as well as your fee structure?'), true);
     assert.equal(clientAskedMeetingCost('Is it free?', { meeting_offer_asked_at: '2026-12-23T09:00:00.000Z' }), true);
     assert.match(meetingCostReply('en'), /mostly free/);
     assert.match(meetingCostReply('en'), /before the meeting/);

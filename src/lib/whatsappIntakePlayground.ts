@@ -8,6 +8,11 @@ export type PlaygroundMessage = {
   sent_at: string;
   subject?: string;
   system?: boolean;
+  attachments?: Array<{
+    name: string;
+    contentType?: string;
+    contentBase64?: string;
+  }>;
 };
 
 export type PlaygroundSession = {
