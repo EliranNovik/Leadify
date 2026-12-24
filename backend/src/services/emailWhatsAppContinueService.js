@@ -95,7 +95,7 @@ async function ensureContinueIdentity(conversation) {
 
 async function recordContinueClick(token, { userAgent } = {}) {
   const safeToken = String(token || '').trim();
-  if (!safeToken) return { ok: false, redirect: whatsappDeepLink('', 'en') };
+  if (!safeToken) return { ok: false, redirect: whatsappDeepLink('') };
   const { data: conversation, error } = await supabase
     .from('email_intake_conversations')
     .select('*')
@@ -107,8 +107,6 @@ async function recordContinueClick(token, { userAgent } = {}) {
   }
   if (!conversation) return { ok: false, redirect: 'https://wa.me/972552780162' };
 
-  const session = await emailStore.getActiveSession(conversation.id).catch(() => null);
-  const replyLanguage = session?.language || 'en';
   await supabase.from('email_intake_whatsapp_clicks').insert({
     conversation_id: conversation.id,
     continue_token: safeToken,
@@ -125,7 +123,7 @@ async function recordContinueClick(token, { userAgent } = {}) {
   return {
     ok: true,
     conversation,
-    redirect: whatsappDeepLink(conversation.whatsapp_continue_code, replyLanguage),
+    redirect: whatsappDeepLink(conversation.whatsapp_continue_code),
   };
 }
 

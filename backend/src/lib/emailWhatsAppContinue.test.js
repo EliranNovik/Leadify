@@ -19,6 +19,7 @@ describe('email WhatsApp continue', () => {
   it('creates a mixed continue code and finds it in a WhatsApp message', () => {
     const code = generateContinueCode();
     assert.equal(isContinueCodeShape(code), true);
+    assert.deepEqual(extractContinueCodes(code), [code]);
     assert.deepEqual(
       extractContinueCodes(`Hello, I am continuing from the office email. Code: ${code}`),
       [code],
@@ -26,9 +27,11 @@ describe('email WhatsApp continue', () => {
   });
 
   it('prefills WhatsApp and prints the backup code in the email', () => {
-    assert.match(continuePrefillText('K7M2QP', 'en'), /Code: K7M2QP/);
+    assert.equal(continuePrefillText('K7M2QP'), 'K7M2QP');
+    assert.equal(continuePrefillText('k7m2qp'), 'K7M2QP');
     assert.match(continueBackupLine('K7M2QP', 'en'), /send code K7M2QP/);
-    assert.match(whatsappDeepLink('K7M2QP', 'en'), /wa\.me\/972552780162\?text=/);
+    assert.equal(whatsappDeepLink('K7M2QP'), 'https://wa.me/972552780162?text=K7M2QP');
+    assert.doesNotMatch(whatsappDeepLink('K7M2QP'), /Hello|continuing|Code/);
     assert.match(continueRedirectUrl('tok_123'), /\/api\/email-intake\/continue-whatsapp\/tok_123$/);
   });
 

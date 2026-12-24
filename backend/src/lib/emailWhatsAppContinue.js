@@ -52,12 +52,8 @@ function isHebrewContinueLanguage(language) {
   return value.startsWith('he') || value.includes('hebrew') || value.includes('עבר');
 }
 
-function continuePrefillText(code, language) {
-  const safeCode = normalizeContinueCode(code);
-  if (isHebrewContinueLanguage(language)) {
-    return `שלום, אני ממשיך את הפנייה מהמייל. קוד: ${safeCode}`;
-  }
-  return `Hello, I am continuing from the office email. Code: ${safeCode}`;
+function continuePrefillText(code) {
+  return normalizeContinueCode(code);
 }
 
 function continueBackupLine(code, language) {
@@ -74,8 +70,9 @@ function continueRedirectUrl(token) {
   return `${continuePublicBaseUrl()}/api/email-intake/continue-whatsapp/${encodeURIComponent(safeToken)}`;
 }
 
-function whatsappDeepLink(code, language) {
-  const text = continuePrefillText(code, language);
+function whatsappDeepLink(code) {
+  const text = continuePrefillText(code);
+  if (!text) return `https://wa.me/${OFFICE_WHATSAPP_DIGITS}`;
   return `https://wa.me/${OFFICE_WHATSAPP_DIGITS}?text=${encodeURIComponent(text)}`;
 }
 

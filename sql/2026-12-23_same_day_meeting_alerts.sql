@@ -26,6 +26,8 @@ COMMENT ON TABLE public.same_day_meeting_alerts IS
 CREATE OR REPLACE FUNCTION public.enqueue_same_day_meeting_alert()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   jerusalem_today date;
@@ -47,26 +49,33 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  INSERT INTO public.same_day_meeting_alerts (
-    meeting_id,
-    client_id,
-    legacy_lead_id,
-    meeting_date,
-    meeting_time,
-    meeting_location
-  ) VALUES (
-    NEW.id,
-    NEW.client_id,
-    NEW.legacy_lead_id,
-    NEW.meeting_date,
-    NEW.meeting_time,
-    NEW.meeting_location
-  )
-  ON CONFLICT (meeting_id) DO NOTHING;
+  BEGIN
+    INSERT INTO public.same_day_meeting_alerts (
+      meeting_id,
+      client_id,
+      legacy_lead_id,
+      meeting_date,
+      meeting_time,
+      meeting_location
+    ) VALUES (
+      NEW.id,
+      NEW.client_id,
+      NEW.legacy_lead_id,
+      NEW.meeting_date,
+      NEW.meeting_time,
+      NEW.meeting_location
+    )
+    ON CONFLICT (meeting_id) DO NOTHING;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'same-day meeting alert failed for meeting %: %', NEW.id, SQLERRM;
+  END;
 
   RETURN NEW;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.enqueue_same_day_meeting_alert() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.enqueue_same_day_meeting_alert() TO authenticated, anon, service_role;
 
 DROP TRIGGER IF EXISTS meetings_same_day_alert ON public.meetings;
 CREATE TRIGGER meetings_same_day_alert
