@@ -2,8 +2,8 @@ const sameDayMeetingAlertService = require('../services/sameDayMeetingAlertServi
 
 function requireAlertEmployee(req, res) {
   const employeeId = Number(req.staffUserRow?.employee_id);
-  if (employeeId !== sameDayMeetingAlertService.ALERT_EMPLOYEE_ID) {
-    res.status(403).json({ success: false, error: 'This alert is only for employee 1' });
+  if (!sameDayMeetingAlertService.isAlertEmployee(employeeId)) {
+    res.status(403).json({ success: false, error: 'This alert is only for employees 1 and 3' });
     return false;
   }
   return true;
@@ -12,7 +12,7 @@ function requireAlertEmployee(req, res) {
 async function listPending(req, res) {
   try {
     if (!requireAlertEmployee(req, res)) return;
-    const alerts = await sameDayMeetingAlertService.listPendingAlerts();
+    const alerts = await sameDayMeetingAlertService.listPendingAlerts(req.staffUserRow.employee_id);
     res.json({ success: true, alerts });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message || 'Could not load same-day meeting alerts' });

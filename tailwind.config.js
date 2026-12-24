@@ -35,9 +35,14 @@ module.exports = {
           '0%': { strokeDashoffset: '100' },
           '100%': { strokeDashoffset: '0' },
         },
+        'translate-menu-in': {
+          '0%': { opacity: '0', transform: 'translateY(-6px) scale(0.96)' },
+          '100%': { opacity: '1', transform: 'translateY(0) scale(1)' },
+        },
       },
       animation: {
         'fade-in': 'fade-in 0.5s ease-out',
+        'translate-menu-in': 'translate-menu-in 160ms ease-out',
         'handler-ring-draw': 'handler-ring-draw 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards',
       },
     },

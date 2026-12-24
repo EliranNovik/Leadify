@@ -188,6 +188,12 @@ import { resolveWhatsAppOutgoingSenderUi } from '../../lib/pexWhatsAppChat';
 import { COMPOSE_ACTION_BUTTON_CLASS, COMPOSE_ACTION_BUTTON_STYLE, COMPOSE_SEND_BUTTON_CLASS, COMPOSE_CC_TOGGLE_CLASS } from '../signature/ComposeSignaturePreview';
 import { EmailMessageActionsDropdown } from './EmailMessageActionsDropdown';
 import { WhatsAppMessageActionsDropdown } from './WhatsAppMessageActionsDropdown';
+import {
+  InteractionTranslateCardShell,
+  InteractionTranslateFloatingButton,
+  InteractionTranslatePanel,
+  InteractionTranslateProvider,
+} from './InteractionTranslateButton';
 import { EmailMessageComments } from './EmailMessageComments';
 import DocumentViewerModal, { type DocumentViewerItem } from '../DocumentViewerModal';
 import type { EmailComment } from '../../lib/interactions/emailComments';
@@ -327,7 +333,7 @@ const containsRTL = (text?: string | null) => {
 // Get direction for plain text (no HTML)
 const getTextDirection = (text?: string | null): 'rtl' | 'ltr' => {
   if (!text) return 'ltr';
-  return /[\u0590-\u05FF]/.test(text) ? 'rtl' : 'ltr';
+  return /[\u0590-\u05FF\u0600-\u06FF]/.test(text) ? 'rtl' : 'ltr';
 };
 
 const getMessageDirection = (message: any): 'rtl' | 'ltr' => {
@@ -10668,7 +10674,16 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                     </div>
                     
                     {/* Main content card */}
-                    <div className="flex-1 min-w-0">
+                    <InteractionTranslateProvider
+                      kind={row.kind === 'email' ? 'email' : 'whatsapp'}
+                      id={String(row.id)}
+                      text={String(row.renderedContent || row.renderedContentFallback || row.content || '')}
+                      subject={row.kind === 'email' ? row.subject : null}
+                    >
+                    <InteractionTranslateCardShell>
+                      {(row.kind === 'whatsapp' || row.kind === 'email') && row.content ? (
+                        <InteractionTranslateFloatingButton />
+                      ) : null}
                       <div className="relative rounded-2xl border border-base-200 bg-white p-4 shadow-md transition-all duration-300 hover:shadow-lg group-hover:scale-[1.01] sm:p-5 md:p-6">
                           <div
                             className="absolute right-2 top-2 z-20 flex items-center gap-1 sm:right-3 sm:top-3"
@@ -11048,6 +11063,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                               subject={row.subject}
                             />
                           )}
+                          {(row.kind === 'whatsapp' || row.kind === 'email') && row.content ? (
+                            <InteractionTranslatePanel />
+                          ) : null}
                           {row.kind === 'whatsapp' && row.status === 'failed' && (
                             <p className="mt-2 text-sm text-red-600">
                               {(row as any).error_message ||
@@ -11152,7 +11170,8 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                             </div>
                           )}
                         </div>
-                    </div>
+                    </InteractionTranslateCardShell>
+                    </InteractionTranslateProvider>
                   </div>
                 </div>
               );

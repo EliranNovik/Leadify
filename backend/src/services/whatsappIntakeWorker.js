@@ -31,7 +31,7 @@ const {
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
   pickPartnerReferralTemplate,
-  officeDeclineReply,
+  resolveOfficeDeclineReply,
   isOfficeDeclinedCategory,
   partnerReferralConfig,
   ensurePartnerReferralExplanation,
@@ -435,7 +435,12 @@ async function processInboundJob(job) {
       category_id: categoryId,
       confidence: output.classification.confidence,
       client_name: output.intake.clientName || session.client_name,
-      language: output.intake.language || detectedLanguage || session.language,
+      language: require('../lib/intakeReplyLanguage').resolveIntakeLanguage({
+        messages: modelMessages,
+        sessionLanguage: session.language,
+        modelLanguage: output.intake.language,
+        inboundText: intakeMessageText(latestInbound) || latestInbound?.message || '',
+      }) || detectedLanguage || session.language,
       inquiry_summary: output.intake.summary || session.inquiry_summary,
       desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
       jurisdiction: output.intake.jurisdiction || session.jurisdiction,
@@ -473,9 +478,10 @@ async function processInboundJob(job) {
     const partnerReferral = shouldSendPartnerReferral(referralDecision);
     const officeDeclined = shouldDeclineOfficeCategory(referralDecision);
     if (officeDeclined) {
-      output.reply = output.reply && /lawyer|עורך דין|פנייה אחרת|another inquiry|other inquiry/i.test(output.reply)
-        ? output.reply
-        : officeDeclineReply(updated.language || output.intake.language);
+      output.reply = resolveOfficeDeclineReply(
+        output.reply,
+        updated.language || output.intake.language,
+      );
     }
     let partnerTemplateId = null;
     if (partnerReferral) {

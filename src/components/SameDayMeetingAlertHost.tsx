@@ -9,7 +9,11 @@ import {
 } from '../lib/sameDayMeetingAlertApi';
 
 const POLL_MS = 3000;
-const ALERT_EMPLOYEE_ID = 1;
+const ALERT_EMPLOYEE_IDS = [1, 3];
+
+function isAlertEmployee(employeeId: number | null): boolean {
+  return employeeId != null && ALERT_EMPLOYEE_IDS.includes(employeeId);
+}
 
 const SameDayMeetingAlertHost: React.FC = () => {
   const { user, supabaseSessionReady } = useAuthContext();
@@ -33,7 +37,7 @@ const SameDayMeetingAlertHost: React.FC = () => {
   }, [user?.id, supabaseSessionReady]);
 
   const refreshAlerts = useCallback(async () => {
-    if (employeeId !== ALERT_EMPLOYEE_ID) {
+    if (!isAlertEmployee(employeeId)) {
       setAlerts([]);
       return;
     }
@@ -46,7 +50,7 @@ const SameDayMeetingAlertHost: React.FC = () => {
   }, [employeeId]);
 
   useEffect(() => {
-    if (employeeId !== ALERT_EMPLOYEE_ID) return undefined;
+    if (!isAlertEmployee(employeeId)) return undefined;
     void refreshAlerts();
     const timer = window.setInterval(() => {
       void refreshAlerts();
@@ -80,7 +84,7 @@ const SameDayMeetingAlertHost: React.FC = () => {
     }
   };
 
-  if (employeeId !== ALERT_EMPLOYEE_ID) return null;
+  if (!isAlertEmployee(employeeId)) return null;
 
   return (
     <SameDayMeetingAlertModal

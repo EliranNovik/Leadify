@@ -1,5 +1,6 @@
--- Same-day client meeting alerts for employee 1.
+-- Same-day client meeting alerts for employees 1 and 3.
 -- Run in the Supabase SQL editor. Safe to run more than once.
+-- Per-employee confirmation lives in sql/2026-12-24_same_day_meeting_alert_employees.sql.
 
 CREATE TABLE IF NOT EXISTS public.same_day_meeting_alerts (
   id bigserial PRIMARY KEY,
@@ -21,7 +22,7 @@ CREATE INDEX IF NOT EXISTS same_day_meeting_alerts_pending_idx
   WHERE confirmed_at IS NULL;
 
 COMMENT ON TABLE public.same_day_meeting_alerts IS
-  'Client meetings booked for the same Jerusalem day they were created. Employee 1 must confirm the alert.';
+  'Client meetings booked for the same Jerusalem day they were created. Employees 1 and 3 each confirm the alert.';
 
 CREATE OR REPLACE FUNCTION public.enqueue_same_day_meeting_alert()
 RETURNS trigger

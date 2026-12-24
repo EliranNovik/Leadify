@@ -6,6 +6,7 @@ const HANDOVER_CLOSE_RE = /(get back to you|move this inquiry to|pass this inqui
 const MAX_INTAKE_QUESTIONS = 5;
 
 const { intakeMessageText } = require('./whatsappIntakeMedia');
+const { resolveIntakeLanguage } = require('./intakeReplyLanguage');
 
 function messageText(row) {
   return intakeMessageText(row) || String(row?.message || row?.text || row?.caption || '');
@@ -69,18 +70,10 @@ function conversationAlreadyHandedOver(messages, session) {
 }
 
 function conversationLanguage(messages, session) {
-  const stored = String(session?.language || '').trim().toLowerCase();
-  if (stored.startsWith('he') || stored.includes('hebrew')) return 'he';
-  if (stored.startsWith('en') || stored.includes('english')) return 'en';
-  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
-    if (String(messages[index]?.direction || '') !== 'in') continue;
-    const detected = String(messages[index]?.detectedLanguage || '').trim().toLowerCase();
-    if (detected.startsWith('he')) return 'he';
-    if (detected.startsWith('en')) return 'en';
-    if (/[\u0590-\u05FF]/.test(messageText(messages[index]))) return 'he';
-    break;
-  }
-  return 'en';
+  return resolveIntakeLanguage({
+    messages,
+    sessionLanguage: session?.language,
+  });
 }
 
 function intakeQuestionState(messages, session, { channel = 'whatsapp' } = {}) {
@@ -106,15 +99,23 @@ function intakeQuestionState(messages, session, { channel = 'whatsapp' } = {}) {
 }
 
 function handoverFallback(language) {
-  if (language === 'he') {
+  const code = String(language || '').toLowerCase();
+  if (code === 'he' || code.startsWith('he')) {
     return 'תודה. אעביר כעת את הפנייה ל*צוות*, והם יחזרו אליכם.\n\nאם יש לכם שאלות בינתיים, אני כאן כדי לעזור.';
+  }
+  if (code === 'ar' || code.startsWith('ar')) {
+    return 'شكراً. سأحيل هذا الاستفسار الآن إلى *الفريق*، وسيتواصلون معكم.\n\nإذا كانت لديكم أي أسئلة في هذه الأثناء، فأنا هنا للمساعدة.';
   }
   return 'Thank you. I will now move this inquiry to our *team*, and they will get back to you.\n\nIf you have any questions in the meantime, I am here to help.';
 }
 
 function availabilityFallback(language) {
-  if (language === 'he') {
+  const code = String(language || '').toLowerCase();
+  if (code === 'he' || code.startsWith('he')) {
     return 'אני כאן אם יש לכם שאלות נוספות.';
+  }
+  if (code === 'ar' || code.startsWith('ar')) {
+    return 'أنا هنا إذا كانت لديكم أي أسئلة أخرى.';
   }
   return 'I am here if you have any further questions.';
 }

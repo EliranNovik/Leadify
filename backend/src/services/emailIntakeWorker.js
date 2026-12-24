@@ -40,7 +40,7 @@ const {
 const {
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
-  officeDeclineReply,
+  resolveOfficeDeclineReply,
   ensurePartnerReferralExplanation,
 } = require('../lib/whatsappIntakePartnerReferral');
 const {
@@ -266,7 +266,12 @@ async function processInboundJob(job) {
       modelName: output.intake.clientName,
       sessionName: session.client_name,
     }) || session.client_name || null,
-    language: output.intake.language || session.language,
+    language: require('../lib/intakeReplyLanguage').resolveIntakeLanguage({
+      messages,
+      sessionLanguage: session.language,
+      modelLanguage: output.intake.language,
+      inboundText,
+    }) || session.language,
     inquiry_summary: output.intake.summary || session.inquiry_summary,
     desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
     jurisdiction: output.intake.jurisdiction || session.jurisdiction,
@@ -303,9 +308,10 @@ async function processInboundJob(job) {
     categoryConfig,
   };
   if (shouldDeclineOfficeCategory(referralDecision)) {
-    output.reply = output.reply && /lawyer|עורך דין|פנייה אחרת|another inquiry|other inquiry/i.test(output.reply)
-      ? output.reply
-      : officeDeclineReply(updated.language || output.intake.language);
+    output.reply = resolveOfficeDeclineReply(
+      output.reply,
+      updated.language || output.intake.language,
+    );
   } else if (shouldSendPartnerReferral(referralDecision)) {
     output.reply = ensurePartnerReferralExplanation(
       output.reply,

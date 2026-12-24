@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
   jerusalemDateFromTimestamp,
   isSameDayClientMeeting,
+  isAlertEmployee,
 } = require('../services/sameDayMeetingAlertService');
 
 describe('same-day meeting alerts', () => {
@@ -40,5 +41,13 @@ describe('same-day meeting alerts', () => {
 
   it('reads the Jerusalem calendar day from a UTC timestamp', () => {
     assert.equal(jerusalemDateFromTimestamp('2026-12-22T22:30:00.000Z'), '2026-12-23');
+  });
+
+  it('shows the same-day alert to employees 1 and 3', () => {
+    assert.equal(isAlertEmployee(1), true);
+    assert.equal(isAlertEmployee(3), true);
+    assert.equal(isAlertEmployee('3'), true);
+    assert.equal(isAlertEmployee(2), false);
+    assert.equal(isAlertEmployee(null), false);
   });
 });

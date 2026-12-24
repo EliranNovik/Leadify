@@ -289,10 +289,11 @@ function formatIntakeEmailReply(text) {
 }
 
 function replyLanguage(session, text) {
-  const stored = String(session?.language || '').trim().toLowerCase();
-  if (stored.startsWith('he') || stored.includes('hebrew') || stored.includes('עבר')) return 'he';
-  if (/[\u0590-\u05FF]/.test(String(text || ''))) return 'he';
-  return 'en';
+  const { resolveIntakeLanguage } = require('./intakeReplyLanguage');
+  return resolveIntakeLanguage({
+    sessionLanguage: session?.language,
+    inboundText: text,
+  });
 }
 
 function whatsappContinueHtml(language, continueInfo = {}) {

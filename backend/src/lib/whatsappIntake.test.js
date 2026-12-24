@@ -433,6 +433,14 @@ describe('whatsapp intake partner referral', () => {
     }), null);
     assert.match(officeDeclineReply('he'), /עורך דין/);
     assert.match(officeDeclineReply('en'), /need a lawyer/);
+    assert.match(officeDeclineReply('ar'), /محام/);
+    assert.equal(
+      require('./whatsappIntakePartnerReferral').resolveOfficeDeclineReply(
+        'Thank you for reaching out. Our office no longer handles this matter. Do you have another inquiry for which you need a lawyer?',
+        'ar',
+      ),
+      officeDeclineReply('ar'),
+    );
   });
 
   it('explains the office referral before the template step', () => {
@@ -1261,6 +1269,9 @@ describe('whatsapp intake media', () => {
     assert.equal(conversationLanguage([
       { direction: 'in', message_type: 'audio', voice_note: true, message: 'Voice message', detectedLanguage: 'he' },
     ], {}), 'he');
+    assert.equal(conversationLanguage([
+      { direction: 'in', message: 'مرحبا، أرغب بالعودة إلى إسرائيل' },
+    ], { language: 'en' }), 'ar');
   });
 
   it('includes an image or document reading in the intake text', () => {

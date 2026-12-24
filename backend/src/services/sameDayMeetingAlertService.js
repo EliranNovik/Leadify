@@ -2,7 +2,22 @@ const { DateTime } = require('luxon');
 const supabase = require('../config/supabase');
 
 const BUSINESS_TZ = 'Asia/Jerusalem';
-const ALERT_EMPLOYEE_ID = 1;
+const ALERT_EMPLOYEE_IDS = [1, 3];
+
+function isAlertEmployee(employeeId) {
+  return ALERT_EMPLOYEE_IDS.includes(Number(employeeId));
+}
+
+function isMissingConfirmationsTable(error) {
+  const code = String(error?.code || '');
+  const message = String(error?.message || '');
+  return code === '42P01'
+    || code === 'PGRST205'
+    || (
+      /same_day_meeting_alert_confirmations/i.test(message)
+      && /does not exist|schema cache|could not find/i.test(message)
+    );
+}
 
 function jerusalemToday(now = DateTime.now()) {
   return now.setZone(BUSINESS_TZ).toISODate();
@@ -121,17 +136,35 @@ async function backfillTodayAlerts() {
   }
 }
 
-async function listPendingAlerts() {
-  await backfillTodayAlerts();
+async function loadConfirmedAlertIds(employeeId) {
   const { data, error } = await supabase
+    .from('same_day_meeting_alert_confirmations')
+    .select('alert_id')
+    .eq('employee_id', Number(employeeId));
+  if (error) {
+    if (isMissingConfirmationsTable(error)) return null;
+    throw error;
+  }
+  return new Set((data || []).map((row) => Number(row.alert_id)));
+}
+
+async function listPendingAlerts(employeeId) {
+  await backfillTodayAlerts();
+  const confirmedIds = await loadConfirmedAlertIds(employeeId);
+  let query = supabase
     .from('same_day_meeting_alerts')
     .select('*')
-    .is('confirmed_at', null)
+    .eq('meeting_date', jerusalemToday())
     .order('created_at', { ascending: true });
+  if (!confirmedIds) {
+    query = query.is('confirmed_at', null);
+  }
+  const { data, error } = await query;
   if (error) throw error;
 
   const alerts = [];
   for (const row of data || []) {
+    if (confirmedIds && confirmedIds.has(Number(row.id))) continue;
     const { data: meeting } = await supabase
       .from('meetings')
       .select('id, status, meeting_date, meeting_time, meeting_location, client_id, legacy_lead_id, created_at')
@@ -155,17 +188,64 @@ async function listPendingAlerts() {
   return alerts;
 }
 
+async function markAlertConfirmedIfComplete(alertId) {
+  const { data, error } = await supabase
+    .from('same_day_meeting_alert_confirmations')
+    .select('employee_id')
+    .eq('alert_id', alertId);
+  if (error) {
+    if (isMissingConfirmationsTable(error)) return;
+    throw error;
+  }
+  const confirmedEmployees = new Set((data || []).map((row) => Number(row.employee_id)));
+  if (!ALERT_EMPLOYEE_IDS.every((id) => confirmedEmployees.has(id))) return;
+  await supabase
+    .from('same_day_meeting_alerts')
+    .update({
+      confirmed_at: new Date().toISOString(),
+      confirmed_by_employee_id: Number([...confirmedEmployees][0]) || null,
+    })
+    .eq('id', alertId)
+    .is('confirmed_at', null);
+}
+
 async function confirmAlert(alertId, employeeId) {
-  if (Number(employeeId) !== ALERT_EMPLOYEE_ID) {
-    const error = new Error('Only employee 1 can confirm this alert');
+  if (!isAlertEmployee(employeeId)) {
+    const error = new Error('Only employees 1 and 3 can confirm this alert');
     error.status = 403;
     throw error;
   }
+
+  const { data: confirmation, error: confirmationError } = await supabase
+    .from('same_day_meeting_alert_confirmations')
+    .upsert(
+      {
+        alert_id: alertId,
+        employee_id: Number(employeeId),
+        confirmed_at: new Date().toISOString(),
+      },
+      { onConflict: 'alert_id,employee_id' },
+    )
+    .select('*')
+    .maybeSingle();
+
+  if (!confirmationError) {
+    await markAlertConfirmedIfComplete(alertId);
+    const { data: alert } = await supabase
+      .from('same_day_meeting_alerts')
+      .select('*')
+      .eq('id', alertId)
+      .maybeSingle();
+    return alert || confirmation;
+  }
+
+  if (!isMissingConfirmationsTable(confirmationError)) throw confirmationError;
+
   const { data, error } = await supabase
     .from('same_day_meeting_alerts')
     .update({
       confirmed_at: new Date().toISOString(),
-      confirmed_by_employee_id: ALERT_EMPLOYEE_ID,
+      confirmed_by_employee_id: Number(employeeId),
     })
     .eq('id', alertId)
     .is('confirmed_at', null)
@@ -176,7 +256,8 @@ async function confirmAlert(alertId, employeeId) {
 }
 
 module.exports = {
-  ALERT_EMPLOYEE_ID,
+  ALERT_EMPLOYEE_IDS,
+  isAlertEmployee,
   jerusalemToday,
   jerusalemDateFromTimestamp,
   isSameDayClientMeeting,

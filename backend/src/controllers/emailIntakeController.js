@@ -18,7 +18,7 @@ const {
 const {
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
-  officeDeclineReply,
+  resolveOfficeDeclineReply,
   ensurePartnerReferralExplanation,
 } = require('../lib/whatsappIntakePartnerReferral');
 const { runIntakeCrmActions } = require('../services/whatsappIntakeCrmActions');
@@ -343,7 +343,12 @@ exports.playground = async (req, res) => {
       inquiry_summary: output.intake.summary || session.inquiry_summary,
       confirmed_facts: output.intake.confirmedFacts,
       missing_information: output.intake.missingInformation,
-      language: output.intake.language || session.language,
+      language: require('../lib/intakeReplyLanguage').resolveIntakeLanguage({
+        messages,
+        sessionLanguage: session.language,
+        modelLanguage: output.intake.language,
+        inboundText: [...messages].reverse().find((row) => String(row?.direction || '') === 'in')?.message || '',
+      }) || session.language,
       client_name: output.intake.clientName || session.client_name,
       desired_outcome: output.intake.desiredOutcome || session.desired_outcome,
       jurisdiction: output.intake.jurisdiction || session.jurisdiction,
@@ -362,9 +367,7 @@ exports.playground = async (req, res) => {
 
     let reply = output.reply;
     if (shouldDeclineOfficeCategory(referralDecision)) {
-      reply = reply && /lawyer|עורך דין|פנייה אחרת|another inquiry|other inquiry/i.test(reply)
-        ? reply
-        : officeDeclineReply(nextSession.language || output.intake.language);
+      reply = resolveOfficeDeclineReply(reply, nextSession.language || output.intake.language);
     } else if (shouldSendPartnerReferral(referralDecision)) {
       reply = ensurePartnerReferralExplanation(reply, nextSession.language || output.intake.language);
     } else {
