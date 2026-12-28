@@ -48,10 +48,55 @@ function categoryParentName(category: any): string {
 
 function categoryTemplateIds(row: any): number[] {
   const ids = Array.isArray(row?.partner_referral_template_ids) ? row.partner_referral_template_ids : [];
-  const next = ids.map((id: unknown) => Number(id)).filter((id: number) => Number.isFinite(id) && id > 0);
+  const next: number[] = ids.map((id: unknown) => Number(id)).filter((id) => Number.isFinite(id) && id > 0);
   const legacy = Number(row?.partner_referral_template_id);
   if (!next.length && Number.isFinite(legacy) && legacy > 0) next.push(legacy);
-  return [...new Set(next)];
+  return Array.from(new Set(next));
+}
+
+function categoryEmailTemplateIds(row: any): number[] {
+  const ids = Array.isArray(row?.partner_referral_email_template_ids) ? row.partner_referral_email_template_ids : [];
+  const next: number[] = ids.map((id: unknown) => Number(id)).filter((id) => Number.isFinite(id) && id > 0);
+  const legacy = Number(row?.partner_referral_email_template_id);
+  if (!next.length && Number.isFinite(legacy) && legacy > 0) next.push(legacy);
+  return Array.from(new Set(next));
+}
+
+type EmailReferralTemplate = {
+  id: number;
+  name: string;
+  language: string;
+};
+
+const EMAIL_TEMPLATE_LANGUAGE_SUFFIXES = new Set([
+  'he', 'en', 'de', 'ru', 'pt', 'por',
+  'hebrew', 'english', 'german', 'russian', 'portuguese',
+]);
+
+function emailTemplateFamilyKey(name: string): string {
+  const value = String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/refferal/g, 'referral')
+    .replace(/[_+/.,-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const parts = value.split(' ').filter((part) => part && part !== 'and');
+  while (parts.length > 1 && EMAIL_TEMPLATE_LANGUAGE_SUFFIXES.has(parts[parts.length - 1])) {
+    parts.pop();
+  }
+  return parts.join(' ');
+}
+
+function sameLanguageEmailTemplateIds(templates: EmailReferralTemplate[], templateId: number): number[] {
+  const chosen = templates.find((row) => Number(row.id) === Number(templateId));
+  if (!chosen) return [templateId];
+  const family = emailTemplateFamilyKey(chosen.name);
+  if (!family) return [Number(chosen.id)];
+  const ids = templates
+    .filter((row) => emailTemplateFamilyKey(row.name) === family)
+    .map((row) => Number(row.id));
+  return [...new Set(ids.length ? ids : [Number(chosen.id)])];
 }
 
 const WhatsAppIntakeManager: React.FC = () => {
@@ -74,8 +119,11 @@ const WhatsAppIntakeManager: React.FC = () => {
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null);
   const [categoryDrafts, setCategoryDrafts] = useState<Record<number, string>>({});
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
+  const [emailTemplates, setEmailTemplates] = useState<EmailReferralTemplate[]>([]);
   const [templateSearch, setTemplateSearch] = useState('');
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [emailTemplateSearch, setEmailTemplateSearch] = useState('');
+  const [emailTemplateMenuOpen, setEmailTemplateMenuOpen] = useState(false);
   const [serviceSearch, setServiceSearch] = useState('');
   const [serviceMenuOpen, setServiceMenuOpen] = useState(false);
 
@@ -130,6 +178,30 @@ const WhatsAppIntakeManager: React.FC = () => {
     fetchWhatsAppTemplates()
       .then((rows) => setTemplates(rows.filter((row) => String(row.active) !== 'f')))
       .catch(() => setTemplates([]));
+    Promise.all([
+      supabase.from('misc_language').select('id, name'),
+      supabase.from('misc_emailtemplate').select('id, name, language_id, active').order('name', { ascending: true }),
+    ])
+      .then(([languagesResult, templatesResult]) => {
+        if (templatesResult.error) throw templatesResult.error;
+        const languageById = new Map(
+          (languagesResult.data || []).map((row: { id: number | string; name?: string | null }) => [
+            String(row.id),
+            String(row.name || '').trim(),
+          ]),
+        );
+        setEmailTemplates(
+          (templatesResult.data || [])
+            .filter((row: { active?: unknown }) => row.active !== false && row.active !== 'f' && row.active !== 'false')
+            .map((row: { id: number | string; name?: string | null; language_id?: number | string | null }) => ({
+              id: Number(row.id),
+              name: String(row.name || `Template ${row.id}`).trim(),
+              language: languageById.get(String(row.language_id || '')) || '',
+            }))
+            .filter((row: EmailReferralTemplate) => Number.isFinite(row.id) && row.id > 0),
+        );
+      })
+      .catch(() => setEmailTemplates([]));
   }, []);
 
   useEffect(() => {
@@ -146,6 +218,16 @@ const WhatsAppIntakeManager: React.FC = () => {
   const selectedTemplates = selectedTemplateIds
     .map((id) => templates.find((row) => Number(row.id) === id))
     .filter(Boolean) as WhatsAppTemplate[];
+  const selectedEmailTemplateIds = categoryEmailTemplateIds(selectedCategoryConfig);
+  const selectedEmailTemplates = selectedEmailTemplateIds
+    .map((id) => emailTemplates.find((row) => Number(row.id) === id))
+    .filter(Boolean) as EmailReferralTemplate[];
+  const emailTemplateQuery = emailTemplateSearch.trim().toLowerCase();
+  const availableEmailTemplates = emailTemplates.filter((template) => {
+    if (selectedEmailTemplateIds.includes(Number(template.id))) return false;
+    if (!emailTemplateQuery) return true;
+    return `${template.name} ${template.language}`.toLowerCase().includes(emailTemplateQuery);
+  });
   const filteredTemplates = filterTemplates(templates, templateSearch)
     .filter((template) => !selectedTemplateIds.includes(Number(template.id)));
   const serviceQuery = serviceSearch.trim().toLowerCase();
@@ -221,6 +303,8 @@ const WhatsAppIntakeManager: React.FC = () => {
       partner_referral?: boolean;
       partner_referral_template_id?: number | null;
       partner_referral_template_ids?: number[];
+      partner_referral_email_template_id?: number | null;
+      partner_referral_email_template_ids?: number[];
     },
   ) => {
     try {
@@ -228,14 +312,24 @@ const WhatsAppIntakeManager: React.FC = () => {
       const templateIds = patch.partner_referral_template_ids !== undefined
         ? patch.partner_referral_template_ids
         : categoryTemplateIds(current);
+      const emailTemplateIds = patch.partner_referral_email_template_ids !== undefined
+        ? patch.partner_referral_email_template_ids
+        : categoryEmailTemplateIds(current);
       const json = await adminFetch('/api/whatsapp-intake/admin/category-config', {
         method: 'POST',
         body: JSON.stringify({
           category_id: categoryId,
           description: patch.description !== undefined ? patch.description : (current?.description || categoryDrafts[categoryId] || ''),
           partner_referral: patch.partner_referral !== undefined ? patch.partner_referral : Boolean(current?.partner_referral),
-          partner_referral_template_ids: templateIds,
-          partner_referral_template_id: templateIds[0] || null,
+          ...(channel === 'email'
+            ? {
+              partner_referral_email_template_ids: emailTemplateIds,
+              partner_referral_email_template_id: emailTemplateIds[0] || null,
+            }
+            : {
+              partner_referral_template_ids: templateIds,
+              partner_referral_template_id: templateIds[0] || null,
+            }),
         }),
       });
       toast.success('Category intake settings saved');
@@ -664,7 +758,7 @@ const WhatsAppIntakeManager: React.FC = () => {
                 <label className="flex items-center justify-between gap-3 rounded-xl bg-base-200 px-3 py-2">
                   <span>
                     <span className="block font-medium">Refer to partners</span>
-                    <span className="block text-xs text-gray-500">Office does not handle this category directly.</span>
+                    <span className="block text-xs text-gray-500">Office does not handle this category directly. A connected template refers the client and still opens a lead. No template means the office does not work this category and no lead is opened.</span>
                   </span>
                   <input
                     type="checkbox"
@@ -672,15 +766,93 @@ const WhatsAppIntakeManager: React.FC = () => {
                     checked={Boolean(selectedCategoryConfig?.partner_referral)}
                     onChange={(e) => {
                       const enabled = e.target.checked;
-                      if (enabled) setTemplateMenuOpen(true);
-                      void saveCategory(Number(selectedCategory.id), {
-                        partner_referral: enabled,
-                        partner_referral_template_ids: enabled ? selectedTemplateIds : [],
-                      });
+                      if (enabled && channel === 'email') setEmailTemplateMenuOpen(true);
+                      if (enabled && channel !== 'email') setTemplateMenuOpen(true);
+                      void saveCategory(Number(selectedCategory.id), channel === 'email'
+                        ? {
+                          partner_referral: enabled,
+                          partner_referral_email_template_ids: enabled ? selectedEmailTemplateIds : [],
+                        }
+                        : {
+                          partner_referral: enabled,
+                          partner_referral_template_ids: enabled ? selectedTemplateIds : [],
+                        });
                     }}
                   />
                 </label>
-                {Boolean(selectedCategoryConfig?.partner_referral) && (
+                {Boolean(selectedCategoryConfig?.partner_referral) && channel === 'email' && (
+                  <div className="relative space-y-2">
+                    <span className="label-text">Partner referral email templates</span>
+                    {selectedEmailTemplates.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {selectedEmailTemplates.map((template) => (
+                          <span key={template.id} className="badge badge-lg gap-2 py-3">
+                            {template.name}{template.language ? ` · ${template.language}` : ''}
+                            <button
+                              type="button"
+                              className="text-xs"
+                              onClick={() => {
+                                const nextIds = selectedEmailTemplateIds.filter((id) => id !== Number(template.id));
+                                void saveCategory(Number(selectedCategory.id), {
+                                  partner_referral: true,
+                                  partner_referral_email_template_ids: nextIds,
+                                });
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <input
+                      className="input input-bordered w-full"
+                      placeholder="Search email template"
+                      value={emailTemplateSearch}
+                      onFocus={() => {
+                        setEmailTemplateMenuOpen(true);
+                      }}
+                      onChange={(e) => {
+                        setEmailTemplateSearch(e.target.value);
+                        setEmailTemplateMenuOpen(true);
+                      }}
+                      onBlur={() => {
+                        window.setTimeout(() => setEmailTemplateMenuOpen(false), 120);
+                      }}
+                    />
+                    {emailTemplateMenuOpen && (
+                      <div className="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-xl border border-base-300 bg-base-100 shadow-lg">
+                        {availableEmailTemplates.length === 0 ? (
+                          <p className="px-3 py-2 text-sm text-gray-500">No matching templates</p>
+                        ) : availableEmailTemplates.map((template) => (
+                          <button
+                            key={template.id}
+                            type="button"
+                            className="block w-full px-3 py-2 text-left text-sm hover:bg-base-200"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              const sameNameIds = sameLanguageEmailTemplateIds(emailTemplates, Number(template.id));
+                              const nextIds = [...new Set([...selectedEmailTemplateIds, ...sameNameIds])];
+                              setEmailTemplateMenuOpen(false);
+                              setEmailTemplateSearch('');
+                              void saveCategory(Number(selectedCategory.id), {
+                                partner_referral: true,
+                                partner_referral_email_template_ids: nextIds,
+                              });
+                            }}
+                          >
+                            <span className="font-medium">{template.name}</span>
+                            {template.language ? <span className="ml-2 text-xs text-gray-500">{template.language}</span> : null}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <p className="text-xs text-gray-500">
+                      Choosing a template also adds its other language versions, including names that differ only by spelling or a language suffix. The agent sends the client language, or English if that language is missing, and still opens a lead. If no template is connected, the agent tells the client the office no longer handles this matter and does not open a lead.
+                    </p>
+                  </div>
+                )}
+                {Boolean(selectedCategoryConfig?.partner_referral) && channel !== 'email' && (
                   <div className="relative space-y-2">
                     <span className="label-text">Partner referral WhatsApp templates</span>
                     {selectedTemplates.length > 0 && (
@@ -750,7 +922,7 @@ const WhatsAppIntakeManager: React.FC = () => {
                       </div>
                     )}
                     <p className="text-xs text-gray-500">
-                      Add each language version. The agent sends the client language, or English if that language is missing, and only after it confirms the category is right. If no template is connected, the agent tells the client the office no longer handles this matter and asks about any other legal inquiry.
+                      Add each language version. The agent sends the client language, or English if that language is missing, and only after it confirms the category is right. A connected template still opens a lead. If no template is connected, the agent tells the client the office no longer handles this matter, asks about any other legal inquiry, and does not open a lead.
                     </p>
                   </div>
                 )}

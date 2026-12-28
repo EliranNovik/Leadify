@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const whatsappController = require('../controllers/whatsappController');
 const coexistence = require('../services/whatsappCoexistenceService');
+const { requireStaff } = require('../lib/adminAuth');
 
 // Import multer middleware
 const multer = require('multer');
@@ -54,6 +55,8 @@ router.post('/coexistence/connect', coexistence.connectNumber);
 router.post('/coexistence/finish', coexistence.finishNumber);
 router.get('/coexistence/mine', coexistence.listMine);
 router.get('/coexistence/lines', coexistence.listLines);
+router.get('/coexistence/employee/:employeeId', requireStaff, coexistence.listForEmployee);
+router.get('/coexistence/connected-employees', requireStaff, coexistence.listConnectedEmployees);
 
 // Get media from WhatsApp
 router.get('/media/:mediaId', whatsappController.getMedia);

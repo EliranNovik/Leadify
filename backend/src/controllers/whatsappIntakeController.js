@@ -2,17 +2,20 @@ const supabase = require('../config/supabase');
 const store = require('../services/whatsappIntakeStore');
 const { callIntakeModel, extractJson } = require('../services/whatsappIntakeWorker');
 const { sendIntakeText, sendIntakeTemplate, loadActiveTemplates } = require('../services/whatsappIntakeSend');
+const { expandAddedEmailTemplateFamilies } = require('../lib/emailTemplateFamilies');
 const { validateStructuredOutput } = require('../lib/whatsappIntakeValidate');
 const { canonicalWhatsAppPhone } = require('../lib/whatsappPhone');
 const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
 const {
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
+  shouldCreatePartnerReferralLead,
   pickPartnerReferralTemplate,
   resolveOfficeDeclineReply,
   ensurePartnerReferralExplanation,
 } = require('../lib/whatsappIntakePartnerReferral');
 const { runIntakeCrmActions } = require('../services/whatsappIntakeCrmActions');
+const { ensurePartnerReferralLead } = require('../services/whatsappIntakeLeadService');
 const { intakeMessageText } = require('../lib/whatsappIntakeMedia');
 const {
   authorizedTestPhones,
@@ -215,24 +218,54 @@ exports.saveCategoryConfig = async (req, res) => {
     const partnerReferral = req.body.partner_referral !== undefined
       ? Boolean(req.body.partner_referral)
       : Boolean(existing?.partner_referral);
-    const incomingIds = Array.isArray(req.body.partner_referral_template_ids)
-      ? req.body.partner_referral_template_ids
-      : null;
-    const templateIds = [];
-    const seenTemplateIds = new Set();
-    const pushTemplateId = (value) => {
-      const id = Number(value);
-      if (!Number.isFinite(id) || id <= 0 || seenTemplateIds.has(id)) return;
-      seenTemplateIds.add(id);
-      templateIds.push(id);
+    const collectTemplateIds = (incomingIds, existingIds, legacyId) => {
+      const templateIds = [];
+      const seenTemplateIds = new Set();
+      const pushTemplateId = (value) => {
+        const id = Number(value);
+        if (!Number.isFinite(id) || id <= 0 || seenTemplateIds.has(id)) return;
+        seenTemplateIds.add(id);
+        templateIds.push(id);
+      };
+      if (Array.isArray(incomingIds)) incomingIds.forEach(pushTemplateId);
+      else {
+        (Array.isArray(existingIds) ? existingIds : []).forEach(pushTemplateId);
+        pushTemplateId(legacyId);
+      }
+      return templateIds;
     };
-    if (incomingIds) {
-      incomingIds.forEach(pushTemplateId);
-    } else {
-      (Array.isArray(existing?.partner_referral_template_ids) ? existing.partner_referral_template_ids : []).forEach(pushTemplateId);
-      pushTemplateId(req.body.partner_referral_template_id !== undefined
+    const templateIds = collectTemplateIds(
+      Array.isArray(req.body.partner_referral_template_ids) ? req.body.partner_referral_template_ids : null,
+      existing?.partner_referral_template_ids,
+      req.body.partner_referral_template_id !== undefined
         ? req.body.partner_referral_template_id
-        : existing?.partner_referral_template_id);
+        : existing?.partner_referral_template_id,
+    );
+    let emailTemplateIds = collectTemplateIds(
+      Array.isArray(req.body.partner_referral_email_template_ids) ? req.body.partner_referral_email_template_ids : null,
+      existing?.partner_referral_email_template_ids,
+      req.body.partner_referral_email_template_id !== undefined
+        ? req.body.partner_referral_email_template_id
+        : existing?.partner_referral_email_template_id,
+    );
+    if (partnerReferral && Array.isArray(req.body.partner_referral_email_template_ids)) {
+      const { data: allEmailTemplates, error: emailTemplateError } = await supabase
+        .from('misc_emailtemplate')
+        .select('id, name, active');
+      if (emailTemplateError) throw emailTemplateError;
+      const activeEmailTemplates = (allEmailTemplates || []).filter((row) => (
+        row.active !== false && row.active !== 'f' && row.active !== 'false'
+      ));
+      const existingEmailIds = collectTemplateIds(
+        null,
+        existing?.partner_referral_email_template_ids,
+        existing?.partner_referral_email_template_id,
+      );
+      emailTemplateIds = expandAddedEmailTemplateFamilies(
+        emailTemplateIds,
+        existingEmailIds,
+        activeEmailTemplates,
+      );
     }
     if (partnerReferral && templateIds.length > 0) {
       const { data: templates } = await supabase
@@ -242,6 +275,18 @@ exports.saveCategoryConfig = async (req, res) => {
       const activeIds = new Set((templates || []).filter((row) => row.active !== false).map((row) => Number(row.id)));
       if (templateIds.some((id) => !activeIds.has(id))) {
         return res.status(400).json({ success: false, error: 'Choose active WhatsApp templates' });
+      }
+    }
+    if (partnerReferral && emailTemplateIds.length > 0) {
+      const { data: templates } = await supabase
+        .from('misc_emailtemplate')
+        .select('id, active')
+        .in('id', emailTemplateIds);
+      const activeIds = new Set((templates || []).filter((row) => (
+        row.active !== false && row.active !== 'f' && row.active !== 'false'
+      )).map((row) => Number(row.id)));
+      if (emailTemplateIds.some((id) => !activeIds.has(id))) {
+        return res.status(400).json({ success: false, error: 'Choose active email templates' });
       }
     }
     const row = {
@@ -254,14 +299,34 @@ exports.saveCategoryConfig = async (req, res) => {
       partner_referral: partnerReferral,
       partner_referral_template_id: partnerReferral ? templateIds[0] : null,
       partner_referral_template_ids: partnerReferral ? templateIds : [],
+      partner_referral_email_template_id: partnerReferral ? emailTemplateIds[0] : null,
+      partner_referral_email_template_ids: partnerReferral ? emailTemplateIds : [],
       updated_at: new Date().toISOString(),
       updated_by: req.adminUserRow?.id || null,
     };
-    const { data, error } = await supabase
+    const savingEmailTemplates = Array.isArray(req.body.partner_referral_email_template_ids)
+      || req.body.partner_referral_email_template_id !== undefined;
+    let { data, error } = await supabase
       .from('whatsapp_intake_category_config')
       .upsert(row)
       .select('*')
       .single();
+    if (error && /partner_referral_email_template/i.test(error.message || '')) {
+      if (savingEmailTemplates) {
+        return res.status(400).json({
+          success: false,
+          error: 'Run sql/2026-12-28_email_intake_partner_referral_templates.sql, then save the email templates again.',
+        });
+      }
+      const fallbackRow = { ...row };
+      delete fallbackRow.partner_referral_email_template_id;
+      delete fallbackRow.partner_referral_email_template_ids;
+      ({ data, error } = await supabase
+        .from('whatsapp_intake_category_config')
+        .upsert(fallbackRow)
+        .select('*')
+        .single());
+    }
     if (error) throw error;
     res.json({ success: true, categoryConfig: data });
   } catch (error) {
@@ -346,6 +411,25 @@ exports.approveSuggestion = async (req, res) => {
     }
     let result = textResult;
     if (sendPartnerTemplate) {
+      try {
+        const messages = await store.loadConversationMessages(bundle.conversation.canonical_phone);
+        const categories = await store.loadActiveCategories();
+        const categoryId = bundle.session.category_override_id || bundle.session.category_id;
+        const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+        const lead = await ensurePartnerReferralLead({
+          conversation: bundle.conversation,
+          session: bundle.session,
+          phone: bundle.conversation.canonical_phone,
+          messages,
+          categoryName,
+          persist: true,
+        });
+        if (lead?.leadId && lead.skipped !== 'existing_case') {
+          bundle.session.intake_created_lead_id = lead.leadId;
+        }
+      } catch (error) {
+        console.warn('WhatsApp intake could not create the partner referral lead:', error.message || error);
+      }
       const sessionAfterExplanation = await store.getActiveSession(bundle.conversation.id) || bundle.session;
       result = await sendIntakeTemplate({
         conversation: bundle.conversation,
@@ -504,6 +588,17 @@ exports.playground = async (req, res) => {
         const templateText = chosen?.content || chosen?.name || '';
         replies = templateText ? [reply, templateText] : [reply];
         if (templateText) nextSession.partner_referral_sent_at = new Date().toISOString();
+        if (shouldCreatePartnerReferralLead({ ...referralDecision, channel: 'whatsapp' })) {
+          const lead = await ensurePartnerReferralLead({
+            conversation: { id: 'playground' },
+            session: nextSession,
+            phone: 'playground',
+            messages,
+            categoryName: (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null,
+            persist: false,
+          });
+          if (lead?.leadId) nextSession.intake_created_lead_id = lead.leadId;
+        }
       } else {
         const inboundText = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
         const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;

@@ -240,6 +240,7 @@ interface ContactEntry {
   phone: string;
   email: string;
   id_passport?: string;
+  address?: string;
   country_id?: number | null;
   portal_profile_image_path?: string | null;
   isMain?: boolean;
@@ -270,6 +271,26 @@ function persistContactInfoCache(clientId: string | number, contacts: ContactEnt
   } catch {
     // ignore
   }
+}
+
+function normalizeContactAddress(value: unknown): string {
+  if (!value) return '';
+  if (typeof value === 'string') {
+    const text = value.trim();
+    return !text || text === '---' ? '' : text;
+  }
+  if (typeof value === 'object') {
+    const row = value as Record<string, unknown>;
+    return [row.street, row.line1, row.address, row.city, row.zip]
+      .map((part) => String(part || '').trim())
+      .filter((part) => part && part !== '---')
+      .join(', ');
+  }
+  return '';
+}
+
+function contactAddressForSave(value: unknown): string | null {
+  return normalizeContactAddress(value) || null;
 }
 
 const TEMP_CONTACT_ID_THRESHOLD = 1_000_000_000_000;
@@ -524,6 +545,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
     phone: client.phone || '',
     email: client.email || '',
     id_passport: '',
+    address: '',
     country_id: null as number | null
   });
 
@@ -1661,6 +1683,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                 phone: contact.phone || '---',
                 email: contact.email || '---',
                 id_passport: contact.id_passport || '---',
+                address: normalizeContactAddress(contact.address) || '---',
                 country_id: contact.country_id || null,
                 portal_profile_image_path: contact.portal_profile_image_path ?? null,
                 isMain: isMainContact,
@@ -1677,6 +1700,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
               phone: client.phone || '---',
               email: client.email || '---',
               id_passport: '---',
+              address: '---',
               isMain: true,
             };
             contactEntries.push(fallbackContact);
@@ -1703,6 +1727,10 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                   (existing.id_passport && existing.id_passport !== '---')
                     ? existing.id_passport
                     : (contact.id_passport && contact.id_passport !== '---' ? contact.id_passport : existing.id_passport),
+                address:
+                  (existing.address && existing.address !== '---')
+                    ? existing.address
+                    : (contact.address && contact.address !== '---' ? contact.address : existing.address),
                 country_id: existing.country_id || contact.country_id,
                 portal_profile_image_path:
                   existing.portal_profile_image_path || contact.portal_profile_image_path || null,
@@ -1845,6 +1873,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                 phone: contact.phone || '---',
                 email: contact.email || '---',
                 id_passport: contact.id_passport || '---',
+                address: normalizeContactAddress(contact.address) || '---',
                 country_id: countryId,
                 portal_profile_image_path: contact.portal_profile_image_path ?? null,
                 isMain: isMainContact,
@@ -1859,7 +1888,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             // First, try to find an existing contact for this lead (in case it was created by SQL function but query didn't find it)
             const { data: existingContacts, error: existingError } = await supabase
               .from('leads_contact')
-              .select('id, name, mobile, phone, email, country_id, portal_profile_image_path, id_passport')
+              .select('id, name, mobile, phone, email, address, country_id, portal_profile_image_path, id_passport')
               .eq('newlead_id', newLeadId)
               .limit(1);
 
@@ -1899,6 +1928,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                   phone: existingContact.phone || client.phone || '---',
                   email: existingContact.email || client.email || '---',
                   id_passport: existingContact.id_passport || '---',
+                  address: normalizeContactAddress(existingContact.address) || '---',
                   country_id: countryId,
                   portal_profile_image_path: existingContact.portal_profile_image_path ?? null,
                   isMain: existingRelationship?.main === true || existingRelationship?.main === 'true' || existingRelationship?.main === 't',
@@ -1965,7 +1995,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                   if (contactError) {
                     const { data: fetchedContact } = await supabase
                       .from('leads_contact')
-                      .select('id, name, mobile, phone, email, country_id, portal_profile_image_path, id_passport')
+                      .select('id, name, mobile, phone, email, address, country_id, portal_profile_image_path, id_passport')
                       .eq('newlead_id', newLeadId)
                       .limit(1)
                       .single();
@@ -2090,6 +2120,10 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                   (existing.id_passport && existing.id_passport !== '---')
                     ? existing.id_passport
                     : (contact.id_passport && contact.id_passport !== '---' ? contact.id_passport : existing.id_passport),
+                address:
+                  (existing.address && existing.address !== '---')
+                    ? existing.address
+                    : (contact.address && contact.address !== '---' ? contact.address : existing.address),
                 country_id: existing.country_id || contact.country_id,
                 portal_profile_image_path:
                   existing.portal_profile_image_path || contact.portal_profile_image_path || null,
@@ -2358,6 +2392,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
       phone: '',
       email: '',
       id_passport: '',
+      address: '',
       isEditing: true,
     };
     setContacts((prev) => {
@@ -2419,6 +2454,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             phone: editedMainContact.phone || null,
             email: editedMainContact.email || null,
             id_passport: editedMainContact.id_passport?.trim() || null,
+            address: contactAddressForSave(editedMainContact.address),
             country_id: editedMainContact.country_id || null,
             udate: new Date().toISOString().split('T')[0]
           })
@@ -2446,9 +2482,10 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
         if (updateLeadError) {
           console.error('Error updating leads_lead with main contact details:', updateLeadError);
           // Don't throw - this is a secondary update, contact update already succeeded
-          toast.error('Contact updated, but failed to sync to lead record');
+          toast.error('Contact details were saved, but the lead record could not be updated.');
         } else {
           console.log('✅ Updated leads_lead table with main contact details');
+          toast.success('Contact details saved');
         }
 
         // Update the local contacts state to reflect the changes immediately
@@ -2460,6 +2497,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             phone: editedMainContact.phone || '---',
             email: editedMainContact.email || '---',
             id_passport: editedMainContact.id_passport || '---',
+            address: normalizeContactAddress(editedMainContact.address) || '---',
             country_id: editedMainContact.country_id || null
           } : c
         ));
@@ -2500,6 +2538,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             phone: editedMainContact.phone || null,
             email: editedMainContact.email || null,
             id_passport: editedMainContact.id_passport?.trim() || null,
+            address: contactAddressForSave(editedMainContact.address),
             country_id: editedMainContact.country_id || null,
             udate: new Date().toISOString().split('T')[0]
           })
@@ -2527,9 +2566,10 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
         if (updateLeadError) {
           console.error('Error updating leads table with main contact details:', updateLeadError);
           // Don't throw - this is a secondary update, contact update already succeeded
-          toast.error('Contact updated, but failed to sync to lead record');
+          toast.error('Contact details were saved, but the lead record could not be updated.');
         } else {
           console.log('✅ Updated leads table with main contact details');
+          toast.success('Contact details saved');
         }
 
         // Update the local contacts state to reflect the changes immediately
@@ -2541,6 +2581,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             phone: editedMainContact.phone || '---',
             email: editedMainContact.email || '---',
             id_passport: editedMainContact.id_passport || '---',
+            address: normalizeContactAddress(editedMainContact.address) || '---',
             country_id: editedMainContact.country_id || null
           } : c
         ));
@@ -2567,6 +2608,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
       phone: client.phone || '',
       email: client.email || '',
       id_passport: mainContact?.id_passport && mainContact.id_passport !== '---' ? mainContact.id_passport : '',
+      address: normalizeContactAddress(mainContact?.address),
       country_id: mainContact?.country_id || null
     });
     setIsEditingMainContact(false);
@@ -2831,6 +2873,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             phone: contact.phone || null,
             email: contact.email || null,
             id_passport: contact.id_passport && contact.id_passport !== '---' ? contact.id_passport.trim() : null,
+            address: contactAddressForSave(contact.address),
             country_id: contact.country_id || null,
             cdate: new Date().toISOString().split('T')[0],
             udate: new Date().toISOString().split('T')[0]
@@ -2982,7 +3025,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             return [...filtered, { ...contact, id: newContact.id, isEditing: false, isMain: isMainContact }];
           });
 
-          toast.success('New contact created successfully!');
+          toast.success('New contact saved');
           console.log('New legacy contact created successfully');
 
           // Don't call onClientUpdate to prevent duplicate fetching
@@ -3005,6 +3048,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
               phone: contact.phone,
               email: contact.email,
               id_passport: contact.id_passport && contact.id_passport !== '---' ? contact.id_passport.trim() : null,
+              address: contactAddressForSave(contact.address),
               country_id: contact.country_id || null,
               udate: new Date().toISOString().split('T')[0]
             })
@@ -3021,7 +3065,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             )
           );
 
-          toast.success('Contact updated successfully');
+          toast.success('Contact details saved');
           console.log('Legacy contact updated in local state');
         }
 
@@ -3049,6 +3093,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             phone: contact.phone || null,
             email: contact.email || null,
             id_passport: contact.id_passport && contact.id_passport !== '---' ? contact.id_passport.trim() : null,
+            address: contactAddressForSave(contact.address),
             country_id: contact.country_id || null,
             newlead_id: newLeadId,
             cdate: new Date().toISOString().split('T')[0],
@@ -3182,7 +3227,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             return [...filtered, { ...contact, id: newContact.id, isEditing: false, isMain: false }];
           });
 
-          toast.success('New contact created successfully!');
+          toast.success('New contact saved');
           console.log('New contact created successfully');
 
           // Don't call onClientUpdate here as it will trigger fetchContacts which might cause duplicates
@@ -3206,6 +3251,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
               phone: contact.phone || null,
               email: contact.email || null,
               id_passport: contact.id_passport && contact.id_passport !== '---' ? contact.id_passport.trim() : null,
+              address: contactAddressForSave(contact.address),
               country_id: contact.country_id || null,
               udate: new Date().toISOString().split('T')[0]
             })
@@ -3223,7 +3269,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
             )
           );
 
-          toast.success('Contact updated successfully');
+          toast.success('Contact details saved');
           console.log('Contact updated in local state');
 
           // Don't call onClientUpdate to prevent unnecessary re-fetches
@@ -3292,7 +3338,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
         await onClientUpdate();
       }
 
-      toast.success('Main contact updated successfully');
+      toast.success('Main contact saved');
     } catch (error) {
       console.error('Error setting main contact:', error);
       toast.error('Failed to update main contact');
@@ -3916,6 +3962,7 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                       contact.id_passport && contact.id_passport !== '---'
                         ? contact.id_passport
                         : '',
+                    address: normalizeContactAddress(contact.address),
                     country_id: contact.country_id || null,
                   };
                   setEditedMainContact(editedData);
@@ -4512,6 +4559,35 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                         </div>
                       </div>
 
+                      {/* Address */}
+                      <div className="flex min-w-0 items-start justify-between gap-2 py-2.5 sm:gap-3">
+                        <label className="w-16 shrink-0 pt-2.5 text-sm font-medium text-gray-400 sm:w-28">Address</label>
+                        <div className="min-w-0 flex-1">
+                          {contact.isMain && isEditingMainContact ? (
+                            <input
+                              type="text"
+                              placeholder="Enter address"
+                              className="input input-bordered w-full min-w-0"
+                              value={editedMainContact.address}
+                              onChange={(e) => setEditedMainContact({ ...editedMainContact, address: e.target.value })}
+                            />
+                          ) : contact.isEditing ? (
+                            <input
+                              type="text"
+                              placeholder="Enter address"
+                              className="input input-bordered w-full min-w-0"
+                              value={contact.address && contact.address !== '---' ? contact.address : ''}
+                              onChange={(e) => setContacts(contacts.map(c => c.id === contact.id ? { ...c, address: e.target.value } : c))}
+                            />
+                          ) : (
+                            <div className="flex items-center justify-end gap-1">
+                              <span className="text-base font-medium text-right">{normalizeContactAddress(contact.address) || '---'}</span>
+                              {normalizeContactAddress(contact.address) ? renderContactCopyButton(normalizeContactAddress(contact.address), 'Address') : null}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
                       {/* Country */}
                       <div className="flex min-w-0 items-start justify-between gap-2 py-2.5 sm:gap-3">
                         <label className="w-16 shrink-0 pt-2.5 text-sm font-medium text-gray-400 sm:w-28">Country</label>
@@ -4663,6 +4739,15 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
                           <div className="text-sm text-gray-400 mb-0.5">Passport</div>
                           <div className="text-base text-gray-800 font-medium truncate">
                             {displayContactValue(contact.id_passport)}
+                          </div>
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm text-gray-400 mb-0.5">Address</div>
+                          <div className="flex items-center gap-0.5 min-w-0">
+                            <div className="text-base text-gray-800 font-medium break-words">
+                              {normalizeContactAddress(contact.address) || '-'}
+                            </div>
+                            {normalizeContactAddress(contact.address) ? renderContactCopyButton(normalizeContactAddress(contact.address), 'Address') : null}
                           </div>
                         </div>
                         <div className="min-w-0">

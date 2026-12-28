@@ -1,5 +1,7 @@
 const {
   handoverAlreadySaid,
+  intakeStillCollecting,
+  factsLookFarFetched,
   categoryLooksEligible,
   shouldCreateIntakeLead,
   shouldOfferIntakeMeeting,
@@ -360,7 +362,20 @@ async function runIntakeCrmActions({
     messages,
   });
 
-  if (!eligible && (askedToBook || clientAskedForMeeting(inboundText) || /(date and time|תאריך ושעה)/i.test(reply))) {
+  const meetingRequested = askedToBook
+    || clientAskedForMeeting(inboundText)
+    || /(date and time|תאריך ושעה)/i.test(reply);
+  const collecting = intakeStillCollecting({ session: nextSession, output });
+  const farFetched = factsLookFarFetched({
+    session: nextSession,
+    output,
+    messages,
+    categoryName,
+  });
+  // ייעוץ / consultation is common on a first message. Keep collecting until
+  // eligibility is actually known. Decline only a far-fetched story, or a
+  // meeting request after intake is already handed over and not eligible.
+  if (meetingRequested && (farFetched || (!eligible && !collecting))) {
     result.reply = withCostAnswer(farFetchedMeetingReply(language));
     result.session = nextSession;
     return result;

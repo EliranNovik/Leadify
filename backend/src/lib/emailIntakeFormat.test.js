@@ -232,6 +232,28 @@ describe('email intake format', () => {
     assert.doesNotMatch(reply, /Thank you for your email/);
   });
 
+  it('does not greet a Hebrew client twice when the reply already starts with שלום', () => {
+    const reply = ensureEmailClientGreeting(
+      'שלום Jane Cohen,\nאני העוזר הווירטואלי של המשרד.\n\nאני מבין שאתם זקוקים לסיוע.',
+      {
+        language: 'he',
+        senderName: 'Jane Cohen',
+        inboundText: 'שלום, אני צריך עזרה.',
+      },
+    );
+    assert.equal((reply.match(/שלום Jane Cohen,/g) || []).length, 1);
+    assert.match(reply, /^שלום Jane Cohen,/);
+    assert.match(reply, /העוזר הווירטואלי של המשרד/);
+    const shaped = ensureEmailClientGreeting(
+      'שלום Jane Cohen,\n\nאני העוזר הווירטואלי של המשרד.\n\nאני מבין שאתם זקוקים לסיוע.',
+      {
+        language: 'he',
+        senderName: 'Jane Cohen',
+      },
+    );
+    assert.equal((shaped.match(/שלום Jane Cohen,/g) || []).length, 1);
+  });
+
   it('asks Ramat Gan or online when offering an email meeting', () => {
     const reply = ensureEmailMeetingLocationOffer(
       'I understand that you need a notarized translation.\n\nIn the meantime, would you like to book a meeting with the office to discuss the case?',
@@ -259,5 +281,10 @@ describe('email intake format', () => {
     assert.match(EMAIL_REPLY_FORMAT_RULES, /enoughInformation true/);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /do not start with intake questions/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /german citizenship by heritage/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /Small without meeting/);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /do not offer or book a meeting/);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /creates the lead immediately/);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /asks for an update/);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /not a new inquiry/);
   });
 });

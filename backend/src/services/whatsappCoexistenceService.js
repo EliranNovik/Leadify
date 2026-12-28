@@ -131,18 +131,23 @@ function sleep(ms) {
 }
 
 async function requestSmbSync(phoneNumberId, token, syncType) {
-  try {
-    const { data } = await axios.post(
-      `${GRAPH}/${phoneNumberId}/smb_app_data`,
-      { messaging_product: 'whatsapp', sync_type: syncType },
-      { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 },
-    );
-    return { ok: true, requestId: data?.request_id || '', already: false };
-  } catch (err) {
-    const message = graphMessage(err);
-    const already = /already|once|2593107|135000/i.test(message);
-    return { ok: already, requestId: '', already, error: message };
+  let lastError = '';
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      const { data } = await axios.post(
+        `${GRAPH}/${phoneNumberId}/smb_app_data`,
+        { messaging_product: 'whatsapp', sync_type: syncType },
+        { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 },
+      );
+      return { ok: true, requestId: data?.request_id || '', already: false };
+    } catch (err) {
+      lastError = graphMessage(err);
+      const already = /already|once|2593107|135000/i.test(lastError);
+      if (already) return { ok: true, requestId: '', already: true };
+      if (attempt < 3) await sleep(1500);
+    }
   }
+  return { ok: false, requestId: '', already: false, error: lastError };
 }
 
 async function startCoexistenceSync(phoneNumberId, token) {
@@ -161,19 +166,24 @@ async function startCoexistenceSync(phoneNumberId, token) {
 }
 
 async function subscribeWaba(wabaId, token) {
-  try {
-    await axios.post(
-      `${GRAPH}/${wabaId}/subscribed_apps`,
-      {},
-      { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 },
-    );
-    return { ok: true, warning: null };
-  } catch (err) {
-    return {
-      ok: false,
-      warning: `The number is saved. Meta did not subscribe this account to the CRM webhook: ${graphMessage(err)}`,
-    };
+  let lastError = '';
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      await axios.post(
+        `${GRAPH}/${wabaId}/subscribed_apps`,
+        {},
+        { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 },
+      );
+      return { ok: true, warning: null };
+    } catch (err) {
+      lastError = graphMessage(err);
+      if (attempt < 3) await sleep(1500);
+    }
   }
+  return {
+    ok: false,
+    warning: `The number is saved. Meta did not subscribe this account to the CRM webhook: ${lastError}`,
+  };
 }
 
 async function recordHistoryState(phoneNumberId, status) {
@@ -331,14 +341,15 @@ async function resolveConnectedPhone(accessToken, appId, appSecret, preferredWab
     }
   };
   addIds(wabaId ? [wabaId] : []);
-  try {
-    addIds(await wabaIdsFromToken(accessToken, appId, appSecret));
-  } catch (err) {
-    console.warn('WhatsApp token account lookup failed:', graphMessage(err));
-  }
-  if (businessId) addIds(await wabaIdsFromBusiness(businessId, accessToken));
 
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    try {
+      addIds(await wabaIdsFromToken(accessToken, appId, appSecret));
+    } catch (err) {
+      console.warn('WhatsApp token account lookup failed:', graphMessage(err));
+    }
+    if (businessId) addIds(await wabaIdsFromBusiness(businessId, accessToken));
+
     for (const candidate of wabaIds) {
       try {
         const phone = await phoneForWaba(candidate, accessToken, phoneNumberId);
@@ -354,7 +365,14 @@ async function resolveConnectedPhone(accessToken, appId, appSecret, preferredWab
         console.warn('WhatsApp phone lookup failed:', graphMessage(err));
       }
     }
-    if (attempt < 4) await sleep(1500);
+    if (phoneNumberId && (wabaId || wabaIds[0])) {
+      return {
+        wabaId: wabaId || wabaIds[0],
+        phoneNumberId,
+        displayPhone,
+      };
+    }
+    if (attempt < 11) await sleep(2000);
   }
 
   if (phoneNumberId && wabaId) {
@@ -408,6 +426,7 @@ async function completeStoredConnection(employee, accessToken, preferredWaba, pr
       .eq('employee_id', employee.employee_id)
       .eq('phone_number_id', pendingId);
   }
+  if (!subscribed.ok) await sleep(1500);
   const synced = await startCoexistenceSync(resolved.phoneNumberId, accessToken);
   const warning = [subscribed.warning, synced.warning].filter(Boolean).join(' ') || null;
   return {
@@ -461,7 +480,7 @@ async function connectNumber(req, res) {
     if (result.pending) {
       return res.status(409).json({
         pending: true,
-        error: 'Meta connected the number. The CRM saved the connection and still needs the phone details. Use Finish connection.',
+        error: 'Meta connected the number. The CRM is still waiting for the phone details.',
       });
     }
     return res.json({ ok: true, ...result });
@@ -587,6 +606,65 @@ async function listLines(req, res) {
   }
 }
 
+async function listConnectedEmployees(req, res) {
+  try {
+    const { data, error } = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('employee_id, phone_number_id, display_phone_number')
+      .not('phone_number_id', 'is', null);
+    if (error) {
+      console.error('WhatsApp coexistence connected employees failed:', error.message);
+      return res.json({ employee_ids: [], numbers_by_employee: {} });
+    }
+    const numbersByEmployee = {};
+    for (const row of data || []) {
+      const phoneNumberId = String(row.phone_number_id || '').trim();
+      const employeeId = Number(row.employee_id);
+      if (!phoneNumberId || phoneNumberId.startsWith('pending:')) continue;
+      if (!Number.isFinite(employeeId) || employeeId <= 0) continue;
+      if (!numbersByEmployee[employeeId]) numbersByEmployee[employeeId] = [];
+      numbersByEmployee[employeeId].push({
+        phone_number_id: phoneNumberId,
+        display_phone_number: row.display_phone_number || null,
+      });
+    }
+    return res.json({
+      employee_ids: Object.keys(numbersByEmployee).map((id) => Number(id)),
+      numbers_by_employee: numbersByEmployee,
+    });
+  } catch (err) {
+    console.error('WhatsApp coexistence connected employees failed:', err?.message || err);
+    return res.status(500).json({ error: 'Could not load WABA connections.', employee_ids: [], numbers_by_employee: {} });
+  }
+}
+
+async function listForEmployee(req, res) {
+  try {
+    const employeeId = Number(req.params.employeeId);
+    if (!Number.isFinite(employeeId) || employeeId <= 0) {
+      return res.status(400).json({ error: 'A valid employee id is required.', numbers: [] });
+    }
+    const { data, error } = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at')
+      .eq('employee_id', employeeId)
+      .order('connected_at', { ascending: false });
+    if (error) {
+      console.error('WhatsApp coexistence employee list failed:', error.message);
+      const missing = /whatsapp_coexistence_numbers|schema cache|does not exist/i.test(error.message || '');
+      return res.json({ numbers: [], error: missing ? '' : 'Could not load WhatsApp numbers.' });
+    }
+    const numbers = (data || []).filter((row) => {
+      const id = String(row.phone_number_id || '').trim();
+      return id && !id.startsWith('pending:');
+    });
+    return res.json({ numbers });
+  } catch (err) {
+    console.error('WhatsApp coexistence employee list failed:', err?.message || err);
+    return res.status(500).json({ error: 'Could not load WhatsApp numbers.', numbers: [] });
+  }
+}
+
 async function listMine(req, res) {
   try {
     const employee = await employeeFromRequest(req);
@@ -622,6 +700,8 @@ module.exports = {
   connectNumber,
   finishNumber,
   listMine,
+  listForEmployee,
+  listConnectedEmployees,
   listLines,
   accessTokenForPhoneNumber,
 };

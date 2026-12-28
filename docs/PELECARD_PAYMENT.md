@@ -214,7 +214,7 @@ Use **two separate Pelecard terminals** on one backend: live production credenti
 4. Pelecard callbacks and `GetTransaction` use the same stored profile
 5. Return redirects go to **rainmakerqueen.onrender.com** (not production `APP_PUBLIC_URL`)
 
-**rainmakerqueen.org**, localhost, and any other origin always use the production terminal. There is no header/body override to force sandbox.
+**rainmakerqueen.org** and any other origin use the production terminal, unless that origin is listed in `PELECARD_SANDBOX_FRONTEND_ORIGINS`. Localhost can use the demo terminal by adding `http://localhost:5173` to that list. Official test cards are in [PELECARD_TEST_CARDS.md](./PELECARD_TEST_CARDS.md). There is no header/body override to force sandbox.
 
 Debug: `GET /api/payments/pelecard/checkout-css-info?profile=sandbox` probes the test terminal.
 

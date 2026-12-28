@@ -61,6 +61,7 @@ interface Field {
   hideInTable?: boolean;
   hideInAdd?: boolean;
   hideInEdit?: boolean;
+  hideLabel?: boolean;
   readOnly?: boolean;
   defaultValue?: any;
   /** When false, exclude from table search. Defaults true for text/email/textarea. */
@@ -932,6 +933,10 @@ const GenericCRUDManager: React.FC<GenericCRUDManagerProps> = ({
   };
 
   useEffect(() => {
+    setCurrentPage(1);
+  }, [queryModifierKey]);
+
+  useEffect(() => {
     void fetchRecords();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- fetchRecords closes over latest filters/fields
   }, [currentPage, debouncedSearchTerm, isActiveFilter, userActiveFilter, showAllRecords, refreshKey, sortColumn, sortAscending, queryModifierKey]);
@@ -1066,6 +1071,12 @@ const GenericCRUDManager: React.FC<GenericCRUDManagerProps> = ({
     // Virtual UI field for lead-time fill calendar — expands into real columns below.
     if (tableName === 'tenants_employee' && 'lead_time_reporting_schedule' in record) {
       delete (record as any).lead_time_reporting_schedule;
+    }
+    if (tableName === 'tenants_employee' && 'whatsapp_connected_numbers' in record) {
+      delete (record as any).whatsapp_connected_numbers;
+    }
+    if (tableName === 'tenants_employee' && 'waba_connected' in record) {
+      delete (record as any).waba_connected;
     }
 
     let preferredCategories: string[] | undefined;
@@ -2833,13 +2844,15 @@ const GenericCRUDManager: React.FC<GenericCRUDManagerProps> = ({
                     }
                     return field.hideInEdit !== true;
                   }).map(field => (
-                    <div key={field.name} className="form-control">
+                    <div key={field.name} className={field.hideLabel ? 'contents' : 'form-control'}>
+                      {!field.hideLabel && (
                       <label className="label">
                         <span className="label-text font-semibold text-gray-700">
                           {field.label}
                           {field.required && !modalExistingId && <span className="text-error ml-1">*</span>}
                         </span>
                       </label>
+                      )}
                       {renderField(
                         field,
                         editingRecord?.[field.name],

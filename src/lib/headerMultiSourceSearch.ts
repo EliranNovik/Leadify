@@ -6,6 +6,7 @@ import {
 import { fetchDocumentIndex } from './documentIndex';
 import { looksLikeAktenzeichenQuery, searchLeads, type CombinedLead } from './legacyLeadsApi';
 import { looksLikePhoneSearchQuery } from './phoneSearchUtils';
+import { searchContactsByIdPassportForHeader } from './idPassportSearch';
 
 export type HeaderSearchMatchKind =
   | 'lead'
@@ -288,7 +289,13 @@ export function mergeHeaderSearchSources(
     }
     // Primary contact/lead hits win; only enrich subtitle if missing.
     if (!existing.searchMatchHint && lead.searchMatchHint) {
-      byKey.set(key, { ...existing, searchMatchHint: lead.searchMatchHint });
+      byKey.set(key, {
+        ...existing,
+        searchMatchHint: lead.searchMatchHint,
+        id_passport: existing.id_passport || lead.id_passport,
+      });
+    } else if (!existing.id_passport && lead.id_passport) {
+      byKey.set(key, { ...existing, id_passport: lead.id_passport });
     }
   }
 
@@ -343,12 +350,21 @@ export async function unifiedHeaderLeadSearch(
         }),
       ]).then(([applicants, docs]) => ({ applicants, docs }));
 
+  const idPromise = searchContactsByIdPassportForHeader(trimmed, {
+    limit,
+    signal: options.signal,
+  });
+
   try {
-    const [primary, secondary] = await Promise.all([primaryPromise, secondaryPromise]);
+    const [primary, secondary, idHits] = await Promise.all([
+      primaryPromise,
+      secondaryPromise,
+      idPromise,
+    ]);
     if (options.signal?.aborted) return primary;
 
     return mergeHeaderSearchSources(
-      primary,
+      [...primary, ...idHits],
       [...secondary.applicants, ...secondary.docs],
       trimmed,
     ).slice(0, limit);
@@ -356,8 +372,14 @@ export async function unifiedHeaderLeadSearch(
     if (isAbortError(error) || options.signal?.aborted) {
       throw error;
     }
-    // If primary failed, still try secondary alone so applicant/doc hits can surface.
-    if (skipSecondary) throw error;
+    const idHits = await idPromise.catch(() => [] as CombinedLead[]);
+    // If primary failed, still try ID / applicant / doc hits so the typed value can surface.
+    if (skipSecondary) {
+      if (idHits.length > 0) {
+        return mergeHeaderSearchSources([], idHits, trimmed).slice(0, limit);
+      }
+      throw error;
+    }
     const [applicants, docs] = await Promise.all([
       searchCaseHandlingApplicantsForHeader(supabase, trimmed, {
         limit: HEADER_DOC_HIT_LIMIT,
@@ -368,6 +390,6 @@ export async function unifiedHeaderLeadSearch(
         timeoutMs: secondaryTimeout,
       }),
     ]);
-    return mergeHeaderSearchSources([], [...applicants, ...docs], trimmed).slice(0, limit);
+    return mergeHeaderSearchSources([], [...idHits, ...applicants, ...docs], trimmed).slice(0, limit);
   }
 }

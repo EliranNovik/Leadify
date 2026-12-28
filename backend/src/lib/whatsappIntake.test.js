@@ -16,6 +16,7 @@ const { shouldRestartTestInquiry } = require('./whatsappIntakeNewInquiry');
 const {
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
+  shouldCreatePartnerReferralLead,
   categoryConfirmedForReferral,
   pickPartnerReferralTemplate,
   officeDeclineReply,
@@ -49,6 +50,7 @@ const {
   handoverAlreadySaid,
   categoryLooksEligible,
   factsLookFarFetched,
+  farFetchedMeetingReply,
   shouldCreateIntakeLead,
   shouldOfferIntakeMeeting,
   parseMeetingRequest,
@@ -415,6 +417,20 @@ describe('whatsapp intake partner referral', () => {
       categoryId: 12,
       categoryConfig,
     }), null);
+    assert.equal(shouldCreatePartnerReferralLead({
+      session: { inquiry_summary: 'Needs a partner service' },
+      classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+      categoryId: 12,
+      categoryConfig,
+      channel: 'whatsapp',
+    }), true);
+    assert.equal(shouldCreatePartnerReferralLead({
+      session: { intake_created_lead_id: 'lead-1' },
+      classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+      categoryId: 12,
+      categoryConfig,
+      channel: 'whatsapp',
+    }), false);
   });
 
   it('declines the category when partner referral is on and no template is connected', () => {
@@ -431,6 +447,13 @@ describe('whatsapp intake partner referral', () => {
       categoryId: 12,
       categoryConfig: declinedConfig,
     }), null);
+    assert.equal(shouldCreatePartnerReferralLead({
+      session: { inquiry_summary: 'Needs this service' },
+      classification: { status: 'matched', categoryId: 12, confidence: 0.9 },
+      categoryId: 12,
+      categoryConfig: declinedConfig,
+      channel: 'whatsapp',
+    }), false);
     assert.match(officeDeclineReply('he'), /עורך דין/);
     assert.match(officeDeclineReply('en'), /need a lawyer/);
     assert.match(officeDeclineReply('ar'), /محام/);
@@ -524,6 +547,25 @@ describe('whatsapp intake partner referral', () => {
       categoryConfig: [],
       categoryName: 'Aliyah',
       messages: [{ direction: 'in', text: 'just want to live in Israel' }],
+    }), false);
+    assert.equal(factsLookFarFetched({
+      session: {
+        lifecycle: 'identifying',
+        classification_status: 'matched',
+        category_id: 94,
+        inquiry_summary: 'הפונה מבקש ייעוץ לגבי קבלת גרין קארד לילד.',
+        missing_information: ['מעמד ההורים בארצות הברית'],
+      },
+      output: {
+        eligibilityPlausible: false,
+        intakeStatus: 'identifying',
+        intake: {
+          summary: 'הפונה מבקש ייעוץ לגבי קבלת גרין קארד לילד.',
+          missingInformation: ['מעמד ההורים בארצות הברית'],
+        },
+      },
+      categoryName: 'Green Cards',
+      messages: [{ direction: 'in', message: 'היי מחפש ייעוץ להוציא גרין קארד לילד' }],
     }), false);
     assert.equal(shouldCreateIntakeLead({
       session: { ...session, lifecycle: 'collecting' },
@@ -731,6 +773,73 @@ describe('whatsapp intake partner referral', () => {
       { name: 'reminder_of_a_meeting', language: 'en_US' },
     ], 'en')?.language, 'en_US');
     assert.match(formatWhatsAppIntakeCaseFacts(session), /Confirmed facts/);
+  });
+
+  it('keeps asking intake questions when a first consultation request is still missing facts', async () => {
+    const inbound = 'היי מחפש ייעוץ להוציא גרין קארד לילד';
+    const followUp = 'כדי לבדוק את הפנייה, מה מעמד ההורים ב*ארצות הברית*?';
+    const collecting = await runIntakeCrmActions({
+      conversation: { id: 'conv-green-card' },
+      session: {
+        id: 'session-green-card',
+        lifecycle: 'identifying',
+        classification_status: 'matched',
+        category_id: 94,
+        confidence: 0.98,
+        language: 'he',
+        inquiry_summary: 'הפונה מבקש ייעוץ לגבי קבלת גרין קארד לילד.',
+        missing_information: ['מעמד ההורים בארצות הברית'],
+      },
+      output: {
+        reply: followUp,
+        eligibilityPlausible: false,
+        intakeStatus: 'identifying',
+        classification: { status: 'matched', categoryId: 94, confidence: 0.98 },
+        intake: {
+          summary: 'הפונה מבקש ייעוץ לגבי קבלת גרין קארד לילד.',
+          missingInformation: ['מעמד ההורים בארצות הברית'],
+        },
+      },
+      phone: '972500000000',
+      messages: [{ direction: 'in', message: inbound }],
+      inboundText: inbound,
+      categoryConfig: [],
+      categoryName: 'Green Cards',
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.equal(collecting.reply, followUp);
+    assert.equal(collecting.reply.includes('מספיק בסיס מקצועי'), false);
+
+    const declined = await runIntakeCrmActions({
+      conversation: { id: 'conv-green-card' },
+      session: {
+        id: 'session-green-card',
+        lifecycle: 'ready_for_review',
+        classification_status: 'matched',
+        category_id: 94,
+        confidence: 0.98,
+        language: 'he',
+      },
+      output: {
+        reply: 'אפשר לקבוע פגישה.',
+        eligibilityPlausible: false,
+        intakeStatus: 'ready_for_review',
+        classification: { status: 'matched', categoryId: 94, confidence: 0.98 },
+      },
+      phone: '972500000000',
+      messages: [
+        { direction: 'in', message: inbound },
+        { direction: 'out', message: 'אעביר את הפנייה לצוות.' },
+        { direction: 'in', message: 'אפשר לקבוע פגישה?' },
+      ],
+      inboundText: 'אפשר לקבוע פגישה?',
+      categoryConfig: [],
+      categoryName: 'Green Cards',
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.equal(declined.reply, farFetchedMeetingReply('he'));
   });
 
   it('asks Hebrew clients for Ramat Gan or online before any city', async () => {

@@ -689,7 +689,31 @@ function emailClientGreeting(name, language) {
 }
 
 function isEmailGreetingParagraph(paragraph) {
-  return /^(dear\b.+|hello\b.*|hi\b.*|thank you for your email\.?|שלום\b.*)$/i.test(String(paragraph || '').trim());
+  const text = String(paragraph || '').trim();
+  if (!text || text.includes('\n')) return false;
+  return /^(dear\b.+|hello\b.*|hi\b.*|thank you for your email\.?)$/i.test(text)
+    || /^שלום(?:$|[\s,،.!])/.test(text);
+}
+
+function stripLeadingEmailGreetings(reply) {
+  let paragraphs = String(reply || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  while (paragraphs.length) {
+    const first = paragraphs[0];
+    if (isEmailGreetingParagraph(first)) {
+      paragraphs = paragraphs.slice(1);
+      continue;
+    }
+    const lines = first.split('\n').map((line) => line.trim()).filter(Boolean);
+    if (lines.length > 1 && isEmailGreetingParagraph(lines[0])) {
+      paragraphs = [lines.slice(1).join('\n'), ...paragraphs.slice(1)].filter(Boolean);
+      continue;
+    }
+    break;
+  }
+  return paragraphs;
 }
 
 function ensureEmailClientGreeting(reply, {
@@ -704,11 +728,7 @@ function ensureEmailClientGreeting(reply, {
   if (alreadyIntroduced) return String(reply || '').trim();
   const name = resolveEmailClientName({ senderName, senderEmail, inboundText, modelName, sessionName });
   const greeting = emailClientGreeting(name, language);
-  const paragraphs = String(reply || '')
-    .split(/\n\s*\n/)
-    .map((paragraph) => paragraph.trim())
-    .filter(Boolean)
-    .filter((paragraph, index) => !(index === 0 && isEmailGreetingParagraph(paragraph)));
+  const paragraphs = stripLeadingEmailGreetings(reply);
   const intro = isHebrewEmailLanguage(language)
     ? 'אני העוזר הווירטואלי של המשרד.'
     : 'I am the firm’s virtual intake assistant.';
@@ -746,6 +766,7 @@ const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - Email must not become a long back-and-forth. In each collecting email, ask the useful remaining intake questions together, usually 3 or 4, and never more than the remaining question allowance.
 - Do not ask one intake question and wait for the next email if other useful questions can already be asked.
 - Do not save obvious follow-up questions for a later email.
+- If the matched category belongs to the parent Small without meeting, the category is already clear. Set enoughInformation true, do not ask follow-up questions, and do not offer or book a meeting. The system creates the lead immediately and transfers that email to a colleague.
 - If the email already contains enough information to match a category and eligibility looks plausible, set enoughInformation true. This includes simpler services such as notarized translation, notarization, apostille, document acquisition, power of attorney, or a background check. A citizenship, Aliyah, passport, or feasibility email is clear only when it already gives the qualifying family or legal basis, such as which relative, the relationship, and any available records.
 - A short email that only names the service, such as "I want German citizenship by heritage", is not enough. Ask the important follow-up questions in that first reply.
 - When enoughInformation is true, do not start with intake questions. Write a short formal email: acknowledge the need in one summarized phrase, add one or two sentences about the usual procedure, offer to explain more, and leave the meeting step to the usual meeting flow.
@@ -768,7 +789,8 @@ const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - After the handover, answer the client's questions, reply politely if they write without a question, stay available, and do not ask a new intake question.
 - Do not invite the client to WhatsApp and do not include a phone number or WhatsApp link. The system adds that invitation at the bottom of every email.
 - If the email is spam, a newsletter, a sales pitch, an automated notice, or has no request related to this office's legal services, set classification.status to unrelated, set shouldReply to false, and leave reply empty.
-- Reply only when the sender is asking about a legal matter this office handles, a partner-referral category, or a follow-up to an intake conversation already started.
+- If the email refers to an existing lead, file, or case, or asks for an update, status, callback, or progress on a matter the office is already handling, this is not a new inquiry. Set classification.status to unrelated, set shouldReply to false, and leave reply empty. Do this even when the email is not linked to a lead in the system. Do not start intake questions, do not offer a meeting, and do not open a new lead.
+- Reply only when the sender is asking about a new legal matter this office handles, a partner-referral category, or a follow-up to an intake conversation already started.
 - Stay on the current inquiry and continue from the latest client answer.`;
 
 module.exports = {

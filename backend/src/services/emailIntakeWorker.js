@@ -24,7 +24,7 @@ const {
   fileEmailIntakeAttachmentsToLead,
 } = require('./emailIntakeAttachmentService');
 const { runIntakeCrmActions } = require('./whatsappIntakeCrmActions');
-const { createEmailIntakeLead } = require('./emailIntakeLeadService');
+const { createEmailIntakeLead, ensureSmallWithoutMeetingLead, ensurePartnerReferralLead } = require('./emailIntakeLeadService');
 const { resumeEmailAfterWhatsAppPause } = require('./emailWhatsAppContinueService');
 const {
   datasetForEmail,
@@ -37,16 +37,26 @@ const {
   shouldReplyToEmail,
   isOfficeInboxEmail,
 } = require('../lib/emailIntakeRelevance');
+const { shouldSkipExistingCase, shouldSkipExistingCaseFollowUp } = require('../lib/emailIntakeExistingCase');
+const { findExistingCaseForInbound } = require('./emailIntakeExistingCaseService');
 const {
-  shouldSendPartnerReferral,
-  shouldDeclineOfficeCategory,
+  shouldSendEmailPartnerReferral,
+  shouldDeclineEmailOfficeCategory,
+  shouldCreatePartnerReferralLead,
   resolveOfficeDeclineReply,
   ensurePartnerReferralExplanation,
 } = require('../lib/whatsappIntakePartnerReferral');
+const { resolveEmailPartnerReferralReply } = require('./emailIntakePartnerReferralService');
 const {
   isAlwaysVisibleEmailLeadsSender,
   isOnOrAfterAlwaysVisibleTestCutoff,
 } = require('../lib/emailLeadsTestSenders');
+const {
+  shouldTransferSmallWithoutMeeting,
+  smallWithoutMeetingTransferReply,
+  smallWithoutMeetingRecipients,
+  forwardSubject,
+} = require('../lib/emailIntakeSmallWithoutMeeting');
 
 async function ensureSession(conversation) {
   const session = await store.getActiveSession(conversation.id);
@@ -140,19 +150,32 @@ async function processInboundJob(job) {
   }
   messages = selectCurrentEmailIntakeMessages(messages, session);
 
-  const linked = Boolean(latestInbound?.client_id || latestInbound?.legacy_id || latestInbound?.contact_id);
-  const intakeOwnsLead = Boolean(
-    session.intake_created_lead_id
-    && conversation.lead_id
-    && String(session.intake_created_lead_id) === String(conversation.lead_id),
-  );
-  if (linked && dataset === 'production' && !isAuthorizedTestEmail(senderEmail, config) && !intakeOwnsLead) {
+  const existingCase = await findExistingCaseForInbound({
+    senderEmail,
+    inbound: latestInbound,
+  });
+  if (shouldSkipExistingCase({
+    existingCase,
+    session,
+    testEmail: isAuthorizedTestEmail(senderEmail, config),
+  })) {
     await skipWithoutReply({
       job,
       session,
       conversation,
       dataset,
       reason: 'existing_case',
+      classification: session.classification_status,
+    });
+    return;
+  }
+  if (shouldSkipExistingCaseFollowUp({ inbound: latestInbound, session })) {
+    await skipWithoutReply({
+      job,
+      session,
+      conversation,
+      dataset,
+      reason: 'existing_case_follow_up',
       classification: session.classification_status,
     });
     return;
@@ -241,7 +264,13 @@ async function processInboundJob(job) {
   }
 
   const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
-  const clearEnough = emailLooksClearEnough({
+  const transferSmallWithoutMeeting = shouldTransferSmallWithoutMeeting({
+    categories,
+    categoryId,
+    classificationStatus: overrideId ? 'matched' : output.classification.status,
+    confidence: output.classification.confidence,
+  });
+  const clearEnough = transferSmallWithoutMeeting || emailLooksClearEnough({
     output,
     categoryName,
     inboundText,
@@ -307,19 +336,53 @@ async function processInboundJob(job) {
     categoryId,
     categoryConfig,
   };
-  if (shouldDeclineOfficeCategory(referralDecision)) {
+  const emailOfficeDeclined = shouldDeclineEmailOfficeCategory(referralDecision);
+  const emailPartnerReferral = shouldSendEmailPartnerReferral(referralDecision);
+  if (emailOfficeDeclined) {
     output.reply = resolveOfficeDeclineReply(
       output.reply,
       updated.language || output.intake.language,
     );
-  } else if (shouldSendPartnerReferral(referralDecision)) {
+  } else if (emailPartnerReferral) {
     output.reply = ensurePartnerReferralExplanation(
       output.reply,
       updated.language || output.intake.language,
     );
+    const referralReply = await resolveEmailPartnerReferralReply({
+      templateIds: emailPartnerReferral.templateIds,
+      language: updated.language || output.intake.language,
+      clientName: resolveEmailClientName({
+        senderName: latestInbound?.sender_name,
+        senderEmail: latestInbound?.sender_email || senderEmail,
+        inboundText,
+        modelName: output.intake.clientName,
+        sessionName: updated.client_name,
+      }),
+    });
+    if (!referralReply?.reply) throw new Error('Partner referral email template is missing');
+    output.reply = referralReply.reply;
+    output.partnerReferralEmailTemplateId = referralReply.templateId;
+    output.partnerReferralReplies = referralReply.replies;
+  } else if (transferSmallWithoutMeeting) {
+    output.smallWithoutMeetingTransfer = true;
+    output.reply = smallWithoutMeetingTransferReply({
+      language: replyLanguage(updated, inboundText),
+      clientName: resolveEmailClientName({
+        senderName: latestInbound?.sender_name,
+        senderEmail: latestInbound?.sender_email || senderEmail,
+        inboundText,
+        modelName: output.intake.clientName,
+        sessionName: updated.client_name,
+      }),
+      alreadyIntroduced: conversationAlreadyIntroduced(messages, session),
+      subject: latestInbound?.subject,
+      senderEmail,
+      inboundText,
+    });
   }
 
-  if (clearEnough) {
+  const skipIntakeShaping = transferSmallWithoutMeeting || emailOfficeDeclined || Boolean(emailPartnerReferral);
+  if (!skipIntakeShaping && clearEnough) {
     output.reply = shapeClearEmailIntakeReply({
       output,
       language: replyLanguage(updated, inboundText),
@@ -333,7 +396,7 @@ async function processInboundJob(job) {
         sessionName: updated.client_name,
       }),
     });
-  } else {
+  } else if (!skipIntakeShaping) {
     output.reply = ensureEmailFollowUpQuestions(output.reply, {
       inboundText,
       categoryName,
@@ -346,7 +409,50 @@ async function processInboundJob(job) {
     });
   }
   const modelReply = output.reply;
-  if (!shouldDeclineOfficeCategory(referralDecision) && !shouldSendPartnerReferral(referralDecision)) {
+  if (emailOfficeDeclined) {
+    // Toggle on with no email template: the office does not work this category, so no lead is opened.
+  } else if (emailPartnerReferral || shouldCreatePartnerReferralLead({ ...referralDecision, channel: 'email' })) {
+    const persistCrm = dataset === 'production' || isAuthorizedTestEmail(senderEmail, config);
+    if (persistCrm) {
+      try {
+        const lead = await ensurePartnerReferralLead({
+          conversation,
+          session: updated,
+          messages,
+          categoryName,
+          senderEmail,
+          persist: true,
+        });
+        if (lead?.leadId && lead.skipped !== 'existing_case') {
+          updated.intake_created_lead_id = lead.leadId;
+        }
+      } catch (error) {
+        console.warn('Email intake could not create the partner referral lead:', error.message || error);
+      }
+    }
+  } else if (transferSmallWithoutMeeting) {
+    const persistCrm = dataset === 'production' || isAuthorizedTestEmail(senderEmail, config);
+    if (persistCrm) {
+      try {
+        const lead = await ensureSmallWithoutMeetingLead({
+          conversation,
+          session: updated,
+          messages,
+          categoryName,
+          senderEmail,
+          persist: true,
+        });
+        if (lead?.leadId && lead.skipped !== 'existing_case') {
+          updated.intake_created_lead_id = lead.leadId;
+        } else if (!lead?.leadId) {
+          throw new Error('Small without meeting lead was not created');
+        }
+      } catch (error) {
+        console.warn('Email intake could not create the Small without meeting lead:', error.message || error);
+        throw error;
+      }
+    }
+  } else {
     const persistCrm = dataset === 'production' || isAuthorizedTestEmail(senderEmail, config);
     const crm = await runIntakeCrmActions({
       conversation,
@@ -386,21 +492,23 @@ async function processInboundJob(job) {
       }
     }
   }
-  output.reply = ensureEmailDocumentAcknowledgement(output.reply, inboundText, replyLanguage(updated, inboundText), { messages });
-  output.reply = ensureEmailClientGreeting(output.reply, {
-    language: replyLanguage(updated, inboundText),
-    alreadyIntroduced: conversationAlreadyIntroduced(messages, session),
-    senderName: latestInbound?.sender_name,
-    senderEmail: latestInbound?.sender_email || senderEmail,
-    inboundText,
-    modelName: output.intake.clientName,
-    sessionName: updated.client_name,
-  });
-  output.reply = require('../lib/emailIntakeFormat').polishEmailIntakeReply(
-    require('../lib/emailIntakeFormat').tidyEmailIntakeReply(output.reply),
-  );
-  if (!updated.intake_meeting_id) {
-    output.reply = require('../lib/whatsappIntakeActions').stripModelBookingConfirm(output.reply);
+  if (!skipIntakeShaping) {
+    output.reply = ensureEmailDocumentAcknowledgement(output.reply, inboundText, replyLanguage(updated, inboundText), { messages });
+    output.reply = ensureEmailClientGreeting(output.reply, {
+      language: replyLanguage(updated, inboundText),
+      alreadyIntroduced: conversationAlreadyIntroduced(messages, session),
+      senderName: latestInbound?.sender_name,
+      senderEmail: latestInbound?.sender_email || senderEmail,
+      inboundText,
+      modelName: output.intake.clientName,
+      sessionName: updated.client_name,
+    });
+    output.reply = require('../lib/emailIntakeFormat').polishEmailIntakeReply(
+      require('../lib/emailIntakeFormat').tidyEmailIntakeReply(output.reply),
+    );
+    if (!updated.intake_meeting_id) {
+      output.reply = require('../lib/whatsappIntakeActions').stripModelBookingConfirm(output.reply);
+    }
   }
 
   if (canCreateCopilotSuggestion(updated.lifecycle) && (mode === 'copilot' || updated.lifecycle === 'paused')) {
@@ -410,13 +518,18 @@ async function processInboundJob(job) {
       dataset,
       generation: updated.generation,
       reply_text: output.reply,
-      structured_output: output,
+      structured_output: output.partnerReferralEmailTemplateId
+        ? { ...output, partnerReferralEmailTemplateId: output.partnerReferralEmailTemplateId }
+        : output,
       status: 'pending',
       source_message_ids: messages.map((row) => row.id),
     });
   }
 
   if (mode === 'autopilot' && canSendAutomatedReply(updated.lifecycle)) {
+    const transferRecipients = transferSmallWithoutMeeting && !emailOfficeDeclined && !emailPartnerReferral
+      ? smallWithoutMeetingRecipients(senderEmail)
+      : null;
     const sent = await sendIntakeEmail({
       conversation,
       session: updated,
@@ -426,8 +539,33 @@ async function processInboundJob(job) {
       sendKind: 'autopilot',
       config,
       inboundKey: `${latestInbound?.sent_at || ''}:${inboundText}`,
+      ...(transferRecipients
+        ? {
+          to: transferRecipients.to,
+          cc: transferRecipients.cc,
+          skipWhatsAppContinue: true,
+          subjectOverride: forwardSubject(latestInbound?.subject),
+        }
+        : emailPartnerReferral
+          ? { skipWhatsAppContinue: true }
+          : {}),
     });
     if (!sent?.ok) throw new Error(sent?.error || 'Email intake reply failed');
+    if (transferSmallWithoutMeeting && !emailOfficeDeclined && !emailPartnerReferral) {
+      await store.updateSession(updated.id, {
+        lifecycle: 'human_owned',
+        requires_human: true,
+        handover_reason: 'transferred_small_without_meeting',
+      });
+    } else if (emailPartnerReferral && output.partnerReferralEmailTemplateId) {
+      await store.updateSession(updated.id, {
+        partner_referral_sent_at: new Date().toISOString(),
+        partner_referral_template_id: output.partnerReferralEmailTemplateId,
+        lifecycle: 'ready_for_review',
+        requires_human: true,
+        handover_reason: 'partner_referral',
+      });
+    }
   }
 
   await store.writeAudit({

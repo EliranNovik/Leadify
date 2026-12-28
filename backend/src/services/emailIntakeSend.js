@@ -28,6 +28,10 @@ async function sendIntakeEmail({
   sendKind,
   config,
   inboundKey,
+  to,
+  cc,
+  skipWhatsAppContinue = false,
+  subjectOverride,
 }) {
   const mode = automationModeForEmail(senderEmail, config);
   if (sendKind === 'autopilot' && mode !== 'autopilot') {
@@ -60,11 +64,13 @@ async function sendIntakeEmail({
   } catch (continueError) {
     console.warn('Email WhatsApp continue identity unavailable:', continueError.message || continueError);
   }
-  let html = appendWhatsAppContinue(
-    formatIntakeEmailReply(plain),
-    language,
-    continueInfo,
-  );
+  let html = skipWhatsAppContinue
+    ? formatIntakeEmailReply(plain)
+    : appendWhatsAppContinue(
+      formatIntakeEmailReply(plain),
+      language,
+      continueInfo,
+    );
   let signatureAttachments = [];
   let fromName = 'Decker Pex & Co. Law Offices';
   try {
@@ -102,9 +108,12 @@ async function sendIntakeEmail({
       delivery_state: 'pending',
     }, { onConflict: 'local_idempotency_key' });
 
+    const toRecipients = Array.isArray(to) && to.length ? to : [senderEmail];
+    const ccRecipients = Array.isArray(cc) ? cc.filter(Boolean) : [];
     const result = await graphMailboxSyncService.sendEmail(mailboxUserId, {
-      to: [senderEmail],
-      subject: replySubject(subject),
+      to: toRecipients,
+      ...(ccRecipients.length ? { cc: ccRecipients } : {}),
+      subject: subjectOverride || replySubject(subject),
       bodyHtml: html,
       attachments: signatureAttachments,
       sendAsMailbox: 'office@lawoffice.org.il',

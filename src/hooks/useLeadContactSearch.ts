@@ -9,6 +9,7 @@ import {
   phoneDigitsOnly,
   phoneDigitsPrefixMatch,
 } from '../lib/phoneSearchUtils';
+import { idPassportMatchesQuery } from '../lib/idPassportSearch';
 
 type Options = {
   enabled?: boolean;
@@ -78,10 +79,16 @@ function filterLeadsForQuery(rows: CombinedLead[], query: string): CombinedLead[
       ) {
         return true;
       }
+      if (idPassportMatchesQuery(lead.id_passport, query)) {
+        return true;
+      }
       if (qDigits.length >= 8 && referenceFieldMatchesQuery(lead.reference_number, query)) {
         return true;
       }
       return false;
+    }
+    if (idPassportMatchesQuery(lead.id_passport, query)) {
+      return true;
     }
     if (emailQuery) {
       return emailFieldMatchesQuery(lead.email, q);
@@ -99,6 +106,7 @@ function filterLeadsForQuery(rows: CombinedLead[], query: string): CombinedLead[
       lead.mobile,
       lead.searchMatchHint,
       lead.reference_number,
+      lead.id_passport,
     ]
       .filter(Boolean)
       .join(' ')

@@ -226,8 +226,39 @@ async function createIntakeLead({ conversation, session, phone, messages, catego
   };
 }
 
+async function ensurePartnerReferralLead({
+  conversation,
+  session,
+  phone,
+  messages,
+  categoryName,
+  persist = true,
+} = {}) {
+  if (session?.intake_created_lead_id) {
+    return {
+      created: false,
+      leadId: session.intake_created_lead_id,
+    };
+  }
+  if (!persist) {
+    return {
+      created: true,
+      leadId: 'playground',
+      simulated: true,
+    };
+  }
+  return createIntakeLead({
+    conversation,
+    session,
+    phone,
+    messages,
+    categoryName,
+  });
+}
+
 module.exports = {
   createIntakeLead,
+  ensurePartnerReferralLead,
   createLeadRow,
   languageFields,
   intakeLeadDisplayName,

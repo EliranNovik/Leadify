@@ -6,8 +6,11 @@ const {
   datasetForEmail,
   automationModeForEmail,
   serializeTestEmails,
+  isAuthorizedTestEmail,
 } = require('../lib/emailIntakeTestMode');
 const { normalizeEmail } = require('../lib/emailIntakeRelevance');
+const { shouldSkipExistingCase, shouldSkipExistingCaseFollowUp } = require('../lib/emailIntakeExistingCase');
+const { findExistingCaseForInbound } = require('../services/emailIntakeExistingCaseService');
 const { callIntakeModel } = require('../services/whatsappIntakeWorker');
 const { validateStructuredOutput } = require('../lib/whatsappIntakeValidate');
 const {
@@ -16,13 +19,14 @@ const {
   intakeQuestionState,
 } = require('../lib/whatsappIntakeFormat');
 const {
-  shouldSendPartnerReferral,
-  shouldDeclineOfficeCategory,
+  shouldSendEmailPartnerReferral,
+  shouldDeclineEmailOfficeCategory,
+  shouldCreatePartnerReferralLead,
   resolveOfficeDeclineReply,
-  ensurePartnerReferralExplanation,
 } = require('../lib/whatsappIntakePartnerReferral');
+const { resolveEmailPartnerReferralReply } = require('../services/emailIntakePartnerReferralService');
 const { runIntakeCrmActions } = require('../services/whatsappIntakeCrmActions');
-const { createEmailIntakeLead } = require('../services/emailIntakeLeadService');
+const { createEmailIntakeLead, ensureSmallWithoutMeetingLead, ensurePartnerReferralLead } = require('../services/emailIntakeLeadService');
 const {
   combineEmailIntakeAndMeeting,
   tidyEmailIntakeReply,
@@ -37,6 +41,12 @@ const {
   ensureEmailClientGreeting,
 } = require('../lib/emailIntakeFormat');
 const { ensureEmailDocumentAcknowledgement } = require('../lib/emailIntakeAttachments');
+const {
+  shouldTransferSmallWithoutMeeting,
+  smallWithoutMeetingTransferReply,
+  smallWithoutMeetingRecipients,
+  forwardSubject,
+} = require('../lib/emailIntakeSmallWithoutMeeting');
 const { prepareEmailIntakeAttachments } = require('../services/emailIntakeAttachmentService');
 
 function playgroundSession(raw) {
@@ -252,6 +262,72 @@ exports.approveSuggestion = async (req, res) => {
     const reply = String(req.body.reply || bundle.suggestion.reply_text || '').trim();
     const messages = await store.loadConversationMessages(req.body.email);
     const latestInbound = [...messages].reverse().find((row) => row.direction === 'in');
+    const existingCase = await findExistingCaseForInbound({
+      senderEmail: normalizeEmail(req.body.email),
+      inbound: latestInbound,
+    });
+    if (shouldSkipExistingCase({
+      existingCase,
+      session: bundle.session,
+      testEmail: isAuthorizedTestEmail(normalizeEmail(req.body.email), config),
+    })) {
+      return res.status(400).json({
+        success: false,
+        error: 'This email belongs to an existing client lead, so the intake assistant will not reply or create a new lead.',
+      });
+    }
+    if (shouldSkipExistingCaseFollowUp({ inbound: latestInbound, session: bundle.session })) {
+      return res.status(400).json({
+        success: false,
+        error: 'This email asks about an existing case or update, so the intake assistant will not reply or create a new lead.',
+      });
+    }
+    const transfer = Boolean(bundle.suggestion.structured_output?.smallWithoutMeetingTransfer);
+    const partnerReferralTemplateId = Number(bundle.suggestion.structured_output?.partnerReferralEmailTemplateId);
+    const partnerReferral = Number.isFinite(partnerReferralTemplateId) && partnerReferralTemplateId > 0;
+    const transferRecipients = transfer
+      ? smallWithoutMeetingRecipients(normalizeEmail(req.body.email))
+      : null;
+    if (partnerReferral && !bundle.session.intake_created_lead_id) {
+      try {
+        const categories = await store.loadActiveCategories();
+        const categoryId = bundle.session.category_override_id || bundle.session.category_id;
+        const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+        const lead = await ensurePartnerReferralLead({
+          conversation: bundle.conversation,
+          session: bundle.session,
+          messages,
+          categoryName,
+          senderEmail: normalizeEmail(req.body.email),
+          persist: true,
+        });
+        if (lead?.leadId && lead.skipped !== 'existing_case') {
+          bundle.session.intake_created_lead_id = lead.leadId;
+        }
+      } catch (error) {
+        console.warn('Email intake could not create the partner referral lead:', error.message || error);
+      }
+    }
+    if (transfer && !bundle.session.intake_created_lead_id) {
+      try {
+        const categories = await store.loadActiveCategories();
+        const categoryId = bundle.session.category_override_id || bundle.session.category_id;
+        const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+        const lead = await ensureSmallWithoutMeetingLead({
+          conversation: bundle.conversation,
+          session: bundle.session,
+          messages,
+          categoryName,
+          senderEmail: normalizeEmail(req.body.email),
+          persist: true,
+        });
+        if (lead?.leadId && lead.skipped !== 'existing_case') {
+          bundle.session.intake_created_lead_id = lead.leadId;
+        }
+      } catch (error) {
+        console.warn('Email intake could not create the Small without meeting lead:', error.message || error);
+      }
+    }
     const sent = await sendIntakeEmail({
       conversation: bundle.conversation,
       session: bundle.session,
@@ -260,8 +336,33 @@ exports.approveSuggestion = async (req, res) => {
       subject: latestInbound?.subject,
       sendKind: req.body.reply && req.body.reply !== bundle.suggestion.reply_text ? 'copilot_edit' : 'copilot_approve',
       config: { ...config, mode: 'autopilot', enabled: true },
+      ...(transferRecipients
+        ? {
+          to: transferRecipients.to,
+          cc: transferRecipients.cc,
+          skipWhatsAppContinue: true,
+          subjectOverride: forwardSubject(latestInbound?.subject),
+        }
+        : partnerReferral
+          ? { skipWhatsAppContinue: true }
+          : {}),
     });
     if (!sent.ok) return res.status(400).json({ success: false, error: sent.error });
+    if (transfer) {
+      await store.updateSession(bundle.session.id, {
+        lifecycle: 'human_owned',
+        requires_human: true,
+        handover_reason: 'transferred_small_without_meeting',
+      });
+    } else if (partnerReferral) {
+      await store.updateSession(bundle.session.id, {
+        partner_referral_sent_at: new Date().toISOString(),
+        partner_referral_template_id: partnerReferralTemplateId,
+        lifecycle: 'ready_for_review',
+        requires_human: true,
+        handover_reason: 'partner_referral',
+      });
+    }
     await supabase
       .from('email_intake_suggestions')
       .update({ status: 'sent', updated_at: new Date().toISOString() })
@@ -290,6 +391,41 @@ exports.playground = async (req, res) => {
       attachments: Array.isArray(row.attachments) ? row.attachments : [],
     }));
     messages = await prepareEmailIntakeAttachments(messages, { model: config.model });
+    const playgroundInbound = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
+    const existingCase = await findExistingCaseForInbound({
+      senderEmail: normalizeEmail(req.body.email || playgroundInbound?.sender_email),
+      inbound: {
+        ...(playgroundInbound || {}),
+        subject: playgroundInbound?.subject || req.body.subject,
+        sender_email: req.body.email || playgroundInbound?.sender_email,
+      },
+    });
+    if (shouldSkipExistingCase({ existingCase, session })) {
+      return res.json({
+        success: true,
+        skipped: true,
+        reply: 'This email belongs to an existing client lead. The intake assistant does not reply and does not create a new lead.',
+        replies: ['This email belongs to an existing client lead. The intake assistant does not reply and does not create a new lead.'],
+        session,
+        sentEmail: false,
+      });
+    }
+    if (shouldSkipExistingCaseFollowUp({
+      inbound: {
+        subject: playgroundInbound?.subject || req.body.subject,
+        message: playgroundInbound?.message || '',
+      },
+      session,
+    })) {
+      return res.json({
+        success: true,
+        skipped: true,
+        reply: 'This email asks about an existing case or update. The intake assistant does not reply and does not create a new lead.',
+        replies: ['This email asks about an existing case or update. The intake assistant does not reply and does not create a new lead.'],
+        session,
+        sentEmail: false,
+      });
+    }
     const raw = await callIntakeModel({
       config,
       categories,
@@ -366,10 +502,76 @@ exports.playground = async (req, res) => {
     };
 
     let reply = output.reply;
-    if (shouldDeclineOfficeCategory(referralDecision)) {
+    let replies = null;
+    const inboundForTransfer = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
+    const emailOfficeDeclined = shouldDeclineEmailOfficeCategory(referralDecision);
+    const emailPartnerReferral = shouldSendEmailPartnerReferral(referralDecision);
+    const transferSmallWithoutMeeting = !emailOfficeDeclined && !emailPartnerReferral && shouldTransferSmallWithoutMeeting({
+      categories,
+      categoryId,
+      classificationStatus: nextSession.classification_status,
+      confidence: output.classification.confidence,
+    });
+    if (emailOfficeDeclined) {
       reply = resolveOfficeDeclineReply(reply, nextSession.language || output.intake.language);
-    } else if (shouldSendPartnerReferral(referralDecision)) {
-      reply = ensurePartnerReferralExplanation(reply, nextSession.language || output.intake.language);
+    } else if (emailPartnerReferral) {
+      const referralReply = await resolveEmailPartnerReferralReply({
+        templateIds: emailPartnerReferral.templateIds,
+        language: nextSession.language || output.intake.language,
+        clientName: resolveEmailClientName({
+          senderName: inboundForTransfer?.sender_name,
+          senderEmail: inboundForTransfer?.sender_email,
+          inboundText: inboundForTransfer?.message || '',
+          modelName: output.intake.clientName,
+          sessionName: nextSession.client_name,
+        }),
+      });
+      if (!referralReply?.reply) {
+        return res.status(400).json({ success: false, error: 'Partner referral email template is missing', sentEmail: false });
+      }
+      reply = referralReply.reply;
+      replies = referralReply.replies;
+      output.partnerReferralEmailTemplateId = referralReply.templateId;
+      nextSession.partner_referral_sent_at = new Date().toISOString();
+      if (shouldCreatePartnerReferralLead({ ...referralDecision, channel: 'email' })) {
+        const lead = await ensurePartnerReferralLead({
+          conversation: { id: 'playground', sender_email: inboundForTransfer?.sender_email || 'playground@example.com' },
+          session: nextSession,
+          messages,
+          categoryName: (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null,
+          senderEmail: inboundForTransfer?.sender_email,
+          persist: false,
+        });
+        if (lead?.leadId) nextSession.intake_created_lead_id = lead.leadId;
+      }
+    } else if (transferSmallWithoutMeeting) {
+      output.smallWithoutMeetingTransfer = true;
+      output.enoughInformation = true;
+      output.intakeStatus = 'ready_for_review';
+      nextSession.lifecycle = 'ready_for_review';
+      reply = smallWithoutMeetingTransferReply({
+        language: replyLanguage(nextSession, inboundForTransfer?.message || reply),
+        clientName: resolveEmailClientName({
+          senderName: inboundForTransfer?.sender_name,
+          senderEmail: inboundForTransfer?.sender_email,
+          inboundText: inboundForTransfer?.message || '',
+          modelName: output.intake.clientName,
+          sessionName: nextSession.client_name,
+        }),
+        alreadyIntroduced: conversationAlreadyIntroduced(messages),
+        subject: inboundForTransfer?.subject || req.body.subject,
+        senderEmail: inboundForTransfer?.sender_email,
+        inboundText: inboundForTransfer?.message || '',
+      });
+      const lead = await ensureSmallWithoutMeetingLead({
+        conversation: { id: 'playground', sender_email: inboundForTransfer?.sender_email || 'playground@example.com' },
+        session: nextSession,
+        messages,
+        categoryName: (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null,
+        senderEmail: inboundForTransfer?.sender_email,
+        persist: false,
+      });
+      if (lead?.leadId) nextSession.intake_created_lead_id = lead.leadId;
     } else {
       const inbound = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
       const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
@@ -434,28 +636,32 @@ exports.playground = async (req, res) => {
     }
 
     const latestInbound = [...messages].reverse().find((row) => String(row?.direction || '') === 'in');
-    reply = ensureEmailDocumentAcknowledgement(
-      reply,
-      latestInbound?.message || '',
-      replyLanguage(nextSession, latestInbound?.message || reply),
-      { messages },
-    );
-    reply = ensureEmailClientGreeting(reply, {
-      language: replyLanguage(nextSession, latestInbound?.message || reply),
-      alreadyIntroduced: conversationAlreadyIntroduced(messages),
-      senderName: latestInbound?.sender_name,
-      senderEmail: latestInbound?.sender_email,
-      inboundText: latestInbound?.message || '',
-      modelName: output.intake.clientName,
-      sessionName: nextSession.client_name,
-    });
-    reply = applyEmailKeywordBold(polishEmailIntakeReply(tidyEmailIntakeReply(reply)));
-    const subject = replySubject(req.body.subject || messages.find((row) => row.subject)?.subject);
+    if (!transferSmallWithoutMeeting && !emailOfficeDeclined && !emailPartnerReferral) {
+      reply = ensureEmailDocumentAcknowledgement(
+        reply,
+        latestInbound?.message || '',
+        replyLanguage(nextSession, latestInbound?.message || reply),
+        { messages },
+      );
+      reply = ensureEmailClientGreeting(reply, {
+        language: replyLanguage(nextSession, latestInbound?.message || reply),
+        alreadyIntroduced: conversationAlreadyIntroduced(messages),
+        senderName: latestInbound?.sender_name,
+        senderEmail: latestInbound?.sender_email,
+        inboundText: latestInbound?.message || '',
+        modelName: output.intake.clientName,
+        sessionName: nextSession.client_name,
+      });
+      reply = applyEmailKeywordBold(polishEmailIntakeReply(tidyEmailIntakeReply(reply)));
+    }
+    const subject = transferSmallWithoutMeeting
+      ? forwardSubject(req.body.subject || latestInbound?.subject || messages.find((row) => row.subject)?.subject)
+      : replySubject(req.body.subject || messages.find((row) => row.subject)?.subject);
     res.json({
       success: true,
       output: { ...output, reply },
       reply,
-      replies: [reply],
+      replies: replies || [reply],
       subject,
       session: nextSession,
       error: null,

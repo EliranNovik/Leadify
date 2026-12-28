@@ -3,6 +3,8 @@ const { formatWhatsAppIntakeCaseFacts } = require('../lib/whatsappIntakeCaseFact
 const { isAuthorizedTestEmail } = require('../lib/emailIntakeTestMode');
 const { createLeadRow, languageFields, intakeLeadDisplayName, loadExistingIntakeLead } = require('./whatsappIntakeLeadService');
 const store = require('./emailIntakeStore');
+const { findExistingCaseForInbound } = require('./emailIntakeExistingCaseService');
+const { looksLikeExistingCaseFollowUp } = require('../lib/emailIntakeExistingCase');
 
 async function createEmailIntakeLead({ conversation, session, messages, categoryName }) {
   if (session?.intake_created_lead_id) {
@@ -23,6 +25,32 @@ async function createEmailIntakeLead({ conversation, session, messages, category
         skipped: 'existing_case',
         leadId: existingLead.id,
         leadNumber: existingLead.lead_number || null,
+      };
+    }
+  }
+  if (!testLead) {
+    const inbound = [...(messages || [])].reverse().find((row) => String(row?.direction || '') === 'in');
+    const existingCase = await findExistingCaseForInbound({
+      senderEmail,
+      inbound: inbound || { sender_email: senderEmail },
+    });
+    if (existingCase?.found) {
+      return {
+        created: false,
+        skipped: 'existing_case',
+        leadId: existingCase.leadId || null,
+        leadNumber: null,
+      };
+    }
+    if (looksLikeExistingCaseFollowUp({
+      subject: inbound?.subject,
+      body: inbound?.message || inbound?.text,
+    })) {
+      return {
+        created: false,
+        skipped: 'existing_case_follow_up',
+        leadId: null,
+        leadNumber: null,
       };
     }
   }
@@ -89,6 +117,64 @@ async function createEmailIntakeLead({ conversation, session, messages, category
   };
 }
 
+async function ensurePartnerReferralLead({
+  conversation,
+  session,
+  messages,
+  categoryName,
+  senderEmail,
+  persist = true,
+} = {}) {
+  return ensureSmallWithoutMeetingLead({
+    conversation,
+    session,
+    messages,
+    categoryName,
+    senderEmail,
+    persist,
+  });
+}
+
+async function ensureSmallWithoutMeetingLead({
+  conversation,
+  session,
+  messages,
+  categoryName,
+  senderEmail,
+  persist = true,
+} = {}) {
+  if (!persist) {
+    return {
+      created: !session?.intake_created_lead_id,
+      leadId: session?.intake_created_lead_id || 'playground',
+      simulated: true,
+    };
+  }
+
+  const lead = await createEmailIntakeLead({
+    conversation,
+    session,
+    messages,
+    categoryName,
+  });
+  const leadId = lead?.leadId || null;
+  if (leadId && lead.skipped !== 'existing_case') {
+    try {
+      const { fileEmailIntakeAttachmentsToLead } = require('./emailIntakeAttachmentService');
+      await fileEmailIntakeAttachmentsToLead({
+        senderEmail: senderEmail || conversation?.sender_email,
+        leadId,
+        messages,
+      });
+    } catch (error) {
+      console.warn('Email intake could not file attachments on the lead:', error.message || error);
+    }
+  }
+  return lead;
+}
+
 module.exports = {
   createEmailIntakeLead,
+  ensureSmallWithoutMeetingLead,
+  ensurePartnerReferralLead,
 };

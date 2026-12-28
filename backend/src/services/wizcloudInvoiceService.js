@@ -1,17 +1,27 @@
 /**
  * WizCloud tax invoice-receipt (חשבונית מס/קבלה) after a successful card payment.
  * Never throws — a failed invoice must not undo a paid payment.
- * No HTTP call unless AUTOMATED_INVOICE=true and server, key, database, account, and item are set.
+ * No HTTP call unless AUTOMATED_INVOICE=true and server, key, database, and item are set.
+ * Each receipt bills the lead's own WizCloud account key.
  */
 const supabase = require('../config/supabase');
 const { chargeAmountFromPayment } = require('./paymentChargeAmountService');
 const {
+  isLegacyPaymentLink,
   resolveClientName,
   resolvePaymentDescription,
   resolveRecipientEmail,
   resolveRecipientPhone,
+  resolveContactIdNumber,
+  resolveLeadIdFromPaymentLink,
 } = require('../lib/paymentLinkContact');
 const { extractCardLastFour } = require('../lib/pelecardTransactionFields');
+const {
+  roundMoney,
+  compactAccountKey,
+  resolveReceiptAmounts,
+  buildCreateInvReceiptBody,
+} = require('../lib/wizcloudInvoicePayload');
 
 const SESSION_TTL_MS = 23 * 60 * 60 * 1000;
 const ALLOWED_DOCUMENT_IDS = new Set([2, 62, 87]);
@@ -38,44 +48,22 @@ function wizcloudConfig() {
   const server = envTrim('WIZCLOUD_API_SERVER').replace(/\/+$/, '').replace(/^https?:\/\//i, '');
   const privateKey = envTrim('WIZCLOUD_API_PRIVATE_KEY');
   const dbName = envTrim('WIZCLOUD_API_DB_NAME');
-  const accountKey = envTrim('WIZCLOUD_ACCOUNT_KEY');
   const itemKey = envTrim('WIZCLOUD_ITEM_KEY');
   const documentIdRaw = Number(envTrim('WIZCLOUD_DOCUMENT_ID') || '2');
   const documentId = ALLOWED_DOCUMENT_IDS.has(documentIdRaw) ? documentIdRaw : 2;
   const issueStock = parseEnvFlag(process.env.WIZCLOUD_ISSUE_STOCK, false);
-  return { server, privateKey, dbName, accountKey, itemKey, documentId, issueStock };
+  return { server, privateKey, dbName, itemKey, documentId, issueStock };
 }
 
 function missingCredentialReason(config) {
   if (!isAutomatedInvoiceEnabled()) return 'automated_invoice_disabled';
   if (!config.server || !config.privateKey || !config.dbName) return 'missing_credentials';
-  if (!config.accountKey || !config.itemKey) return 'missing_account_or_item';
+  if (!config.itemKey) return 'missing_item';
   return null;
 }
 
 function isWizcloudReadyToCall() {
   return missingCredentialReason(wizcloudConfig()) == null;
-}
-
-function todayIsoDate() {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Jerusalem',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date());
-}
-
-function roundMoney(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(n * 100) / 100;
-}
-
-function clip(value, max) {
-  const text = String(value || '').trim();
-  if (!text) return '';
-  return text.slice(0, max);
 }
 
 function isHttpUrl(value) {
@@ -123,48 +111,24 @@ async function getSessionToken(config) {
   return token;
 }
 
-function buildCreateInvReceiptBody({ config, name, email, phone, description, amount, last4 }) {
-  const issueDate = todayIsoDate();
-  const price = roundMoney(amount);
-  const itemName = clip(description, 100) || 'Legal services';
-  const details = clip(description, 250) || itemName;
+async function resolveLeadWizcloudAccountKey(paymentLink) {
+  const leadId = resolveLeadIdFromPaymentLink(paymentLink);
+  if (leadId != null && leadId !== '') {
+    const table = isLegacyPaymentLink(paymentLink) ? 'leads_lead' : 'leads';
+    const { data, error } = await supabase
+      .from(table)
+      .select('wizcloud_account_key')
+      .eq('id', leadId)
+      .maybeSingle();
+    if (error) {
+      console.error('[WizCloud] Could not read lead account key', error.message || error);
+    } else {
+      const saved = compactAccountKey(data?.wizcloud_account_key);
+      if (saved) return saved;
+    }
+  }
 
-  return {
-    data: {
-      flagwarnings: false,
-      main_info: {
-        issueStock: config.issueStock === true,
-        deleteTemp: false,
-        DocumentID: config.documentId,
-        AccountKey: config.accountKey,
-        AccountName: clip(name, 50) || undefined,
-        Email: email || undefined,
-        Phone: phone || undefined,
-        IssueDate: issueDate,
-        ValueDate: issueDate,
-        Tftal: price,
-        Details: details,
-      },
-      moves: [
-        {
-          ItemKey: config.itemKey,
-          ItemName: itemName,
-          Quantity: 1,
-          Price: price,
-          Tftal: price,
-        },
-      ],
-      Payment: {
-        credit: {
-          maunualcreditflag: 1,
-          suF: price,
-          last4dig: last4 || '0000',
-          payments: 1,
-          type: 'רגיל',
-        },
-      },
-    },
-  };
+  return compactAccountKey(await resolveContactIdNumber(paymentLink));
 }
 
 function parseCreateResponse(payload) {
@@ -219,23 +183,30 @@ async function createWizcloudInvoiceForPayment(paymentLink, options = {}) {
 
     const callbackData = options.callbackData || paymentLink.pelecard_raw_response?.callback || {};
     const verifyPayload = options.verifyPayload || paymentLink.pelecard_raw_response?.pelecard || {};
-    const [name, email, phone, description] = await Promise.all([
+    const [name, email, phone, description, accountKey] = await Promise.all([
       resolveClientName(paymentLink),
       resolveRecipientEmail(paymentLink),
       resolveRecipientPhone(paymentLink),
       Promise.resolve(resolvePaymentDescription(paymentLink)),
+      resolveLeadWizcloudAccountKey(paymentLink),
     ]);
-    const amount = roundMoney(chargeAmountFromPayment(paymentLink));
-    if (!(amount > 0)) return skipped('missing_amount');
+    if (!accountKey) return skipped('missing_wizcloud_account');
+
+    const paidTotal = roundMoney(chargeAmountFromPayment(paymentLink));
+    if (!(paidTotal > 0)) return skipped('missing_amount');
+    const amounts = resolveReceiptAmounts(paymentLink, paidTotal);
 
     const last4 = extractCardLastFour(callbackData, verifyPayload);
     const body = buildCreateInvReceiptBody({
       config,
+      accountKey,
       name,
       email,
       phone,
       description,
-      amount,
+      paidTotal: amounts.paidTotal,
+      lineAmount: amounts.lineAmount,
+      cancelVat: amounts.cancelVat,
       last4,
     });
 

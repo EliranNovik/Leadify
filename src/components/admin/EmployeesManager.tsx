@@ -1,6 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useMemo, useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { CheckIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import GenericCRUDManager from './GenericCRUDManager';
 import { supabase } from '../../lib/supabase';
+import { buildApiUrl } from '../../lib/api';
+import { formatWhatsAppLineDisplay } from '../../lib/whatsappBusinessLine';
+import { signInAsEmployeeAndOpenMyWhatsApp } from '../../lib/adminSignInAsEmployee';
+import { toast } from 'react-hot-toast';
 import { getSalaryEmployeeInitials, salaryAvatarGradientStyle } from '../../lib/employeeSalaries';
 import type { AdminCrudEmbedProps } from './FirmsManager';
 import LeadTimeReportingScheduleEditor, {
@@ -11,6 +17,51 @@ import {
   normalizeLeadTimeReportingWeekdays,
 } from '../../lib/employeeLeadReporting';
 import { getEmployeeRoleDisplayName } from '../../lib/employeeRoles';
+import EmployeeWhatsAppNumbersField from './EmployeeWhatsAppNumbersField';
+
+function formatWabaNumber(row: { display_phone_number?: string | null; phone_number_id?: string | null }): string {
+  return formatWhatsAppLineDisplay(row.display_phone_number, row.phone_number_id)
+    || String(row.display_phone_number || '').trim()
+    || String(row.phone_number_id || '').trim();
+}
+
+const WabaConnectedMark: React.FC<{ numbers: string[] }> = ({ numbers }) => {
+  const [tip, setTip] = useState<{ x: number; y: number } | null>(null);
+  const hasNumbers = numbers.length > 0;
+
+  return (
+    <>
+      <span
+        className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-emerald-50 text-emerald-600"
+        title={hasNumbers ? undefined : 'WABA number connected'}
+        onMouseEnter={(event) => {
+          if (!hasNumbers) return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          setTip({ x: rect.left + rect.width / 2, y: rect.top });
+        }}
+        onMouseLeave={() => setTip(null)}
+      >
+        <CheckIcon className="h-5 w-5" strokeWidth={2.75} />
+      </span>
+      {tip && hasNumbers && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="pointer-events-none fixed z-[90] min-w-[10rem] -translate-x-1/2 -translate-y-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-left shadow-lg"
+              style={{ left: tip.x, top: tip.y - 8 }}
+            >
+              <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                {numbers.length > 1 ? 'Connected numbers' : 'Connected number'}
+              </div>
+              {numbers.map((number) => (
+                <div key={number} className="text-sm font-medium text-slate-800">{number}</div>
+              ))}
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
+};
 
 const EmployeeTableDisplayName: React.FC<{ value: unknown; record: Record<string, unknown> }> = ({
   value,
@@ -55,6 +106,10 @@ const EmployeesManager: React.FC<{ embed?: AdminCrudEmbedProps }> = ({ embed }) 
   const [departments, setDepartments] = useState<Array<{ value: string; label: string }>>([]);
   const [users, setUsers] = useState<Array<{ value: string; label: string }>>([]);
   const [mainCategories, setMainCategories] = useState<Array<{ value: string; label: string }>>([]);
+  const [wabaNumbersByEmployee, setWabaNumbersByEmployee] = useState<Map<number, string[]>>(new Map());
+  const [wabaConnectionsLoaded, setWabaConnectionsLoaded] = useState(false);
+  const [wabaFilter, setWabaFilter] = useState<'all' | 'connected' | 'not_connected'>('all');
+  const [openingEmployeeWhatsAppId, setOpeningEmployeeWhatsAppId] = useState<number | null>(null);
 
   // Fetch departments and users from the database
   useEffect(() => {
@@ -142,10 +197,78 @@ const EmployeesManager: React.FC<{ embed?: AdminCrudEmbedProps }> = ({ embed }) 
       }
     };
 
+    const fetchWabaConnections = async () => {
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const token = sessionData.session?.access_token;
+        if (!token) {
+          setWabaNumbersByEmployee(new Map());
+          setWabaConnectionsLoaded(true);
+          return;
+        }
+        const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/connected-employees'), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const body = await response.json().catch(() => ({}));
+        const next = new Map<number, string[]>();
+        const grouped = body?.numbers_by_employee && typeof body.numbers_by_employee === 'object'
+          ? body.numbers_by_employee
+          : {};
+        for (const [key, rows] of Object.entries(grouped)) {
+          const employeeId = Number(key);
+          if (!Number.isFinite(employeeId) || employeeId <= 0 || !Array.isArray(rows)) continue;
+          const numbers = rows
+            .map((row) => formatWabaNumber(row || {}))
+            .filter(Boolean);
+          if (numbers.length) next.set(employeeId, numbers);
+        }
+        if (next.size === 0) {
+          for (const value of Array.isArray(body?.employee_ids) ? body.employee_ids : []) {
+            const employeeId = Number(value);
+            if (Number.isFinite(employeeId) && employeeId > 0) next.set(employeeId, []);
+          }
+        }
+        setWabaNumbersByEmployee(next);
+        setWabaConnectionsLoaded(true);
+      } catch (error) {
+        console.error('Error fetching WABA connections:', error);
+        setWabaNumbersByEmployee(new Map());
+        setWabaConnectionsLoaded(true);
+      }
+    };
+
     fetchDepartments();
     fetchUsers();
     fetchMainCategories();
+    void fetchWabaConnections();
   }, []);
+
+  const connectedWabaIds = useMemo(
+    () => Array.from(wabaNumbersByEmployee.keys()).sort((a, b) => a - b),
+    [wabaNumbersByEmployee],
+  );
+
+  const applyWabaFilter = useCallback((query: any) => {
+    if (!wabaConnectionsLoaded || wabaFilter === 'all') return query;
+    if (wabaFilter === 'connected') {
+      return query.in('id', connectedWabaIds.length ? connectedWabaIds : [-1]);
+    }
+    if (!connectedWabaIds.length) return query;
+    return query.not('id', 'in', `(${connectedWabaIds.join(',')})`);
+  }, [connectedWabaIds, wabaConnectionsLoaded, wabaFilter]);
+
+  const wabaFilterControl = (
+    <select
+      className="select select-bordered w-44 shrink-0"
+      value={wabaFilter}
+      onChange={(event) => setWabaFilter(event.target.value as 'all' | 'connected' | 'not_connected')}
+      aria-label="Filter by WABA connection"
+    >
+      <option value="all">All WABA</option>
+      <option value="connected">WABA connected</option>
+      <option value="not_connected">WABA not connected</option>
+    </select>
+  );
 
   const fields = [
     {
@@ -157,6 +280,46 @@ const EmployeesManager: React.FC<{ embed?: AdminCrudEmbedProps }> = ({ embed }) 
       formatValue: (value: unknown, record: { [key: string]: unknown }) => (
         <EmployeeTableDisplayName value={value} record={record} />
       ),
+    },
+    {
+      name: 'waba_connected',
+      label: 'WABA',
+      type: 'boolean' as const,
+      required: false,
+      hideInAdd: true,
+      hideInEdit: true,
+      searchable: false,
+      formatValue: (_value: unknown, record: { [key: string]: unknown }) => {
+        const numbers = wabaNumbersByEmployee.get(Number(record.id));
+        return numbers ? (
+          <WabaConnectedMark numbers={numbers} />
+        ) : (
+          <button
+            type="button"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-rose-50 text-rose-600 hover:bg-rose-100"
+            title="Sign in as this employee and open My WhatsApp"
+            disabled={openingEmployeeWhatsAppId === Number(record.id)}
+            onClick={(event) => {
+              event.stopPropagation();
+              const employeeId = Number(record.id);
+              if (!Number.isFinite(employeeId) || employeeId <= 0) return;
+              setOpeningEmployeeWhatsAppId(employeeId);
+              void signInAsEmployeeAndOpenMyWhatsApp(employeeId)
+                .catch((error) => {
+                  const message = error instanceof Error ? error.message : 'Could not open My WhatsApp for this employee.';
+                  toast.error(message);
+                  setOpeningEmployeeWhatsAppId(null);
+                });
+            }}
+          >
+            {openingEmployeeWhatsAppId === Number(record.id) ? (
+              <span className="loading loading-spinner loading-xs text-rose-600" />
+            ) : (
+              <XMarkIcon className="h-5 w-5" strokeWidth={2.75} />
+            )}
+          </button>
+        );
+      },
     },
     {
       name: 'connected_user_id',
@@ -229,6 +392,19 @@ const EmployeesManager: React.FC<{ embed?: AdminCrudEmbedProps }> = ({ embed }) 
       required: false,
       placeholder: 'e.g., +972-50-123-4567',
       searchable: true,
+    },
+    {
+      name: 'whatsapp_connected_numbers',
+      label: 'WhatsApp number',
+      type: 'custom' as const,
+      required: false,
+      hideInTable: true,
+      hideInAdd: true,
+      hideInEdit: false,
+      hideLabel: true,
+      readOnly: true,
+      customComponent: EmployeeWhatsAppNumbersField,
+      prepareValueForSave: () => undefined,
     },
     {
       name: 'employee_mobile',
@@ -474,6 +650,9 @@ const EmployeesManager: React.FC<{ embed?: AdminCrudEmbedProps }> = ({ embed }) 
       description="Manage company employees and their roles"
       pageSize={50}
       sortColumn="id"
+      searchBarExtra={wabaFilterControl}
+      queryModifier={applyWabaFilter}
+      queryModifierKey={`${wabaFilter}:${wabaConnectionsLoaded ? connectedWabaIds.join(',') : 'loading'}`}
       listHidden={Boolean(embed)}
       hideTitle={Boolean(embed)}
       hideAddButton={Boolean(embed)}

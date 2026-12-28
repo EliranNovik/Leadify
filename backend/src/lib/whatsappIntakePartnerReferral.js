@@ -22,6 +22,22 @@ function partnerReferralTemplateIds(row) {
   return ids;
 }
 
+function partnerReferralEmailTemplateIds(row) {
+  const ids = [];
+  const seen = new Set();
+  const push = (value) => {
+    const id = Number(value);
+    if (!Number.isFinite(id) || id <= 0 || seen.has(id)) return;
+    seen.add(id);
+    ids.push(id);
+  };
+  for (const value of Array.isArray(row?.partner_referral_email_template_ids) ? row.partner_referral_email_template_ids : []) {
+    push(value);
+  }
+  push(row?.partner_referral_email_template_id);
+  return ids;
+}
+
 function partnerReferralRow(categoryConfig, categoryId) {
   const row = (categoryConfig || []).find((item) => Number(item.category_id) === Number(categoryId));
   if (!row || row.partner_referral !== true) return null;
@@ -39,6 +55,19 @@ function partnerReferralConfig(categoryConfig, categoryId) {
 function isOfficeDeclinedCategory(categoryConfig, categoryId) {
   const row = partnerReferralRow(categoryConfig, categoryId);
   return Boolean(row) && partnerReferralTemplateIds(row).length === 0;
+}
+
+function emailPartnerReferralConfig(categoryConfig, categoryId) {
+  const row = partnerReferralRow(categoryConfig, categoryId);
+  if (!row) return null;
+  const templateIds = partnerReferralEmailTemplateIds(row);
+  if (!templateIds.length) return null;
+  return { categoryId: Number(categoryId), templateIds, templateId: templateIds[0] };
+}
+
+function isEmailOfficeDeclinedCategory(categoryConfig, categoryId) {
+  const row = partnerReferralRow(categoryConfig, categoryId);
+  return Boolean(row) && partnerReferralEmailTemplateIds(row).length === 0;
 }
 
 const OFFICE_DECLINE_REPLIES = {
@@ -172,13 +201,57 @@ function shouldDeclineOfficeCategory({
   return categoryConfirmedForReferral({ session, classification, overrideId });
 }
 
+function shouldSendEmailPartnerReferral({
+  session,
+  classification,
+  overrideId,
+  categoryId,
+  categoryConfig,
+}) {
+  if (session?.partner_referral_sent_at) return null;
+  const config = emailPartnerReferralConfig(categoryConfig, categoryId);
+  if (!config) return null;
+  if (!categoryConfirmedForReferral({ session, classification, overrideId })) return null;
+  return config;
+}
+
+function shouldDeclineEmailOfficeCategory({
+  session,
+  classification,
+  overrideId,
+  categoryId,
+  categoryConfig,
+}) {
+  if (!isEmailOfficeDeclinedCategory(categoryConfig, categoryId)) return false;
+  return categoryConfirmedForReferral({ session, classification, overrideId });
+}
+
+function shouldCreatePartnerReferralLead({
+  session,
+  classification,
+  overrideId,
+  categoryId,
+  categoryConfig,
+  channel = 'whatsapp',
+} = {}) {
+  if (session?.intake_created_lead_id) return false;
+  const config = channel === 'email'
+    ? emailPartnerReferralConfig(categoryConfig, categoryId)
+    : partnerReferralConfig(categoryConfig, categoryId);
+  if (!config) return false;
+  return categoryConfirmedForReferral({ session, classification, overrideId });
+}
+
 module.exports = {
   PARTNER_REFERRAL_MIN_CONFIDENCE,
   normalizeTemplateLanguage,
   partnerReferralTemplateIds,
+  partnerReferralEmailTemplateIds,
   partnerReferralRow,
   partnerReferralConfig,
+  emailPartnerReferralConfig,
   isOfficeDeclinedCategory,
+  isEmailOfficeDeclinedCategory,
   officeDeclineReply,
   partnerReferralExplanationReply,
   looksLikeOfficeDeclineReply,
@@ -190,4 +263,7 @@ module.exports = {
   categoryConfirmedForReferral,
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
+  shouldSendEmailPartnerReferral,
+  shouldDeclineEmailOfficeCategory,
+  shouldCreatePartnerReferralLead,
 };

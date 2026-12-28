@@ -165,6 +165,7 @@ function resolveClientNameSync(paymentLink) {
 
 module.exports = {
   isLegacyPaymentLink,
+  resolveLeadIdFromPaymentLink,
   resolveClientName,
   resolveClientNameSync,
   resolvePaymentDescription,

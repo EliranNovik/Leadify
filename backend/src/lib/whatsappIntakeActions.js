@@ -41,12 +41,23 @@ function factsShowQualifyingAliyahBasis(text) {
   return /(jewish|jew\b|judaism|convert|conversion|spouse|wife|husband|married to|parent|mother|father|grandparent|grandmother|grandfather|law of return|israeli citizen|born in israel|\boleh\b|גיור|יהודי|יהודיה|בן זוג|בת זוג|הורה|סבא|סבתא)/i.test(String(text || ''));
 }
 
+function intakeStillCollecting({ session, output } = {}) {
+  if (handoverAlreadySaid(session, output)) return false;
+  if (String(session?.lifecycle || '') === 'ready_for_review') return false;
+  if (String(output?.intakeStatus || '') === 'ready_for_review') return false;
+  return true;
+}
+
 function factsLookFarFetched({ session, output, messages, categoryName }) {
-  if (output?.eligibilityPlausible === false) return true;
   const text = intakeFactsText({ session, output, messages });
-  if (!categoryLooksLikeAliyahOrCitizenship(categoryName || session?.category_name)) return false;
-  if (factsShowQualifyingAliyahBasis(text)) return false;
-  return /(live in israel|move to israel|aliyah|aliya|citizenship|just want to live|רוצה לגור|לעלות לישראל|אזרחות)/i.test(text);
+  const aliyahWithoutBasis = categoryLooksLikeAliyahOrCitizenship(categoryName || session?.category_name)
+    && !factsShowQualifyingAliyahBasis(text)
+    && /(live in israel|move to israel|aliyah|aliya|citizenship|just want to live|רוצה לגור|לעלות לישראל|אזרחות)/i.test(text);
+  if (aliyahWithoutBasis) return true;
+  if (output?.eligibilityPlausible !== false) return false;
+  // Incomplete intake is not a far-fetched story. Keep collecting and ask the next question.
+  if (intakeStillCollecting({ session, output })) return false;
+  return true;
 }
 
 function categoryLooksEligible({ session, output, categoryConfig, messages, categoryName }) {
@@ -626,6 +637,7 @@ function parseMeetingRequest(output, inboundText) {
 module.exports = {
   ELIGIBILITY_MIN_CONFIDENCE,
   handoverAlreadySaid,
+  intakeStillCollecting,
   categoryLooksEligible,
   factsLookFarFetched,
   shouldCreateIntakeLead,

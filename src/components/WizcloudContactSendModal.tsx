@@ -220,10 +220,21 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
         toast.error(result.error || 'Could not send the selected contacts to WizCloud');
         return;
       }
-      const keys = (result.accounts || [])
-        .map((account: { accountKey?: string }) => account.accountKey)
-        .filter(Boolean);
-      toast.success(keys.length ? `WizCloud file${keys.length === 1 ? '' : 's'} ${keys.join(', ')}` : 'Sent to WizCloud');
+      const accounts = (result.accounts || []) as Array<{ accountKey?: string; name?: string }>;
+      const saved = accounts.filter((account) => account.accountKey);
+      if (saved.length === 1) {
+        const name = String(saved[0].name || '').trim();
+        const key = saved[0].accountKey;
+        toast.success(
+          name
+            ? `${name} was saved in WizCloud. Account key ${key}.`
+            : `Contact was saved in WizCloud. Account key ${key}.`,
+        );
+      } else if (saved.length > 1) {
+        toast.success(`${saved.length} contacts were saved in WizCloud.`);
+      } else {
+        toast.success('Contact was saved in WizCloud.');
+      }
       onClose();
     } catch (error) {
       console.error('Wizcloud contact send', error);
