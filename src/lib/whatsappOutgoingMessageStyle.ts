@@ -67,6 +67,45 @@ export const WHATSAPP_LEADS_CHAT_SHEET_LEFT_CLASS =
  */
 export const WHATSAPP_PANEL_EDGE_CLASS = 'wa-panel-edge';
 
+/** Desktop icon rail left of the contacts column. */
+export const WHATSAPP_SIDE_RAIL_CLASS = 'wa-side-rail';
+
+/** Grey pill close control on the WhatsApp full-screen overlay. */
+export const WHATSAPP_SCREEN_CLOSE_BTN_CLASS = 'wa-screen-close-btn';
+
+/** Card shell for the Chats / contacts column (list panel). */
+export const WHATSAPP_CONTACTS_PANEL_CLASS = 'wa-contacts-panel';
+
+/** Header and search strip above the conversation list. */
+export const WHATSAPP_CONTACTS_CHROME_CLASS = 'wa-contacts-chrome';
+
+/** Scrollable conversation list body. */
+export const WHATSAPP_CONTACTS_LIST_CLASS = 'wa-contacts-list';
+
+/** Search field above filter pills. */
+export const WHATSAPP_CONTACTS_SEARCH_CLASS = 'wa-contacts-search';
+
+export const WHATSAPP_CONTACTS_SCOPE_TRACK_CLASS = 'wa-contacts-scope-track';
+export const WHATSAPP_CONTACTS_SCOPE_ACTIVE_CLASS = 'wa-contacts-scope-active';
+
+export const WHATSAPP_CONTACTS_PILL_CLASS = 'wa-contacts-pill';
+export const WHATSAPP_CONTACTS_PILL_ACTIVE_CLASS = 'wa-contacts-pill-active';
+
+export const WHATSAPP_CONTACTS_ROW_CLASS = 'wa-contacts-row';
+export const WHATSAPP_CONTACTS_ROW_SELECTED_CLASS = 'wa-contacts-row-selected';
+
+/** Desktop chat column card (open thread). */
+export const WHATSAPP_CHAT_SHEET_SHELL_CLASS = 'wa-chat-sheet-shell';
+
+/** Empty-state / welcome column when no chat is selected. */
+export const WHATSAPP_WELCOME_SHELL_CLASS = 'wa-welcome-shell';
+
+/** Margin column behind the chat shell (transparent; page canvas shows through). */
+export const WHATSAPP_THREAD_CANVAS_CLASS = 'wa-thread-canvas';
+
+/** Scrollable message list inside the chat shell. */
+export const WHATSAPP_CHAT_MESSAGES_PANE_CLASS = 'wa-chat-messages-pane';
+
 /**
  * Marks a timestamp — conversation-list rows and the time inside a message bubble.
  *

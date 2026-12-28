@@ -4,8 +4,10 @@ import {
   addCompanyLineConversationMessage,
   clientMatchesCompanyLineConversations,
   collapseWhatsAppContactClients,
+  collectWhatsAppPanelIdentity,
   emptyCompanyLineConversationKeys,
   expandWhatsAppPanelClients,
+  whatsAppPanelsNeedCollapse,
   resolveWhatsAppContactTitle,
   usableWhatsAppProfileName,
   whatsAppContactGroupKey,
@@ -72,6 +74,87 @@ describe('whatsappContactPanel', () => {
     assert.equal(collapsed[0].unreadCount, 2);
     assert.equal(collapsed[0].connectedContacts?.[0]?.name, 'Contact Name');
     assert.equal(whatsAppContactGroupKey(collapsed[0]), 'p:972501112233');
+  });
+
+  it('groups a contact whose phone is --- with the same mobile number', () => {
+    const collapsed = collapseWhatsAppContactClients(
+      [
+        {
+          id: 'contact_213472',
+          name: 'יעל עמר',
+          contact_id: 213472,
+          isContact: true,
+          phone: '+972506223896',
+          mobile: '+972506223896',
+        },
+        {
+          id: 'contact_214768',
+          name: 'יעל עמר',
+          contact_id: 214768,
+          isContact: true,
+          phone: '---',
+          mobile: '+972506223896',
+        },
+        {
+          id: 'legacy_217851',
+          name: 'יעל עמר',
+          lead_type: 'legacy',
+          phone: '',
+          mobile: '',
+        },
+      ],
+      {
+        whatsappNamesByPhone: {},
+        whatsappNamesByContactId: {},
+        crmContactNames: { 213472: 'יעל עמר', 214768: 'יעל עמר' },
+        leadNames: {},
+        legacyNames: { 217851: 'יעל עמר' },
+        leadContactIds: {},
+        legacyContactIds: { 217851: 214768 },
+        phonesByContactId: { 214768: '+972506223896' },
+      },
+    );
+    assert.equal(collapsed.length, 1);
+    assert.equal(collapsed[0].displayPhone, '+972 50-622-3896');
+    assert.equal(whatsAppContactGroupKey(collapsed[0]), 'p:972506223896');
+    assert.equal(
+      whatsAppPanelsNeedCollapse([
+        {
+          id: 'contact_213472',
+          contact_id: 213472,
+          isContact: true,
+          phone: '+972506223896',
+          panelCollapsed: true,
+        },
+        {
+          id: 'contact_214768',
+          contact_id: 214768,
+          isContact: true,
+          phone: '---',
+          mobile: '+972506223896',
+          panelCollapsed: true,
+        },
+      ]),
+      true,
+    );
+  });
+
+  it('treats grouped lead and contact ids as already on the sidebar', () => {
+    const identity = collectWhatsAppPanelIdentity([
+      {
+        id: 'contact_9',
+        isContact: true,
+        contact_id: 9,
+        phone: '0501112233',
+        groupedMembers: [
+          { id: 'contact_9', isContact: true, contact_id: 9, phone: '0501112233' },
+          { id: 'lead-1', lead_id: 'lead-1', phone: '0501112233' },
+        ],
+      },
+    ]);
+    assert.equal(identity.contactIds.has(9), true);
+    assert.equal(identity.leadIds.has('lead-1'), true);
+    assert.equal(identity.phones.has('972501112233'), true);
   });
 
   it('does not copy a grouped unread total onto every expanded member', () => {

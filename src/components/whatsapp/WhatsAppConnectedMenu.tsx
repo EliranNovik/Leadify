@@ -9,6 +9,8 @@ type WhatsAppConnectedMenuProps = {
   leads: WhatsAppPanelLead[];
   contacts: WhatsAppPanelContact[];
   conversationKey?: string;
+  /** Fired when a connected lead row is chosen (e.g. close the WhatsApp overlay). */
+  onLeadClick?: () => void;
 };
 
 const EMPTY_LEADS: WhatsAppPanelLead[] = [];
@@ -18,6 +20,7 @@ const WhatsAppConnectedMenu: React.FC<WhatsAppConnectedMenuProps> = ({
   leads,
   contacts,
   conversationKey,
+  onLeadClick,
 }) => {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -104,7 +107,10 @@ const WhatsAppConnectedMenu: React.FC<WhatsAppConnectedMenuProps> = ({
                 to={lead.path}
                 role="menuitem"
                 className={`flex flex-col px-3 py-2 ${lead.inactive ? 'bg-gray-100 text-gray-500 hover:bg-gray-200' : 'hover:bg-gray-50'}`}
-                onClick={() => setOpen(false)}
+                onClick={() => {
+                  setOpen(false);
+                  onLeadClick?.();
+                }}
               >
                 <span className="flex min-w-0 items-center gap-2">
                   {lead.inactive ? <NoSymbolIcon className="h-4 w-4 shrink-0 text-gray-400" aria-label="Unactivated" /> : null}

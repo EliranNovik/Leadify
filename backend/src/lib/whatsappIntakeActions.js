@@ -112,6 +112,19 @@ function clientAskedToBookMeeting(text) {
   return /(book|schedule|appointment|לקבוע|לתאם|want (to )?(a |the )?meeting|רוצה.{0,16}פגישה|встреч|записаться|зустріч|موعد| rendez-vous|rendez-vous|cita|reunión|termin|reunião)/i.test(String(text || ''));
 }
 
+function clientAskedToCancelMeeting(text) {
+  const value = String(text || '');
+  if (!/(meeting|appointment|consultation|פגישה|ייעוץ|פגישת|встреч|зустріч|موعد|cita|termin)/i.test(value)) return false;
+  return /(cancel|cancellation|call off|rescind|בטל|ביטול|לבטל|לביטול|מבקש(ת|ים)?\s+ל?בטל|לא\s+רוצה.{0,24}פגישה|לא\s+צריך.{0,24}פגישה|no longer need.{0,24}meeting|don'?t need.{0,24}meeting)/i.test(value);
+}
+
+function meetingCancelAckReply(language) {
+  if (isHebrewLanguage(language)) {
+    return 'הבנתי. הצוות יטפל בביטול הפגישה ויחזור אליכם במידת הצורך.';
+  }
+  return 'Understood. Our team will take care of cancelling the meeting and will be in touch if needed.';
+}
+
 function clientAskedForConsultation(text) {
   return /(initial consultation|consultation|your availability|availability for|ייעוץ|פגישת ייעוץ)/i.test(String(text || ''));
 }
@@ -126,6 +139,7 @@ function clientAskedMeetingCost(text, session) {
 
 function clientAskedForMeeting(text) {
   const value = String(text || '');
+  if (clientAskedToCancelMeeting(value)) return false;
   if (clientAskedToBookMeeting(value) || clientAskedForConsultation(value)) return true;
   if (clientAskedMeetingCost(value)) return false;
   return /(meeting|appointment|schedule|book|פגישה|לקבוע|לתאם|встреч|зустріч|موعد|rendez-vous|cita|termin|reunião)/i.test(value);
@@ -303,25 +317,40 @@ function meetingCityQuestion(language, countryIso) {
 function meetingUnavailableReply(language, { date, time, offers, timezone }) {
   const zone = String(timezone || '').trim();
   const requestedIsLocal = Boolean(zone && zone !== BUSINESS_TZ);
+  const requestedIso = String(date || '');
   const dateLabel = formatMeetingDate(date, language);
   const timeLabel = requestedIsLocal
     ? `${String(time || '').slice(0, 5)} ${isHebrewLanguage(language) ? `שעון ${formatTimezonePlaceName(zone)}` : `${formatTimezonePlaceName(zone)} time`}`
     : String(time || '').slice(0, 5);
-  const offerBlock = formatMeetingSlotOffers(offers, language);
-  const zoneLabel = meetingSlotOfferZoneLabel(offers, language);
+  const normalizedOffers = limitMeetingSlotOffers(offers || []);
+  const sameDayTimes = (normalizedOffers || []).find((offer) => offer.date === requestedIso)?.times?.length;
+  const offersOnOtherDays = Boolean(
+    requestedIso
+    && normalizedOffers.length
+    && !sameDayTimes
+    && normalizedOffers.some((offer) => offer.date !== requestedIso),
+  );
+  const offerBlock = formatMeetingSlotOffers(normalizedOffers, language);
+  const zoneLabel = meetingSlotOfferZoneLabel(normalizedOffers, language);
   if (isHebrewLanguage(language)) {
+    const offerHeader = offersOnOtherDays
+      ? `אלה שעות פנויות בימים אחרים${zoneLabel ? ` (${zoneLabel})` : ''}:`
+      : `שעות פנויות${zoneLabel ? `, ${zoneLabel}` : ''}:`;
     return [
       `השעה *${timeLabel}* ב-*${dateLabel}* אינה פנויה.`,
       offerBlock
-        ? [`שעות פנויות${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
+        ? [`${offerHeader}`, offerBlock].join('\n\n')
         : 'לא מצאתי שעות פנויות אחרות בימים הקרובים.',
       offerBlock ? 'אנא שלחו אחת מהשעות האלה, או תאריך ושעה אחרים.' : 'אנא שלחו תאריך ושעה אחרים.',
     ].join('\n\n');
   }
+  const offerHeader = offersOnOtherDays
+    ? `Other open times${zoneLabel ? ` (${zoneLabel})` : ''}:`
+    : `Available times${zoneLabel ? `, ${zoneLabel}` : ''}:`;
   return [
     `*${timeLabel}* on *${dateLabel}* is not available.`,
     offerBlock
-      ? [`Available times${zoneLabel ? `, ${zoneLabel}` : ''}:`, offerBlock].join('\n\n')
+      ? [`${offerHeader}`, offerBlock].join('\n\n')
       : 'I could not find another open time in the coming days.',
     offerBlock ? 'Please send one of these times, or another date and time.' : 'Please send another date and time.',
   ].join('\n\n');
@@ -646,6 +675,8 @@ module.exports = {
   clientAskedForConsultation,
   clientAskedMeetingCost,
   clientAskedToBookMeeting,
+  clientAskedToCancelMeeting,
+  meetingCancelAckReply,
   meetingOfferText,
   farFetchedMeetingReply,
   formatMeetingDate,

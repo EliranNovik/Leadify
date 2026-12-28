@@ -137,6 +137,9 @@ export type WhatsAppConversationIndexState = {
   lastPreviewByLeadId: Map<string, WhatsAppLastMessagePreviewEntry>;
   lastPreviewByContactId: Map<number, WhatsAppLastMessagePreviewEntry>;
   lastPreviewByLegacyId: Map<number, WhatsAppLastMessagePreviewEntry>;
+  lastIncomingAtByLeadId?: Map<string, string>;
+  lastIncomingAtByContactId?: Map<number, string>;
+  lastIncomingAtByLegacyId?: Map<number, string>;
   /** DB sort order from whatsapp_conversation_summary (lower = higher in sidebar). */
   sortRankByEntityKey: Map<string, number>;
   outgoingBySenderKey: Map<string, WhatsAppOutgoingParticipation>;
@@ -207,15 +210,23 @@ export type WhatsAppSidebarSortableClient = {
   lastMessageAt?: string;
   lastMessagePreview?: string;
   lastMessageDirection?: 'in' | 'out';
+  groupedMembers?: WhatsAppSidebarSortableClient[];
 };
 
-export type WhatsAppReadFilter = 'all' | 'unread' | 'read';
+export function whatsAppSidebarMembers(
+  client: WhatsAppSidebarSortableClient,
+): WhatsAppSidebarSortableClient[] {
+  return client.groupedMembers?.length ? [client, ...client.groupedMembers] : [client];
+}
+
+export type WhatsAppReadFilter = 'all' | 'unread' | 'read' | 'unanswered';
 
 export function clientMatchesReadFilter(
   client: WhatsAppSidebarSortableClient,
   filter: WhatsAppReadFilter,
 ): boolean {
   if (filter === 'all') return true;
+  if (filter === 'unanswered') return client.lastMessageDirection === 'in';
   const unread = Number(client.unreadCount) || 0;
   if (filter === 'unread') return unread > 0;
   return unread === 0 && !!client.lastMessageAt;
@@ -228,11 +239,10 @@ export function isSameWhatsAppSidebarClient(
   return clientConversationEntityKey(a) === clientConversationEntityKey(b);
 }
 
-/** Sets sidebar unread count for one conversation (optimistic mark-as-unread). */
-export function markUnreadForClientInIndex(
+function markUnreadForSingleClientInIndex(
   index: WhatsAppConversationIndexState,
   client: WhatsAppSidebarSortableClient & { lead_id?: unknown },
-  count = 1,
+  count: number,
 ): void {
   const n = Math.max(1, count);
   if (client.isContact && client.contact_id != null) {
@@ -260,8 +270,7 @@ export function markUnreadForClientInIndex(
   }
 }
 
-/** Clears sidebar unread counts for one conversation (optimistic, before DB mark-read completes). */
-export function clearUnreadForClientInIndex(
+function clearUnreadForSingleClientInIndex(
   index: WhatsAppConversationIndexState,
   client: WhatsAppSidebarSortableClient & { lead_id?: unknown },
 ): void {
@@ -290,7 +299,55 @@ export function clearUnreadForClientInIndex(
   }
 }
 
-export function incomingMessageBelongsToSidebarClient(
+/** Sets sidebar unread count for one conversation (optimistic mark-as-unread). */
+export function markUnreadForClientInIndex(
+  index: WhatsAppConversationIndexState,
+  client: WhatsAppSidebarSortableClient & { lead_id?: unknown },
+  count = 1,
+): void {
+  for (const member of whatsAppSidebarMembers(client)) {
+    markUnreadForSingleClientInIndex(index, member, count);
+  }
+}
+
+/** Clears sidebar unread counts for one conversation (optimistic, before DB mark-read completes). */
+export function clearUnreadForClientInIndex(
+  index: WhatsAppConversationIndexState,
+  client: WhatsAppSidebarSortableClient & { lead_id?: unknown },
+): void {
+  for (const member of whatsAppSidebarMembers(client)) {
+    clearUnreadForSingleClientInIndex(index, member);
+  }
+}
+
+export function whatsAppConversationReadTargets(client: WhatsAppSidebarSortableClient): {
+  contactIds: number[];
+  leadIds: string[];
+  legacyIds: number[];
+} {
+  const contactIds = new Set<number>();
+  const leadIds = new Set<string>();
+  const legacyIds = new Set<number>();
+  for (const member of whatsAppSidebarMembers(client)) {
+    if (member.contact_id != null && Number.isFinite(Number(member.contact_id))) {
+      contactIds.add(Number(member.contact_id));
+    }
+    if (member.lead_type === 'legacy' || String(member.id ?? '').startsWith('legacy_')) {
+      const raw = Number(String(member.id ?? '').replace(/^legacy_/, '') || member.lead_id);
+      if (Number.isFinite(raw) && raw > 0) legacyIds.add(raw);
+    } else if (!member.isContact) {
+      const leadId = String(member.lead_id || member.id || '').trim();
+      if (leadId) leadIds.add(leadId);
+    }
+  }
+  return {
+    contactIds: [...contactIds],
+    leadIds: [...leadIds],
+    legacyIds: [...legacyIds],
+  };
+}
+
+function incomingMessageBelongsToSingleSidebarClient(
   msg: {
     direction?: string;
     is_read?: boolean | null;
@@ -325,6 +382,21 @@ export function incomingMessageBelongsToSidebarClient(
     if (msgLead === k || normalizeUuidKey(msgLead) === normalizeUuidKey(k)) return true;
   }
   return false;
+}
+
+export function incomingMessageBelongsToSidebarClient(
+  msg: {
+    direction?: string;
+    is_read?: boolean | null;
+    lead_id?: unknown;
+    contact_id?: number | null;
+    legacy_id?: number | null;
+  },
+  client: WhatsAppSidebarSortableClient & { lead_id?: unknown },
+): boolean {
+  return whatsAppSidebarMembers(client).some((member) =>
+    incomingMessageBelongsToSingleSidebarClient(msg, member),
+  );
 }
 
 /** Newest message first; clients with no activity sink to the bottom. */
@@ -380,6 +452,9 @@ export function emptyConversationIndexState(): WhatsAppConversationIndexState {
     lastPreviewByLeadId: new Map(),
     lastPreviewByContactId: new Map(),
     lastPreviewByLegacyId: new Map(),
+    lastIncomingAtByLeadId: new Map(),
+    lastIncomingAtByContactId: new Map(),
+    lastIncomingAtByLegacyId: new Map(),
     sortRankByEntityKey: new Map(),
     outgoingBySenderKey: new Map(),
   };
@@ -390,6 +465,44 @@ function keepLatestSentAt(map: Map<string | number, string>, key: string | numbe
   if (!prev || new Date(sentAt).getTime() > new Date(prev).getTime()) {
     map.set(key, sentAt);
   }
+}
+
+function recordIncomingSentAt(state: WhatsAppConversationIndexState, msg: any, sentAt: string) {
+  if (!sentAt || String(msg?.direction || '').toLowerCase() !== 'in') return;
+  if (!state.lastIncomingAtByLeadId) state.lastIncomingAtByLeadId = new Map();
+  if (!state.lastIncomingAtByContactId) state.lastIncomingAtByContactId = new Map();
+  if (!state.lastIncomingAtByLegacyId) state.lastIncomingAtByLegacyId = new Map();
+  if (msg.lead_id && (msg.contact_id == null || msg.contact_id === undefined)) {
+    for (const key of leadIndexLookupKeys(String(msg.lead_id))) {
+      keepLatestSentAt(state.lastIncomingAtByLeadId, key, sentAt);
+    }
+  }
+  if (msg.contact_id) {
+    const cid = Number(msg.contact_id);
+    if (!Number.isNaN(cid)) keepLatestSentAt(state.lastIncomingAtByContactId, cid, sentAt);
+  }
+  if (msg.legacy_id && !msg.lead_id && !msg.contact_id) {
+    const lid = Number(msg.legacy_id);
+    if (!Number.isNaN(lid)) keepLatestSentAt(state.lastIncomingAtByLegacyId, lid, sentAt);
+  }
+}
+
+export function mergeLatestIncomingAt(
+  target: WhatsAppConversationIndexState,
+  source: WhatsAppConversationIndexState,
+) {
+  if (!target.lastIncomingAtByLeadId) target.lastIncomingAtByLeadId = new Map();
+  if (!target.lastIncomingAtByContactId) target.lastIncomingAtByContactId = new Map();
+  if (!target.lastIncomingAtByLegacyId) target.lastIncomingAtByLegacyId = new Map();
+  source.lastIncomingAtByLeadId?.forEach((sentAt, key) => {
+    keepLatestSentAt(target.lastIncomingAtByLeadId, key, sentAt);
+  });
+  source.lastIncomingAtByContactId?.forEach((sentAt, key) => {
+    keepLatestSentAt(target.lastIncomingAtByContactId, key, sentAt);
+  });
+  source.lastIncomingAtByLegacyId?.forEach((sentAt, key) => {
+    keepLatestSentAt(target.lastIncomingAtByLegacyId, key, sentAt);
+  });
 }
 
 function keepLatestPreview<K extends string | number>(
@@ -514,6 +627,7 @@ export function applyMessageRowsToIndexState(messages: any[]): WhatsAppConversat
     if (!isCompanyWhatsAppBusinessNumber(msg.business_phone_number_id)) continue;
     recordOutgoingParticipation(state, msg);
     const sentAt = msg.sent_at ? String(msg.sent_at) : '';
+    recordIncomingSentAt(state, msg, sentAt);
     if (msg.lead_id) {
       const id = String(msg.lead_id);
       state.uniqueLeadIds.add(id);
@@ -724,17 +838,37 @@ export function applyFallbackSortRanks(state: WhatsAppConversationIndexState): v
   rows.forEach((r, i) => state.sortRankByEntityKey.set(r.key, i + 1));
 }
 
+/** Last 24 hours of company-line client replies, used for the closing-window rail filter. */
+export async function fetchRecentCompanyLineIncoming(
+  client: SupabaseClient,
+): Promise<any[]> {
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const { data, error } = await client
+    .from('whatsapp_messages')
+    .select('lead_id, contact_id, legacy_id, sent_at, direction, business_phone_number_id')
+    .eq('direction', 'in')
+    .or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER)
+    .gte('sent_at', since)
+    .order('sent_at', { ascending: false })
+    .limit(5000);
+
+  if (error) {
+    console.error('WhatsApp: recent incoming index error', error);
+    return [];
+  }
+  return data || [];
+}
+
 export async function loadWhatsAppConversationIndexState(
   client: SupabaseClient,
   employeeFilter?: WhatsAppConversationEmployeeFilter,
 ): Promise<WhatsAppConversationIndexState> {
   const summary = await fetchWhatsAppConversationSummary(client, employeeFilter);
-  if (summary) {
-    return applySummaryRowsToIndexState(summary);
-  }
-  const messages = await fetchWhatsAppMessageIndex(client);
-  const state = applyMessageRowsToIndexState(messages);
-  applyFallbackSortRanks(state);
+  const state = summary
+    ? applySummaryRowsToIndexState(summary)
+    : applyMessageRowsToIndexState(await fetchWhatsAppMessageIndex(client));
+  if (!summary) applyFallbackSortRanks(state);
+  mergeLatestIncomingAt(state, applyMessageRowsToIndexState(await fetchRecentCompanyLineIncoming(client)));
   return state;
 }
 

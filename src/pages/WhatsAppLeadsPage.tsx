@@ -327,6 +327,7 @@ const leadMatchesReadFilter = (lead: WhatsAppLead, filter: WhatsAppReadFilter): 
   if (filter === 'all') return true;
   const unread = lead.unread_count || 0;
   if (filter === 'unread') return unread > 0;
+  if (filter === 'unanswered') return false;
   return unread === 0 && !!lead.last_message_at;
 };
 

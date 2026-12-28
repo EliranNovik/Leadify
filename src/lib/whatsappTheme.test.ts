@@ -190,12 +190,28 @@ test('the hook rules come after the generic rules they are meant to override', (
   assert.ok(at('.wa-dark .wa-bubble-in') > at('.wa-dark .bg-white'));
 });
 
+test('contacts panel hooks are styled for dark mode', () => {
+  assert.ok(WHATSAPP_THEME_CSS.includes('.wa-dark .wa-contacts-panel'));
+  assert.ok(WHATSAPP_THEME_CSS.includes('.wa-dark .wa-contacts-pill-active'));
+  assert.ok(WHATSAPP_THEME_CSS.includes('html.dark .wa-dark .wa-chat-sheet-shell'));
+});
+
+test('wa-screen paints dark canvas on the root element', () => {
+  assert.ok(WHATSAPP_THEME_CSS.includes('.wa-dark.wa-screen'));
+});
+
 test('every rule is scoped so light mode and the rest of the app are untouched', () => {
   const stray = WHATSAPP_THEME_CSS.split('\n')
     .map((line) => line.trim())
     // Selector lines only: skip declarations, comments and at-rule bodies.
     .filter((line) => /[{,]$/.test(line) || /^\S.*\{/.test(line))
     .filter((line) => !line.startsWith('@') && !line.startsWith('*'))
-    .filter((line) => !line.startsWith('.wa-dark') && !line.startsWith('.wa-theme-'));
+    .filter(
+      (line) =>
+        !line.startsWith('.wa-dark')
+        && !line.startsWith('.wa-theme-')
+        && !line.startsWith('.wa-light')
+        && !line.startsWith('html.dark'),
+    );
   assert.deepEqual(stray, []);
 });

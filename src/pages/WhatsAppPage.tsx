@@ -12,7 +12,7 @@ import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLi
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
 import { WhatsAppSystemNoticeLine } from '../components/whatsapp/WhatsAppSystemNoticeLine';
 import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from '../components/whatsapp/WhatsAppBusinessLineBadge';
-import { COMPANY_WHATSAPP_MESSAGE_OR_FILTER, coexistenceEmployeeForOutgoingMessage, isCompanyWhatsAppBusinessNumber, isGenericWhatsAppBusinessSender, latestIncomingOnCompanyLine, whatsAppLineForMessage } from '../lib/whatsappBusinessLine';
+import { COMPANY_WHATSAPP_LINE, COMPANY_WHATSAPP_MESSAGE_OR_FILTER, coexistenceEmployeeForOutgoingMessage, isCompanyWhatsAppBusinessNumber, isGenericWhatsAppBusinessSender, latestIncomingOnCompanyLine, whatsAppLineForMessage } from '../lib/whatsappBusinessLine';
 import { fetchWhatsAppTemplates, testDatabaseAccess, refreshTemplatesFromAPI, type WhatsAppTemplate } from '../lib/whatsappTemplates';
 import WhatsAppTemplatePicker from '../components/whatsapp/WhatsAppTemplatePicker';
 import { generateTemplateParameters } from '../lib/whatsappTemplateParams';
@@ -41,6 +41,7 @@ import {
   markUnreadForClientInIndex,
   incomingMessageBelongsToSidebarClient,
   isSameWhatsAppSidebarClient,
+  whatsAppConversationReadTargets,
   formatWhatsAppMessagePreview,
   applyFallbackSortRanks,
   normalizeUuidKey,
@@ -48,9 +49,18 @@ import {
   parseNumericEmployeeIds,
   sameNewLeadId,
   mergeOutgoingParticipation,
+  mergeLatestIncomingAt,
   type WhatsAppConversationEmployeeFilter,
   type WhatsAppConversationIndexState,
 } from '../lib/whatsappPageLoadHelpers';
+import {
+  whatsAppClientIsSigned,
+  whatsAppClientIsUnassigned,
+  whatsAppClientIsUnsignedPotential,
+  whatsAppFollowUpIsDue,
+  whatsAppLastIncomingAt,
+  whatsAppWindowIsClosing,
+} from '../lib/whatsappRailFilters';
 import { fetchAssignedLeads } from '../lib/communicationsInbox';
 import {
   WHATSAPP_CHAT_MESSAGE_PAGE_SIZE,
@@ -77,7 +87,23 @@ import {
   whatsAppBubbleShapeClass,
   WHATSAPP_INCOMING_BUBBLE_CLASS,
   WHATSAPP_CONTACT_PANEL_WIDTH_CLASS,
+  WHATSAPP_CONTACTS_CHROME_CLASS,
+  WHATSAPP_CONTACTS_LIST_CLASS,
+  WHATSAPP_CONTACTS_PANEL_CLASS,
+  WHATSAPP_CONTACTS_PILL_ACTIVE_CLASS,
+  WHATSAPP_CONTACTS_PILL_CLASS,
+  WHATSAPP_CONTACTS_ROW_CLASS,
+  WHATSAPP_CONTACTS_ROW_SELECTED_CLASS,
+  WHATSAPP_CONTACTS_SCOPE_ACTIVE_CLASS,
+  WHATSAPP_CONTACTS_SCOPE_TRACK_CLASS,
+  WHATSAPP_CONTACTS_SEARCH_CLASS,
+  WHATSAPP_CHAT_MESSAGES_PANE_CLASS,
+  WHATSAPP_CHAT_SHEET_SHELL_CLASS,
+  WHATSAPP_THREAD_CANVAS_CLASS,
+  WHATSAPP_WELCOME_SHELL_CLASS,
   WHATSAPP_PANEL_EDGE_CLASS,
+  WHATSAPP_SCREEN_CLOSE_BTN_CLASS,
+  WHATSAPP_SIDE_RAIL_CLASS,
   whatsAppTimestampClass,
   WHATSAPP_RECEIPT_ICON_CLASS,
   WHATSAPP_READ_RECEIPT_ICON_CLASS,
@@ -135,29 +161,38 @@ import {
   PlusIcon,
   Cog6ToothIcon,
   ShareIcon,
-  ChatBubbleLeftRightIcon,
-  InboxIcon,
   ChevronDownIcon,
   ArchiveBoxIcon,
   ArchiveBoxArrowDownIcon,
+  SparklesIcon,
+  ArrowTopRightOnSquareIcon,
+  UserMinusIcon,
+  CalendarDaysIcon,
+  InboxIcon,
+  ClipboardDocumentCheckIcon,
+  UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import { FaWhatsapp } from 'react-icons/fa';
 import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
 import WhatsAppShareLeadRmqModal from '../components/whatsapp/WhatsAppShareLeadRmqModal';
-import WhatsAppDoubleCheckIcon from '../components/whatsapp/WhatsAppDoubleCheckIcon';
 import WhatsAppClientInfoPanel from '../components/whatsapp/WhatsAppClientInfoPanel';
 import { fetchStageNames, getSoftStageBadgeStyle, getStageColour, getStageName } from '../lib/stageUtils';
 import WhatsAppConnectedMenu from '../components/whatsapp/WhatsAppConnectedMenu';
 import {
   addCompanyLineConversationMessage,
   applyWhatsAppContactPanel,
+  collapseWhatsAppContactClients,
+  collectWhatsAppPanelIdentity,
   expandWhatsAppPanelClients,
+  loadWhatsAppContactPanelMeta,
+  whatsAppPanelMetaFromClients,
   clientMatchesCompanyLineConversations,
   cloneCompanyLineConversationKeys,
   emptyCompanyLineConversationKeys,
   loadCompanyLineConversationKeys,
   titleIsPhoneNumber,
   whatsAppPanelContainsClient,
+  whatsAppPanelsNeedCollapse,
   whatsAppPanelSearchText,
   type CompanyLineConversationKeys,
   type WhatsAppPanelContact,
@@ -256,6 +291,7 @@ interface Client {
   lastMessageAt?: string;
   lastMessagePreview?: string;
   lastMessageDirection?: 'in' | 'out';
+  lastIncomingAt?: string;
   wa_window_expires_at?: string | null;
   crmName?: string;
   whatsappName?: string;
@@ -431,6 +467,13 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   const [showArchivedView, setShowArchivedView] = usePersistedState('whatsapp_showArchived', false, {
     storage: 'sessionStorage',
   });
+  const [railInboxFilter, setRailInboxFilter] = usePersistedState<
+    'unassigned' | 'window' | 'followup' | 'signed' | 'unsigned' | null
+  >(
+    'whatsapp_railInboxFilter',
+    null,
+    { storage: 'sessionStorage' },
+  );
   const cachedWhatsAppPage = readWhatsAppPageCache();
   const [archivedContactKeys, setArchivedContactKeys] = useState<Set<string>>(
     () => new Set(cachedWhatsAppPage.archivedContactKeys),
@@ -618,6 +661,30 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     return latest;
   };
 
+  const lastIncomingAtFromIndex = (client: Client): string | undefined => {
+    const idx = conversationIndexRef.current;
+    if (!idx) return undefined;
+    const members = client.groupedMembers?.length ? client.groupedMembers : [client];
+    let latest: string | undefined;
+    for (const member of members) {
+      let sentAt: string | undefined;
+      if (member.isContact && member.contact_id != null) {
+        sentAt = idx.lastIncomingAtByContactId?.get(Number(member.contact_id));
+      } else if (member.lead_type === 'legacy' || member.id?.toString().startsWith('legacy_')) {
+        const raw = member.id?.toString().replace('legacy_', '') ?? member.lead_id;
+        const lid = Number(raw);
+        sentAt = !Number.isNaN(lid) ? idx.lastIncomingAtByLegacyId?.get(lid) : undefined;
+      } else {
+        const leadKey = String(member.lead_id || member.id || '');
+        sentAt =
+          idx.lastIncomingAtByLeadId?.get(leadKey) ||
+          idx.lastIncomingAtByLeadId?.get(normalizeUuidKey(leadKey));
+      }
+      if (sentAt && (!latest || sentAt > latest)) latest = sentAt;
+    }
+    return latest;
+  };
+
   const enrichClientFromIndex = (row: Client): Client => {
     const preview = lastMessagePreviewFromIndex(row);
     return {
@@ -626,6 +693,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       lastMessageAt: lastMessageAtFromIndex(row),
       lastMessagePreview: preview.text ?? row.lastMessagePreview,
       lastMessageDirection: preview.direction ?? row.lastMessageDirection,
+      lastIncomingAt: lastIncomingAtFromIndex(row) ?? row.lastIncomingAt,
     };
   };
 
@@ -737,7 +805,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   ]);
 
   useEffect(() => {
-    if (!clients.length || clients.every((client) => client.panelCollapsed)) return;
+    if (!whatsAppPanelsNeedCollapse(clients)) return;
     let cancelled = false;
     void applyWhatsAppContactPanel(supabase, clients).then((collapsed) => {
       if (cancelled) return;
@@ -1520,8 +1588,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       leadIdentifier = client.lead_number || client.manual_id || null;
     }
 
-    if (!leadIdentifier) {
-      console.error('Cannot navigate: No valid lead identifier found', client);
+    if (!leadIdentifier || leadIdentifier.startsWith('Contact ')) {
+      toast.error('This chat is not linked to a client page yet');
       return;
     }
 
@@ -2944,6 +3012,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
               cur.lastPreviewByLegacyId.set(k, v);
             }
           });
+          mergeLatestIncomingAt(cur, delta);
           applyFallbackSortRanks(cur);
           mergeOutgoingParticipation(cur, delta);
           bumpConversationIndex();
@@ -2964,18 +3033,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         }
 
         const currentList = showMyContactsOnly ? myContactsClients : allContactsClients;
-        const knownContacts = new Set(
-          currentList.map((c) => c.contact_id).filter((id) => id != null).map((id) => Number(id)),
-        );
-        const knownLeads = new Set(
-          currentList.filter((c) => !c.isContact && c.lead_type !== 'legacy').map((c) => String(c.id)),
-        );
-        const knownLegacy = new Set(
-          currentList
-            .filter((c) => c.lead_type === 'legacy' || String(c.id).startsWith('legacy_'))
-            .map((c) => Number(String(c.id).replace('legacy_', '')))
-            .filter((n) => !Number.isNaN(n)),
-        );
+        const known = collectWhatsAppPanelIdentity(currentList);
+        const knownContacts = known.contactIds;
+        const knownLeads = known.leadIds;
+        const knownLegacy = known.legacyIds;
         const missingLeadIds = [
           ...new Set(
             companyLineNewMessages
@@ -3119,26 +3180,51 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         if (added.length > 0) {
           const idx = conversationIndexRef.current;
           const merge = (prev: Client[]) => {
-            const seen = new Set(prev.map((c) => `${c.id}:${c.contact_id ?? ''}`));
-            const next = [...added.filter((c) => !seen.has(`${c.id}:${c.contact_id ?? ''}`)), ...prev];
-            return sortClientsForSidebar(next, idx);
+            const expanded = expandWhatsAppPanelClients(prev);
+            const seen = new Set(expanded.map((c) => `${c.id}:${c.contact_id ?? ''}`));
+            const next = [...added.filter((c) => !seen.has(`${c.id}:${c.contact_id ?? ''}`)), ...expanded];
+            const collapsed = collapseWhatsAppContactClients(next, whatsAppPanelMetaFromClients(prev));
+            return sortClientsForSidebar(
+              collapsed.map((client) => enrichClientFromIndex(client)),
+              idx,
+            );
           };
           if (showMyContactsOnly) setMyContactsClients(merge);
           else setAllContactsClients(merge);
+          void loadWhatsAppContactPanelMeta(
+            supabase,
+            expandWhatsAppPanelClients([...added, ...currentList]),
+          ).then((meta) => {
+            const applyMeta = (prev: Client[]) =>
+              sortClientsForSidebar(
+                collapseWhatsAppContactClients(expandWhatsAppPanelClients(prev), meta).map((client) =>
+                  enrichClientFromIndex(client),
+                ),
+                conversationIndexRef.current,
+              );
+            if (showMyContactsOnly) setMyContactsClients(applyMeta);
+            else setAllContactsClients(applyMeta);
+          });
         }
 
         // If a client is selected and the new messages are for that client, update messages
         const currentSelectedClient = showMyContactsOnly ? myContactsSelectedClient : allContactsSelectedClient;
         if (currentSelectedClient) {
-          const clientNewMessages = newMessages.filter(msg => {
-            if (currentSelectedClient.lead_type === 'legacy' || currentSelectedClient.id?.toString().startsWith('legacy_')) {
-              return msg.legacy_id === Number(currentSelectedClient.id);
-            } else if (currentSelectedClient.contact_id) {
-              return msg.contact_id === currentSelectedClient.contact_id;
-            } else {
-              return msg.lead_id === currentSelectedClient.id;
-            }
-          });
+          const selectedMembers = currentSelectedClient.groupedMembers?.length
+            ? currentSelectedClient.groupedMembers
+            : [currentSelectedClient];
+          const clientNewMessages = newMessages.filter((msg) =>
+            selectedMembers.some((member) => {
+              if (member.lead_type === 'legacy' || member.id?.toString().startsWith('legacy_')) {
+                const raw = String(member.id || '').replace(/^legacy_/, '') || String(member.lead_id || '');
+                return msg.legacy_id === Number(raw);
+              }
+              if (member.contact_id) {
+                return Number(msg.contact_id) === Number(member.contact_id);
+              }
+              return String(msg.lead_id || '') === String(member.lead_id || member.id || '');
+            }),
+          );
 
           if (clientNewMessages.length > 0) {
             const currentThread = showMyContactsOnly ? myContactsMessages : allContactsMessages;
@@ -3152,13 +3238,18 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 !(msg.whatsapp_message_id && knownWaIds.has(msg.whatsapp_message_id)) &&
                 !knownIds.has(msg.id),
             );
+            const uniqueIncoming = [
+              ...new Map(
+                incomingNew.map((msg) => [msg.whatsapp_message_id || String(msg.id), msg]),
+              ).values(),
+            ];
             if (showMyContactsOnly) {
               setMyContactsMessages((prev) => appendWhatsAppMessagesDeduped(prev, clientNewMessages));
             } else {
               setAllContactsMessages((prev) => appendWhatsAppMessagesDeduped(prev, clientNewMessages));
             }
-            if (incomingNew.length > 0) {
-              toast.success(`${incomingNew.length} new message${incomingNew.length > 1 ? 's' : ''} received`);
+            if (uniqueIncoming.length > 0) {
+              toast.success(`${uniqueIncoming.length} new message${uniqueIncoming.length > 1 ? 's' : ''} received`);
             }
           }
         }
@@ -3702,45 +3793,88 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           });
         }
 
-        // Mark incoming messages as read when viewing the conversation
-        if (currentUser && data && data.length > 0 && !isPolling) {
-          const incomingMessageIds = data
-            .filter(msg => msg.direction === 'in' && (!msg.is_read || msg.is_read === false))
-            .map(msg => msg.id);
-
-          if (incomingMessageIds.length > 0) {
-            try {
-              const { error } = await supabase
-                .from('whatsapp_messages')
-                .update({
-                  is_read: true,
-                  read_at: new Date().toISOString(),
-                  read_by: currentUser.db_user_id ?? null
-                })
-                .in('id', incomingMessageIds);
-
-              if (error) {
-                console.error('Error marking messages as read:', error);
-              } else {
-                console.log(`✅ Marked ${incomingMessageIds.length} messages as read`);
-
-                // Immediately update allMessages state to reflect read status
-                setAllMessages(prev => prev.map(msg =>
-                  incomingMessageIds.includes(msg.id)
-                    ? { ...msg, is_read: true }
-                    : msg
-                ));
-
-                // Update messages state for current client
-                setMessages(prev => prev.map(msg =>
-                  incomingMessageIds.includes(msg.id)
-                    ? { ...msg, is_read: true }
-                    : msg
-                ));
-              }
-            } catch (error) {
-              console.error('Error marking messages as read:', error);
+        // Mark every fan-out copy of this conversation as read, not just the open thread page.
+        if (currentUser && !isPolling) {
+          const panelClient = selectedPanelClient || selectedClient;
+          const targets = whatsAppConversationReadTargets(panelClient);
+          const readPatch = {
+            is_read: true,
+            read_at: new Date().toISOString(),
+            read_by: currentUser.db_user_id ?? null,
+          };
+          try {
+            const updates = [];
+            if (targets.contactIds.length > 0) {
+              updates.push(
+                supabase
+                  .from('whatsapp_messages')
+                  .update(readPatch)
+                  .eq('direction', 'in')
+                  .in('contact_id', targets.contactIds)
+                  .or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER),
+              );
             }
+            if (targets.legacyIds.length > 0) {
+              updates.push(
+                supabase
+                  .from('whatsapp_messages')
+                  .update(readPatch)
+                  .eq('direction', 'in')
+                  .in('legacy_id', targets.legacyIds)
+                  .or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER),
+              );
+            }
+            if (targets.leadIds.length > 0) {
+              updates.push(
+                supabase
+                  .from('whatsapp_messages')
+                  .update(readPatch)
+                  .eq('direction', 'in')
+                  .in('lead_id', targets.leadIds)
+                  .or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER),
+              );
+            }
+            const incomingWaIds = [
+              ...new Set(
+                (data || [])
+                  .filter((msg) => msg.direction === 'in' && msg.whatsapp_message_id)
+                  .map((msg) => String(msg.whatsapp_message_id)),
+              ),
+            ];
+            if (incomingWaIds.length > 0) {
+              updates.push(
+                supabase
+                  .from('whatsapp_messages')
+                  .update(readPatch)
+                  .eq('direction', 'in')
+                  .in('whatsapp_message_id', incomingWaIds)
+                  .or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER),
+              );
+            }
+            const results = await Promise.all(updates);
+            const error = results.find((result) => result.error)?.error;
+            if (error) {
+              console.error('Error marking messages as read:', error);
+            } else {
+              setAllMessages((prev) =>
+                prev.map((msg) =>
+                  incomingMessageBelongsToSidebarClient(msg, panelClient) && !msg.is_read
+                    ? { ...msg, is_read: true }
+                    : msg,
+                ),
+              );
+              setMessages((prev) =>
+                prev.map((msg) => (msg.direction === 'in' ? { ...msg, is_read: true } : msg)),
+              );
+              const idx = conversationIndexRef.current;
+              if (idx) {
+                clearUnreadForClientInIndex(idx, panelClient);
+                bumpConversationIndex();
+              }
+              refreshClientsOrderFromIndex();
+            }
+          } catch (error) {
+            console.error('Error marking messages as read:', error);
           }
         }
 
@@ -4166,7 +4300,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     }
     const patchClients = (prev: Client[]) =>
       prev.map((c) =>
-        isSameWhatsAppSidebarClient(c, client) ? { ...c, unreadCount: 0 } : c,
+        isSameWhatsAppSidebarClient(c, client) || whatsAppPanelContainsClient(c, client)
+          ? { ...c, unreadCount: 0 }
+          : c,
       );
     setMyContactsClients(patchClients);
     setAllContactsClients(patchClients);
@@ -5670,6 +5806,17 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       return showArchivedView ? archived : !archived;
     });
     list = list.filter((client) => clientMatchesReadFilter(client, readFilter));
+    if (railInboxFilter === 'unassigned') {
+      list = list.filter((client) => whatsAppClientIsUnassigned(client));
+    } else if (railInboxFilter === 'followup') {
+      list = list.filter((client) => whatsAppFollowUpIsDue(client.next_followup));
+    } else if (railInboxFilter === 'window') {
+      list = list.filter((client) => whatsAppWindowIsClosing(whatsAppLastIncomingAt(client)));
+    } else if (railInboxFilter === 'signed') {
+      list = list.filter((client) => whatsAppClientIsSigned(client));
+    } else if (railInboxFilter === 'unsigned') {
+      list = list.filter((client) => whatsAppClientIsUnsignedPotential(client));
+    }
     if (companyLineKeysReady && !companyLineKeysFailedRef.current && companyLineKeys) {
       list = list.filter((client) => clientMatchesCompanyLineConversations(client, companyLineKeys));
     }
@@ -5687,7 +5834,23 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     }
 
     return sortClientsForSidebar(list, conversationIndexRef.current);
-  }, [clients, searchTerm, readFilter, conversationIndexTick, companyLineKeys, companyLineKeysReady, clientIsArchived, showArchivedView]);
+  }, [clients, searchTerm, readFilter, railInboxFilter, conversationIndexTick, companyLineKeys, companyLineKeysReady, clientIsArchived, showArchivedView]);
+
+  const railInboxCounts = useMemo(() => {
+    const list = clients.filter((client) => {
+      const archived = clientIsArchived(client);
+      return showArchivedView ? archived : !archived;
+    });
+    return {
+      unread: list.filter((client) => (Number(client.unreadCount) || 0) > 0).length,
+      unanswered: list.filter((client) => client.lastMessageDirection === 'in').length,
+      unassigned: list.filter((client) => whatsAppClientIsUnassigned(client)).length,
+      signed: list.filter((client) => whatsAppClientIsSigned(client)).length,
+      unsigned: list.filter((client) => whatsAppClientIsUnsignedPotential(client)).length,
+      window: list.filter((client) => whatsAppWindowIsClosing(whatsAppLastIncomingAt(client))).length,
+      followup: list.filter((client) => whatsAppFollowUpIsDue(client.next_followup)).length,
+    };
+  }, [clients, clientIsArchived, showArchivedView, conversationIndexTick]);
 
   const sidebarListLoading = loading || archivedContactsLoading || !companyLineKeysReady || (clients.length > 0 && !conversationIndexReady);
 
@@ -5730,7 +5893,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
   useEffect(() => {
     setVisibleClientsCount(20);
-  }, [readFilter, searchTerm, showMyContactsOnly, showArchivedView]);
+  }, [readFilter, searchTerm, showMyContactsOnly, showArchivedView, railInboxFilter]);
 
   // Handle file selection
   const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -6244,7 +6407,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
             />
           </button>
           {headerRolesExpanded && (
-            <div className="absolute top-full left-0 mt-2 z-50 min-w-[18rem] rounded-2xl bg-white/95 backdrop-blur-md shadow-lg p-3">
+            <div className="absolute top-full right-0 mt-2 z-50 min-w-[18rem] rounded-2xl bg-white/95 backdrop-blur-md shadow-lg p-3">
               <div className="flex flex-col gap-3">
                 <div className="flex items-center gap-2">
                   <EmployeeAvatar
@@ -6316,66 +6479,109 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
             </div>
           )}
         </div>
+        <WhatsAppConnectedMenu
+          leads={selectedPanelClient?.connectedLeads || []}
+          contacts={selectedPanelClient?.connectedContacts || []}
+          conversationKey={String(client.id)}
+          onLeadClick={onClose}
+        />
       </div>
     );
   };
 
-  const sidePanelIconBtnClass = (active: boolean) =>
-    `btn btn-ghost btn-circle w-11 h-11 min-h-11 min-w-11 border-0 flex-shrink-0 ${
-      active ? 'bg-gray-300 text-gray-900 hover:bg-gray-400' : 'text-gray-600 hover:bg-gray-300/70'
+  const sidePanelFilterBtnClass = (active: boolean) =>
+    `flex items-center gap-2.5 w-full px-2.5 py-2 rounded-lg border outline-none ring-0 transition-colors text-sm font-medium ${
+      active
+        ? 'border-green-500 bg-green-200 text-green-900'
+        : 'border-transparent text-gray-600 hover:bg-gray-300/70'
     }`;
 
-  const sidePanelFilterBtnClass = (active: boolean) =>
-    `flex flex-col items-center justify-center gap-0.5 w-full py-1.5 rounded-lg border-0 outline-none ring-0 transition-colors ${
-      active ? 'bg-gray-300 text-gray-900' : 'text-gray-600 hover:bg-gray-300/70'
+  const requireSelectedConversation = () => {
+    if (selectedClient) return true;
+    toast.error('Select a conversation first');
+    return false;
+  };
+
+  const ovalFilterBtnClass = (active: boolean) =>
+    `${WHATSAPP_CONTACTS_PILL_CLASS} rounded-full border px-3 py-1 text-xs font-semibold transition-colors outline-none ring-0 ${
+      active ? WHATSAPP_CONTACTS_PILL_ACTIVE_CLASS : ''
     }`;
 
   const renderContactsReadFiltersHorizontal = () => (
-    <div className="flex gap-2">
-      {(['all', 'unread', 'read'] as const).map((filter) => {
-        const label = filter === 'all' ? 'All' : filter === 'unread' ? 'Unread' : 'Read';
-        const isActive = readFilter === filter;
+    <div className="flex flex-wrap gap-1.5">
+      {(['all', 'unread', 'read', 'unanswered'] as const).map((filter) => {
+        const label =
+          filter === 'all' ? 'All' : filter === 'unread' ? 'Unread' : filter === 'read' ? 'Read' : 'Unanswered';
+        const isActive = readFilter === filter && !showArchivedView;
         return (
           <button
             key={filter}
             type="button"
-            onClick={() => setReadFilter(filter)}
-            className={`flex-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-all border-0 outline-none ring-0 ${
-              isActive
-                ? 'bg-gray-200 text-gray-800 font-semibold'
-                : 'bg-transparent text-gray-500 hover:bg-gray-100 hover:text-gray-700'
-            }`}
+            onClick={() => {
+              setReadFilter(filter);
+              setShowArchivedView(false);
+            }}
+            className={ovalFilterBtnClass(isActive)}
           >
             {label}
           </button>
         );
       })}
+      <button
+        type="button"
+        aria-pressed={showArchivedView}
+        onClick={() => setShowArchivedView((prev) => !prev)}
+        className={ovalFilterBtnClass(showArchivedView)}
+      >
+        Archived
+      </button>
     </div>
   );
 
-  const renderContactsReadFiltersSidePanel = () => (
-    <>
-      {(
-        [
-          { filter: 'all' as const, label: 'All', Icon: ChatBubbleLeftRightIcon },
-          { filter: 'unread' as const, label: 'Unread', Icon: InboxIcon },
-          { filter: 'read' as const, label: 'Read', Icon: WhatsAppDoubleCheckIcon },
-        ] as const
-      ).map(({ filter, label, Icon }) => (
+  const renderContactsScopeTabs = () => {
+    if (isSuperuser !== true && isCollection !== true) return null;
+    return (
+      <div className={`flex rounded-full p-1 ${WHATSAPP_CONTACTS_SCOPE_TRACK_CLASS}`}>
         <button
-          key={filter}
           type="button"
-          title={`${label} conversations`}
-          aria-label={`${label} conversations`}
-          aria-pressed={readFilter === filter}
-          onClick={() => setReadFilter(filter)}
-          className={sidePanelFilterBtnClass(readFilter === filter)}
+          onClick={() => setShowMyContactsOnly(false)}
+          aria-pressed={!showMyContactsOnly}
+          className={`flex-1 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+            !showMyContactsOnly
+              ? `${WHATSAPP_CONTACTS_SCOPE_ACTIVE_CLASS} text-gray-900`
+              : 'text-gray-500 hover:text-gray-700'
+          }`}
         >
-          <Icon className="w-6 h-6 flex-shrink-0" />
-          <span className="text-[10px] font-medium leading-none">{label}</span>
+          All Contacts
         </button>
-      ))}
-    </>
+        <button
+          type="button"
+          onClick={() => setShowMyContactsOnly(true)}
+          aria-pressed={showMyContactsOnly}
+          className={`flex-1 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+            showMyContactsOnly
+              ? `${WHATSAPP_CONTACTS_SCOPE_ACTIVE_CLASS} text-gray-900`
+              : 'text-gray-500 hover:text-gray-700'
+          }`}
+        >
+          My Contacts
+        </button>
+      </div>
+    );
+  };
+
+  const renderNewMessageBadgeButton = () => (
+    <button
+      type="button"
+      onClick={() => setIsNewMessageModalOpen(true)}
+      title="New message"
+      aria-label="New message"
+      className="btn btn-circle h-9 w-9 min-h-9 min-w-9 flex-shrink-0 border-none bg-green-500 text-white shadow-sm hover:bg-green-600"
+    >
+      <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+      </svg>
+    </button>
   );
 
   const renderContactsSearch = () => (
@@ -6386,30 +6592,31 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         placeholder="Search conversations..."
         value={searchTerm}
         onChange={(e) => setSearchTerm(e.target.value)}
-        className="w-full pl-10 pr-4 py-2.5 bg-gray-100 border border-transparent rounded-full outline-none ring-0 focus:outline-none focus:ring-0 focus:border-gray-300 placeholder:text-gray-500"
+        className={`${WHATSAPP_CONTACTS_SEARCH_CLASS} w-full border pl-10 pr-4 py-2.5 rounded-full outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-gray-500`}
       />
     </div>
   );
 
-  const renderContactsFiltersAndSearch = () => (
+  const renderContactsPinnedSearchChrome = () => (
     <>
+      {(isSuperuser === true || isCollection === true) && (
+        <div className="mb-3">{renderContactsScopeTabs()}</div>
+      )}
       {renderContactsSearch()}
-      <div className="mt-3">{renderContactsReadFiltersHorizontal()}</div>
-      <button
-        type="button"
-        aria-pressed={showArchivedView}
-        onClick={() => setShowArchivedView((prev) => !prev)}
-        className={`mt-2 w-full flex items-center justify-center gap-2 px-2 py-2 rounded-lg text-xs font-medium transition-all border-0 outline-none ring-0 ${
-          showArchivedView
-            ? 'bg-gray-200 text-gray-800 font-semibold'
-            : 'bg-transparent text-gray-500 hover:bg-gray-100 hover:text-gray-700'
-        }`}
-      >
-        <ArchiveBoxIcon className="w-4 h-4 flex-shrink-0" />
-        {showArchivedView ? 'Showing archived' : 'Archive'}
-      </button>
     </>
   );
+
+  const renderContactsScrollableFilterPills = () => (
+    <div className="pt-2">{renderContactsReadFiltersHorizontal()}</div>
+  );
+
+  const waScreenCloseBtnClass = (size: 'sm' | 'md' = 'sm') =>
+    `${WHATSAPP_SCREEN_CLOSE_BTN_CLASS} inline-flex flex-shrink-0 items-center justify-center rounded-full transition-colors ${
+      size === 'md' ? 'h-10 w-10 min-h-10 min-w-10' : 'h-8 w-8 min-h-8 min-w-8'
+    }`;
+
+  const waScreenCloseIconClass = (size: 'sm' | 'md' = 'sm') =>
+    size === 'md' ? 'h-5 w-5' : 'h-4 w-4';
 
   // Check if a client is locked (24 hours passed since last message)
   const isClientLocked = (lastMessageTime: string) => {
@@ -6424,7 +6631,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
   return (
     <div
-      className={`wa-screen fixed inset-0 bg-gray-100 z-[9999] ${whatsAppTheme.rootClass}`}
+      className={`wa-screen fixed inset-0 z-[9999] ${whatsAppTheme.rootClass}`}
       /* DaisyUI's own per-element theming, so buttons, inputs and dropdowns follow the switch too. */
       data-theme={whatsAppTheme.isDark ? 'dark' : 'light'}
       style={{ overflow: 'visible' }}
@@ -6450,108 +6657,188 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {/* Desktop: grey icon rail (All / My / New message + Settings) */}
           {!isMobile && (
-            <div className={`flex-shrink-0 w-[4.5rem] bg-gray-100 border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} flex flex-col items-center min-h-0`}>
-              <div className="flex flex-col items-center gap-4 pt-4 px-1 w-full">
-                {(isSuperuser === true || isCollection === true) && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setShowMyContactsOnly(false)}
-                      title="All Contacts"
-                      aria-label="All Contacts"
-                      aria-pressed={!showMyContactsOnly}
-                      className={`btn btn-ghost btn-circle w-11 h-11 min-h-11 min-w-11 border-0 flex-shrink-0 ${
-                        !showMyContactsOnly
-                          ? 'bg-gray-300 text-gray-900 hover:bg-gray-400'
-                          : 'text-gray-600 hover:bg-gray-300/70'
-                      }`}
-                    >
-                      <UserGroupIcon className="w-6 h-6" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowMyContactsOnly(true)}
-                      title="My Contacts"
-                      aria-label="My Contacts"
-                      aria-pressed={showMyContactsOnly}
-                      className={`btn btn-ghost btn-circle w-11 h-11 min-h-11 min-w-11 border-0 flex-shrink-0 ${
-                        showMyContactsOnly
-                          ? 'bg-gray-300 text-gray-900 hover:bg-gray-400'
-                          : 'text-gray-600 hover:bg-gray-300/70'
-                      }`}
-                    >
-                      <UserIcon className="w-6 h-6" />
-                    </button>
-                  </>
+            <div className={`${WHATSAPP_SIDE_RAIL_CLASS} flex-shrink-0 w-48 border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} flex flex-col min-h-0`}>
+              <div className="px-3 pt-4 pb-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">Company line</p>
+                <p className="text-sm font-semibold text-gray-800 truncate">{COMPANY_WHATSAPP_LINE.display}</p>
+                {isPexChat && (
+                  <p className="mt-1 text-xs font-medium text-violet-700">PEX chat</p>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setIsNewMessageModalOpen(true)}
-                  title="New message"
-                  aria-label="New message"
-                  className="btn btn-ghost btn-circle w-11 h-11 min-h-11 min-w-11 border-0 flex-shrink-0 bg-gray-300 text-gray-900 hover:bg-gray-400"
-                >
-                  <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!selectedClient) {
-                      toast.error('Select a conversation first');
-                      return;
-                    }
-                    if (!currentUser?.id) {
-                      toast.error('Sign in to share via RMQ');
-                      return;
-                    }
-                    setIsShareLeadRmqModalOpen(true);
-                  }}
-                  title={selectedClient ? 'Share lead via RMQ' : 'Select a conversation to share'}
-                  aria-label="Share lead via RMQ"
-                  disabled={!selectedClient}
-                  className={`btn btn-ghost btn-circle w-11 h-11 min-h-11 min-w-11 border-0 flex-shrink-0 ${
-                    selectedClient
-                      ? 'text-gray-700 hover:bg-gray-300/70'
-                      : 'text-gray-400 opacity-50 cursor-not-allowed'
-                  }`}
-                >
-                  <ShareIcon className="w-6 h-6" />
-                </button>
-                <div className="flex flex-col items-stretch gap-2 w-full">
-                  {renderContactsReadFiltersSidePanel()}
+              </div>
+              <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-2">
+                <div className="flex flex-col gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!requireSelectedConversation()) return;
+                      if (!currentUser?.id) {
+                        toast.error('Sign in to share via RMQ');
+                        return;
+                      }
+                      setIsShareLeadRmqModalOpen(true);
+                    }}
+                    title={selectedClient ? 'Share lead via RMQ' : 'Select a conversation to share'}
+                    aria-label="Share lead via RMQ"
+                    disabled={!selectedClient}
+                    className={`${sidePanelFilterBtnClass(false)} ${
+                      selectedClient ? '' : 'opacity-50 cursor-not-allowed'
+                    }`}
+                  >
+                    <ShareIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate">Share</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!requireSelectedConversation() || !selectedClient) return;
+                      handleNavigateToClient(selectedClient);
+                    }}
+                    title={selectedClient ? 'Open client page' : 'Select a conversation first'}
+                    disabled={!selectedClient}
+                    className={`${sidePanelFilterBtnClass(false)} ${
+                      selectedClient ? '' : 'opacity-50 cursor-not-allowed'
+                    }`}
+                  >
+                    <ArrowTopRightOnSquareIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate">Open client</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!requireSelectedConversation()) return;
+                      setWaAiOpen(true);
+                    }}
+                    title={selectedClient ? 'AI WhatsApp assistant' : 'Select a conversation first'}
+                    disabled={!selectedClient}
+                    className={`${sidePanelFilterBtnClass(waAiOpen)} ${
+                      selectedClient ? '' : 'opacity-50 cursor-not-allowed'
+                    }`}
+                  >
+                    <SparklesIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate">AI assistant</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!requireSelectedConversation()) return;
+                      setShowTemplateSelector(true);
+                      setShowDesktopTools(false);
+                    }}
+                    title={selectedClient ? 'Send a template' : 'Select a conversation first'}
+                    disabled={!selectedClient}
+                    className={`${sidePanelFilterBtnClass(showTemplateSelector)} ${
+                      selectedClient ? '' : 'opacity-50 cursor-not-allowed'
+                    }`}
+                  >
+                    <DocumentTextIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate">Templates</span>
+                  </button>
+                </div>
+                <p className="px-2.5 pt-4 pb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-500">Inbox</p>
+                <div className="flex flex-col gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowArchivedView(false);
+                      setRailInboxFilter(null);
+                      setReadFilter(readFilter === 'unread' ? 'all' : 'unread');
+                    }}
+                    className={sidePanelFilterBtnClass(readFilter === 'unread' && !showArchivedView)}
+                  >
+                    <InboxIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate flex-1 text-left">Unread</span>
+                    <span className="text-xs font-semibold">{railInboxCounts.unread}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowArchivedView(false);
+                      setRailInboxFilter(null);
+                      setReadFilter(readFilter === 'unanswered' ? 'all' : 'unanswered');
+                    }}
+                    className={sidePanelFilterBtnClass(readFilter === 'unanswered' && !showArchivedView)}
+                  >
+                    <EnvelopeIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate flex-1 text-left">Unanswered</span>
+                    <span className="text-xs font-semibold">{railInboxCounts.unanswered}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowArchivedView(false);
+                      setReadFilter('all');
+                      setRailInboxFilter((prev) => (prev === 'signed' ? null : 'signed'));
+                    }}
+                    className={sidePanelFilterBtnClass(railInboxFilter === 'signed' && !showArchivedView)}
+                  >
+                    <ClipboardDocumentCheckIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate flex-1 text-left">Signed clients</span>
+                    <span className="text-xs font-semibold">{railInboxCounts.signed}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowArchivedView(false);
+                      setReadFilter('all');
+                      setRailInboxFilter((prev) => (prev === 'unsigned' ? null : 'unsigned'));
+                    }}
+                    className={sidePanelFilterBtnClass(railInboxFilter === 'unsigned' && !showArchivedView)}
+                  >
+                    <UserCircleIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate flex-1 text-left">Unsigned potential</span>
+                    <span className="text-xs font-semibold">{railInboxCounts.unsigned}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowArchivedView(false);
+                      setReadFilter('all');
+                      setRailInboxFilter((prev) => (prev === 'unassigned' ? null : 'unassigned'));
+                    }}
+                    className={sidePanelFilterBtnClass(railInboxFilter === 'unassigned' && !showArchivedView)}
+                    title="Signed clients (stage 60+) with no handler"
+                  >
+                    <UserMinusIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate flex-1 text-left">Unassigned</span>
+                    <span className="text-xs font-semibold">{railInboxCounts.unassigned}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowArchivedView(false);
+                      setRailInboxFilter((prev) => (prev === 'window' ? null : 'window'));
+                    }}
+                    className={sidePanelFilterBtnClass(railInboxFilter === 'window' && !showArchivedView)}
+                  >
+                    <ClockIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate flex-1 text-left">Window closing</span>
+                    <span className="text-xs font-semibold">{railInboxCounts.window}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowArchivedView(false);
+                      setRailInboxFilter((prev) => (prev === 'followup' ? null : 'followup'));
+                    }}
+                    className={sidePanelFilterBtnClass(railInboxFilter === 'followup' && !showArchivedView)}
+                  >
+                    <CalendarDaysIcon className="w-5 h-5 flex-shrink-0" />
+                    <span className="truncate flex-1 text-left">Follow-ups</span>
+                    <span className="text-xs font-semibold">{railInboxCounts.followup}</span>
+                  </button>
                 </div>
               </div>
-              <div className="flex-1 min-h-0" />
-              <div className="relative flex flex-col items-center gap-2 pb-4 px-1" ref={sidePanelSettingsRef}>
-                <button
-                  type="button"
-                  title="Archived conversations"
-                  aria-label="Archived conversations"
-                  aria-pressed={showArchivedView}
-                  onClick={() => {
-                    setShowArchivedView((prev) => !prev);
-                    setShowSidePanelSettingsMenu(false);
-                  }}
-                  className={sidePanelFilterBtnClass(showArchivedView)}
-                >
-                  <ArchiveBoxIcon className="w-6 h-6 flex-shrink-0" />
-                  <span className="text-[10px] font-medium leading-none">Archive</span>
-                </button>
+              <div className="relative flex flex-col gap-1 pb-4 px-2" ref={sidePanelSettingsRef}>
                 <button
                   type="button"
                   title="Settings"
                   aria-label="Settings"
                   aria-expanded={showSidePanelSettingsMenu}
                   onClick={() => setShowSidePanelSettingsMenu((prev) => !prev)}
-                  className={`btn btn-ghost btn-circle w-11 h-11 min-h-11 min-w-11 border-0 flex-shrink-0 ${
-                    showSidePanelSettingsMenu
-                      ? 'bg-gray-300 text-gray-900 hover:bg-gray-400'
-                      : 'text-gray-600 hover:bg-gray-300/70'
-                  }`}
+                  className={sidePanelFilterBtnClass(showSidePanelSettingsMenu)}
                 >
-                  <Cog6ToothIcon className="w-6 h-6" />
+                  <Cog6ToothIcon className="w-5 h-5 flex-shrink-0" />
+                  <span className="truncate">Settings</span>
                 </button>
                 {showSidePanelSettingsMenu && (
                   <div
@@ -6599,27 +6886,50 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           )}
 
           {/* Left Panel - Client List */}
-          <div className={`${isMobile ? `w-full border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS} bg-white` : `${WHATSAPP_CONTACT_PANEL_WIDTH_CLASS} my-3 ml-3 xl:my-4 xl:ml-4 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm`} flex flex-col min-h-0 flex-shrink-0 ${isMobile && showChat ? 'hidden' : ''}`}>
+          <div className={`${WHATSAPP_CONTACTS_PANEL_CLASS} ${isMobile ? `w-full border-r border-gray-200 ${WHATSAPP_PANEL_EDGE_CLASS}` : `${WHATSAPP_CONTACT_PANEL_WIDTH_CLASS} my-3 ml-3 mr-2 xl:my-4 xl:ml-4 xl:mr-3 overflow-hidden rounded-2xl`} flex flex-col min-h-0 flex-shrink-0 ${isMobile && showChat ? 'hidden' : ''}`}>
             {!isMobile && (
-              <div className="flex-shrink-0 px-4 pt-4 pb-1 bg-white">
+              <div className={`${WHATSAPP_CONTACTS_CHROME_CLASS} flex-shrink-0 px-4 pt-4 pb-1`}>
                 <div className="flex items-center gap-3">
                   <FaWhatsapp className="w-7 h-7 text-green-600 flex-shrink-0" />
                   <h1 className="text-xl font-semibold text-gray-900 tracking-tight">{showArchivedView ? 'Archive' : 'Chats'}</h1>
-                  <WhatsAppThemeToggle
-                    isDark={whatsAppTheme.isDark}
-                    onToggle={whatsAppTheme.toggle}
-                    className="ml-auto"
-                  />
+                  <div className="ml-auto flex items-center gap-2">
+                    {renderNewMessageBadgeButton()}
+                    <WhatsAppThemeToggle
+                      isDark={whatsAppTheme.isDark}
+                      onToggle={whatsAppTheme.toggle}
+                    />
+                  </div>
                 </div>
               </div>
             )}
-            {/* Desktop: search only (read filters live in left icon rail) */}
             {!isMobile && (
-              <div className="flex-none px-3 pb-3 pt-1 bg-white">
-                {renderContactsSearch()}
+              <div className={`${WHATSAPP_CONTACTS_CHROME_CLASS} flex-shrink-0 px-3 pb-3 pt-1`}>
+                {renderContactsPinnedSearchChrome()}
               </div>
             )}
-
+            {isMobile && (
+              <>
+                <div className={`${WHATSAPP_CONTACTS_CHROME_CLASS} flex-shrink-0 flex items-center justify-between gap-2 px-4 pt-4 pb-3`}>
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <FaWhatsapp className="w-6 h-6 text-green-600 flex-shrink-0" />
+                    <h1 className="text-xl font-semibold text-gray-900 tracking-tight">{showArchivedView ? 'Archive' : 'Chats'}</h1>
+                  </div>
+                  {renderNewMessageBadgeButton()}
+                  <WhatsAppThemeToggle isDark={whatsAppTheme.isDark} onToggle={whatsAppTheme.toggle} />
+                  <button
+                    type="button"
+                    onClick={() => (onClose ? onClose() : window.history.back())}
+                    className={waScreenCloseBtnClass('md')}
+                    aria-label="Close"
+                  >
+                    <XMarkIcon className={waScreenCloseIconClass('md')} strokeWidth={2.75} />
+                  </button>
+                </div>
+                <div className={`${WHATSAPP_CONTACTS_CHROME_CLASS} flex-shrink-0 px-3 pb-3`}>
+                  {renderContactsPinnedSearchChrome()}
+                </div>
+              </>
+            )}
             {/* Client List Container */}
             <div className={`flex flex-col flex-1 min-h-0 ${isMobile ? 'relative' : ''}`}>
               {/* Scrollable Client List */}
@@ -6635,7 +6945,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                     }
                   }
                 }}
-                className="scrollbar-hide flex min-h-0 flex-1 flex-col overflow-y-auto"
+                className={`${WHATSAPP_CONTACTS_LIST_CLASS} scrollbar-hide flex min-h-0 flex-1 flex-col overflow-y-auto`}
                 style={
                   isMobile
                     ? {
@@ -6645,31 +6955,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                     : undefined
                 }
               >
-                {isMobile && (
-                  <>
-                    <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-3 bg-white">
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <FaWhatsapp className="w-6 h-6 text-green-600 flex-shrink-0" />
-                        <h1 className="text-xl font-semibold text-gray-900 tracking-tight">{showArchivedView ? 'Archive' : 'Chats'}</h1>
-                      </div>
-                      <WhatsAppThemeToggle
-                        isDark={whatsAppTheme.isDark}
-                        onToggle={whatsAppTheme.toggle}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => (onClose ? onClose() : window.history.back())}
-                        className="btn btn-ghost btn-circle flex-shrink-0"
-                        aria-label="Close"
-                      >
-                        <XMarkIcon className="w-5 h-5" />
-                      </button>
-                    </div>
-                    <div className="p-3 pt-0 bg-white">
-                      {renderContactsFiltersAndSearch()}
-                    </div>
-                  </>
-                )}
+                <div className={`${WHATSAPP_CONTACTS_CHROME_CLASS} flex-shrink-0 px-3 pb-2`}>
+                  {renderContactsScrollableFilterPills()}
+                </div>
                 {sidebarListLoading ? (
                   <div className="flex items-center justify-center h-32">
                     <div className="loading loading-spinner loading-lg text-green-600"></div>
@@ -6695,7 +6983,19 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             ? 'No unread conversations'
                             : readFilter === 'read'
                               ? 'No read conversations'
-                              : 'No conversations yet'}
+                              : readFilter === 'unanswered'
+                                ? 'No unanswered conversations'
+                                : railInboxFilter === 'signed'
+                                  ? 'No signed client conversations'
+                                  : railInboxFilter === 'unsigned'
+                                    ? 'No unsigned potential conversations'
+                                    : railInboxFilter === 'unassigned'
+                                      ? 'No unassigned signed clients'
+                                      : railInboxFilter === 'window'
+                                        ? 'No windows closing soon'
+                                        : railInboxFilter === 'followup'
+                                          ? 'No follow-ups due'
+                                          : 'No conversations yet'}
                     </p>
                     <p className="text-sm">
                       {showArchivedView
@@ -6708,7 +7008,19 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             ? 'You have no unread WhatsApp messages'
                             : readFilter === 'read'
                               ? 'Switch to Unread or All to see other conversations'
-                              : 'Start a conversation or search for a client to begin'}
+                              : readFilter === 'unanswered'
+                                ? 'Every chat already has a reply from us'
+                                : railInboxFilter === 'signed'
+                                  ? 'No chats are linked to leads at Client signed agreement or later'
+                                  : railInboxFilter === 'unsigned'
+                                    ? 'No chats are still before signed agreement'
+                                    : railInboxFilter === 'unassigned'
+                                      ? 'Every signed client in this list already has a handler'
+                                      : railInboxFilter === 'window'
+                                        ? 'No reply windows close in the next 4 hours'
+                                        : railInboxFilter === 'followup'
+                                          ? 'No follow-ups are due today or overdue'
+                                          : 'Start a conversation or search for a client to begin'}
                     </p>
                   </div>
                 ) : (
@@ -6741,8 +7053,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                             console.log(`👤 Selecting WhatsApp client: ${client.name} (ID: ${client.id})`);
                             void openClientConversation(client);
                           }}
-                          className={`cursor-pointer px-3 transition-colors hover:bg-gray-50 ${
-                            isSelected ? 'bg-green-50' : ''
+                          className={`${WHATSAPP_CONTACTS_ROW_CLASS} cursor-pointer border-l-4 px-3 transition-colors hover:bg-gray-50 ${
+                            isSelected
+                              ? `${WHATSAPP_CONTACTS_ROW_SELECTED_CLASS} border-green-800 bg-green-50`
+                              : 'border-transparent'
                           }`}
                         >
                           <div className="flex items-start gap-3 md:gap-3">
@@ -6768,7 +7082,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
                             {/* Client Info — separator only to the right of the avatar */}
                             <div className="min-w-0 flex-1 border-b border-gray-200 py-3">
-                              <div className="flex items-center justify-between">
+                              <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-2 min-w-0 flex-1">
                                   <h3
                                     className={`font-semibold text-gray-900 truncate ${isMobile ? 'text-lg' : 'text-base'}`}
@@ -6781,15 +7095,31 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                     waWindowExpiresAt: client.wa_window_expires_at,
                                   }) && <WhatsAppChannelBadge isPex compact className="flex-shrink-0" />}
                                 </div>
-                                <div className={`flex flex-col items-end flex-shrink-0 ${isMobile ? 'gap-1' : 'gap-0.5'}`}>
-                                  {lastMessageAt && (
-                                    <span className={`${whatsAppTimestampClass(unreadCount > 0)} ${isMobile ? 'text-base' : 'text-sm'}`}>
-                                      {formatLastMessageTime(lastMessageAt)}
-                                    </span>
+                                {lastMessageAt && (
+                                  <span className={`flex-shrink-0 ${whatsAppTimestampClass(unreadCount > 0)} ${isMobile ? 'text-base' : 'text-sm'}`}>
+                                    {formatLastMessageTime(lastMessageAt)}
+                                  </span>
+                                )}
+                              </div>
+                              {(lastMessagePreview || unreadCount > 0) && (
+                                <div className="mt-0.5 flex items-center justify-between gap-2">
+                                  {lastMessagePreview ? (
+                                    <p
+                                      className={`min-w-0 flex-1 truncate leading-snug ${isMobile ? 'text-base' : 'text-sm'} ${unreadCount > 0 ? 'text-gray-800 font-medium' : 'text-gray-500'}`}
+                                      dir={previewIsRtl ? 'rtl' : 'ltr'}
+                                      style={{ textAlign: previewIsRtl ? 'right' : 'left' }}
+                                    >
+                                      {lastMessageDirection === 'out' && (
+                                        <span className="text-gray-400 font-normal">You: </span>
+                                      )}
+                                      {lastMessagePreview}
+                                    </p>
+                                  ) : (
+                                    <div />
                                   )}
                                   {unreadCount > 0 && (
                                     <span
-                                      className={`bg-green-100 text-green-700 rounded-full text-center font-semibold ${
+                                      className={`bg-green-100 text-green-700 rounded-full text-center font-semibold flex-shrink-0 ${
                                         isMobile
                                           ? 'text-sm min-w-[26px] min-h-[26px] px-2 py-1 flex items-center justify-center leading-none'
                                           : 'text-xs px-1 md:px-2 py-1 min-w-[16px] md:min-w-[20px]'
@@ -6799,22 +7129,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                     </span>
                                   )}
                                 </div>
-                              </div>
-                              {client.displayPhone && !titleIsPhoneNumber(client.name, client.displayPhone) ? (
-                                <div className="truncate text-[11px] leading-4 text-gray-500">{client.displayPhone}</div>
-                              ) : null}
-                              {lastMessagePreview ? (
-                                <p
-                                  className={`line-clamp-2 leading-snug ${isMobile ? 'text-base mt-1' : 'text-sm mt-0.5'} ${unreadCount > 0 ? 'text-gray-800 font-medium' : 'text-gray-500'}`}
-                                  dir={previewIsRtl ? 'rtl' : 'ltr'}
-                                  style={{ textAlign: previewIsRtl ? 'right' : 'left' }}
-                                >
-                                  {lastMessageDirection === 'out' && (
-                                    <span className="text-gray-400 font-normal">You: </span>
-                                  )}
-                                  {lastMessagePreview}
-                                </p>
-                              ) : null}
+                              )}
                             </div>
                           </div>
                         </div>
@@ -6905,14 +7220,14 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           </div>
 
           {/* Right Panel - Chat */}
-          <div className={`${isMobile ? 'w-full' : 'flex-1 p-3 xl:p-4'} flex flex-col ${WHATSAPP_CHAT_THREAD_BG_CLASS} min-h-0 relative ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: 'calc(100vh - var(--win-taskbar, 0px))', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, bottom: 'var(--win-taskbar, 0px)', zIndex: 40 } : { overflow: 'hidden' }}>
+          <div className={`${WHATSAPP_THREAD_CANVAS_CLASS} ${isMobile ? `w-full ${WHATSAPP_CHAT_THREAD_BG_CLASS}` : 'flex-1 my-3 mr-3 xl:my-4 xl:mr-4 min-h-0'} flex flex-col min-h-0 relative ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: 'calc(100vh - var(--win-taskbar, 0px))', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, bottom: 'var(--win-taskbar, 0px)', zIndex: 40 } : { overflow: 'hidden' }}>
             {selectedClient ? (
               <div
                 className={`flex flex-1 min-h-0 min-w-0 w-full ${
                   showClientInfoPanel && !isMobile ? 'overflow-visible' : ''
                 }`}
               >
-                <div className={`flex flex-col flex-1 min-h-0 min-w-0 relative ${!isMobile ? 'wa-chat-sheet overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm' : ''}`}>
+                <div className={`wa-chat-sheet flex flex-col flex-1 min-h-0 min-w-0 relative ${!isMobile ? `${WHATSAPP_CHAT_SHEET_SHELL_CLASS} h-full min-h-0 overflow-hidden rounded-2xl` : ''}`}>
               <>
                 {/* Desktop chat header: lead data + identity (WhatsApp Web layout) */}
                 {!isMobile && (
@@ -6920,11 +7235,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                     ref={chatHeaderRef}
                     className="absolute top-0 inset-x-0 z-40 flex flex-col overflow-visible bg-white/70 backdrop-blur-xl supports-[backdrop-filter]:bg-white/55"
                   >
-                    <div className="flex items-center justify-between gap-2 px-3 py-1.5 min-w-0">
-                      <div className="flex items-center min-w-0 flex-1 overflow-visible">
-                        {renderSelectedClientLeadToolbar(selectedClient)}
-                      </div>
-                      <div className="flex items-center gap-2 md:gap-3 flex-shrink-0 min-w-0">
+                    <div className="flex items-center justify-between gap-3 px-3 py-1.5 min-w-0">
+                      <div className="flex items-center gap-2 md:gap-3 min-w-0 flex-1 overflow-hidden">
                         <button
                           type="button"
                           onClick={() => setShowClientInfoPanel((prev) => !prev)}
@@ -6946,17 +7258,15 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           />
                         </button>
                         <div
-                          className="flex items-center min-w-0 cursor-pointer hover:opacity-80 transition-opacity rounded-lg px-1.5 py-0.5 hover:bg-white/40"
+                          className="flex items-center min-w-0 cursor-pointer hover:opacity-80 transition-opacity rounded-lg px-0.5 py-0.5 hover:bg-white/40"
                           onClick={() => handleNavigateToClient(selectedClient)}
                           title="View Client Page"
                         >
                           {leadHeaderIdentity(selectedClient, 'sm', true, false)}
                         </div>
-                        <WhatsAppConnectedMenu
-                          leads={selectedPanelClient?.connectedLeads || []}
-                          contacts={selectedPanelClient?.connectedContacts || []}
-                          conversationKey={String(selectedClient.id)}
-                        />
+                      </div>
+                      <div className="flex items-center gap-2 md:gap-3 flex-shrink-0 overflow-visible">
+                        {renderSelectedClientLeadToolbar(selectedClient)}
                         {timeLeft && (
                           <div
                             className={`flex items-center gap-1 px-2 py-1 rounded text-sm font-medium flex-shrink-0 ${
@@ -6985,16 +7295,17 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         <button
                           type="button"
                           onClick={() => (onClose ? onClose() : window.history.back())}
-                          className="btn btn-ghost btn-circle btn-sm flex-shrink-0"
+                          className={waScreenCloseBtnClass('sm')}
                           aria-label="Close"
                         >
-                          <XMarkIcon className="w-4 h-4" />
+                          <XMarkIcon className={waScreenCloseIconClass('sm')} strokeWidth={2.75} />
                         </button>
                       </div>
                     </div>
                     <WhatsAppIntakeChrome
                       phone={selectedClient.phone || selectedClient.mobile || selectedClient.displayPhone}
                       className="bg-transparent px-3 py-1.5 text-sm"
+                      showToggle={false}
                     />
                   </div>
                 )}
@@ -7057,6 +7368,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           leads={selectedPanelClient?.connectedLeads || []}
                           contacts={selectedPanelClient?.connectedContacts || []}
                           conversationKey={String(selectedClient.id)}
+                          onLeadClick={onClose}
                         />
                       </div>
 
@@ -7086,6 +7398,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                           </div>
                         )}
                         <button
+                          type="button"
                           onClick={() => {
                             if (onClose) {
                               onClose();
@@ -7093,17 +7406,18 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                               window.history.back();
                             }
                           }}
-                          className="btn btn-ghost btn-circle btn-sm flex-shrink-0"
-                          style={{ width: '40px', height: '40px', minWidth: '40px' }}
+                          className={waScreenCloseBtnClass('md')}
+                          aria-label="Close"
                           title="Close"
                         >
-                          <XMarkIcon className="w-5 h-5" />
+                          <XMarkIcon className={waScreenCloseIconClass('md')} strokeWidth={2.75} />
                         </button>
                       </div>
                     </div>
                     <WhatsAppIntakeChrome
                       phone={selectedClient.phone || selectedClient.mobile || selectedClient.displayPhone}
                       className="bg-transparent px-3 py-1.5 text-sm"
+                      showToggle={false}
                     />
                   </div>
                 )}
@@ -7112,7 +7426,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 <div
                   ref={chatMessagesRef}
                   onScroll={handleChatMessagesScroll}
-                  className="scrollbar-hide flex-1 overflow-y-auto px-4 pb-4 space-y-4 min-h-0 overscroll-contain relative"
+                  className={`${WHATSAPP_CHAT_MESSAGES_PANE_CLASS} scrollbar-hide flex-1 overflow-y-auto px-4 pb-4 space-y-4 min-h-0 overscroll-contain relative`}
                   style={isMobile
                     ? {
                         flex: '1 1 auto',
@@ -7716,7 +8030,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
                 {/* Message Input - Desktop Only */}
                 {!isMobile && (
-                  <div className="wa-composer-dock relative z-20 shrink-0 bg-white px-4 pb-4 pt-2" style={{ overflow: 'visible' }}>
+                  <div className="wa-composer-dock relative z-20 shrink-0 px-4 pb-4 pt-2" style={{ overflow: 'visible' }}>
                     {isPexChat && (
                       <div className="mb-2 pointer-events-auto">
                         <WhatsAppPexComposerHint />
@@ -8306,16 +8620,16 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 )}
               </div>
             ) : (
-              <div className={`flex min-h-0 flex-1 flex-col ${!isMobile ? 'overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm' : ''}`}>
+              <div className={`flex min-h-0 flex-1 flex-col ${!isMobile ? `${WHATSAPP_WELCOME_SHELL_CLASS} overflow-hidden rounded-2xl` : ''}`}>
                 {!isMobile && (
-                  <div className="flex-none flex items-center justify-end border-b border-gray-200 px-4 py-3 bg-white">
+                  <div className="flex-none flex items-center justify-end px-4 py-3">
                     <button
                       type="button"
                       onClick={() => (onClose ? onClose() : window.history.back())}
-                      className="btn btn-ghost btn-circle flex-shrink-0"
+                      className={waScreenCloseBtnClass('md')}
                       aria-label="Close"
                     >
-                      <XMarkIcon className="w-5 h-5 md:w-6 md:h-6" />
+                      <XMarkIcon className={waScreenCloseIconClass('md')} strokeWidth={2.75} />
                     </button>
                   </div>
                 )}

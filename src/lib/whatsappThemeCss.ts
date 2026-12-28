@@ -58,10 +58,42 @@ const WHATSAPP_THEME_CSS = `
 }
 
 /* ---- Surfaces ---- */
+.wa-light.wa-screen {
+  background-color: #f3f4f6;
+}
+/* Same element: .wa-dark .bg-gray-100 is descendant-only and misses wa-screen itself. */
+.wa-dark.wa-screen,
+.wa-dark.bg-gray-100 {
+  background-color: var(--wa-bg) !important;
+}
+.wa-light .wa-side-rail {
+  background-color: #f3f4f6;
+}
+.wa-dark .wa-side-rail {
+  background-color: var(--wa-bg-rail) !important;
+  border-color: transparent !important;
+}
+.wa-light .wa-screen-close-btn {
+  background-color: #e5e7eb;
+  color: #1f2937;
+}
+.wa-light .wa-screen-close-btn:hover {
+  background-color: #d1d5db;
+}
+.wa-dark .wa-screen-close-btn {
+  background-color: var(--wa-bg-overlay) !important;
+  color: var(--wa-text-strong);
+}
+.wa-dark .wa-screen-close-btn:hover {
+  background-color: var(--wa-border) !important;
+}
 .wa-dark .bg-white { background-color: var(--wa-bg-raised); }
 .wa-dark .bg-gray-50 { background-color: var(--wa-bg-rail); }
 .wa-dark .bg-gray-100 { background-color: var(--wa-bg); }
 .wa-dark .wa-composer-field { background-color: var(--wa-bg-input); border-color: var(--wa-border-soft); }
+.wa-light .wa-composer-dock { background-color: #ffffff; }
+.wa-dark .wa-composer-dock { background-color: var(--wa-bg-raised) !important; }
+html.dark .wa-dark .wa-composer-dock { background-color: var(--wa-bg-raised) !important; }
 .wa-dark .bg-gray-200,
 .wa-dark .bg-gray-300 { background-color: var(--wa-bg-overlay); }
 .wa-dark .hover\\:bg-gray-50:hover,
@@ -178,6 +210,197 @@ const WHATSAPP_THEME_CSS = `
  * boxes them in. Their shadows stay, which is what keeps both reading as floating chrome.
  */
 .wa-dark .wa-chrome-edge { border-color: transparent; }
+
+/*
+ * ---- Contacts / Chats panel ----
+ *
+ * These hooks intentionally avoid Tailwind bg-white on the panel tree. Global html.dark rules in
+ * index.css force .bg-white to transparent !important, which would punch holes through the column.
+ */
+.wa-light .wa-contacts-panel {
+  background-color: #ffffff;
+}
+.wa-light .wa-contacts-chrome {
+  background-color: #ffffff;
+}
+.wa-light .wa-contacts-list {
+  background-color: #ffffff;
+}
+.wa-light .wa-contacts-search {
+  background-color: #f3f4f6;
+  border-color: transparent;
+  color: #111827;
+}
+.wa-light .wa-contacts-search:focus {
+  border-color: #d1d5db;
+}
+.wa-light .wa-contacts-scope-track {
+  background-color: #f3f4f6;
+}
+.wa-light .wa-contacts-scope-active {
+  background-color: #ffffff;
+  color: #111827;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.wa-light .wa-contacts-pill {
+  background-color: #ffffff;
+  border-color: #d1d5db;
+  color: #4b5563;
+}
+.wa-light .wa-contacts-pill-active {
+  background-color: #bbf7d0;
+  border-color: #22c55e;
+  color: #14532d;
+}
+
+.wa-light .wa-chat-sheet-shell,
+.wa-light .wa-welcome-shell {
+  background-color: #ffffff;
+}
+.wa-dark .wa-chat-sheet-shell,
+.wa-dark .wa-welcome-shell {
+  background-color: var(--wa-bg-raised) !important;
+}
+html.dark .wa-dark .wa-chat-sheet-shell,
+html.dark .wa-dark .wa-welcome-shell {
+  background-color: var(--wa-bg-raised) !important;
+}
+
+.wa-dark .wa-contacts-panel {
+  background-color: var(--wa-bg-raised) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html.dark .wa-dark .wa-contacts-panel {
+  background-color: var(--wa-bg-raised) !important;
+}
+.wa-dark .wa-chat-sheet-shell,
+.wa-dark .wa-welcome-shell {
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.wa-dark .wa-contacts-chrome {
+  background-color: var(--wa-bg-raised) !important;
+}
+html.dark .wa-dark .wa-contacts-chrome {
+  background-color: var(--wa-bg-raised) !important;
+}
+.wa-dark .wa-contacts-list {
+  background-color: var(--wa-bg) !important;
+}
+html.dark .wa-dark .wa-contacts-list {
+  background-color: var(--wa-bg) !important;
+}
+.wa-dark .wa-contacts-search {
+  background-color: var(--wa-bg-input) !important;
+  border-color: var(--wa-border-soft);
+  color: var(--wa-text);
+}
+html.dark .wa-dark .wa-contacts-search {
+  background-color: var(--wa-bg-input) !important;
+}
+.wa-dark .wa-contacts-search::placeholder {
+  color: var(--wa-text-dim);
+}
+.wa-dark .wa-contacts-search:focus {
+  border-color: rgba(52, 211, 153, 0.45);
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.2);
+}
+.wa-dark .wa-contacts-scope-track {
+  background-color: var(--wa-bg) !important;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+html.dark .wa-dark .wa-contacts-scope-track {
+  background-color: var(--wa-bg) !important;
+}
+.wa-dark .wa-contacts-scope-active {
+  background-color: var(--wa-bg-overlay) !important;
+  color: var(--wa-text-strong);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+html.dark .wa-dark .wa-contacts-scope-active {
+  background-color: var(--wa-bg-overlay) !important;
+}
+.wa-dark .wa-contacts-pill {
+  background-color: transparent !important;
+  border-color: var(--wa-border);
+  color: var(--wa-text-mid);
+}
+html.dark .wa-dark .wa-contacts-pill {
+  background-color: transparent !important;
+}
+.wa-dark .wa-contacts-pill:hover {
+  border-color: rgba(154, 157, 166, 0.85);
+  color: var(--wa-text);
+  background-color: rgba(255, 255, 255, 0.04) !important;
+}
+.wa-dark .wa-contacts-pill-active {
+  background-color: rgba(16, 185, 129, 0.2) !important;
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #bbf7d0;
+}
+html.dark .wa-dark .wa-contacts-pill-active {
+  background-color: rgba(16, 185, 129, 0.2) !important;
+}
+.wa-dark .wa-contacts-row:hover {
+  background-color: rgba(255, 255, 255, 0.045);
+}
+.wa-dark .wa-contacts-row-selected {
+  background-color: rgba(16, 185, 129, 0.14);
+}
+.wa-dark .wa-contacts-row-selected.border-green-800 { border-color: #34d399; }
+.wa-dark .wa-contacts-row .border-b.border-gray-200 {
+  border-color: var(--wa-border-soft);
+}
+
+/*
+ * Global index.css dark theme styles every .rounded-2xl and .bg-gray-100 with a glassy white wash.
+ * WhatsApp surfaces opt out here so panels use the wa-dark palette instead.
+ */
+html.dark .wa-dark.wa-screen,
+html.dark:not(.theme-alt):not(.theme-dark2) .wa-dark.wa-screen.bg-gray-100 {
+  background-color: var(--wa-bg) !important;
+  border: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark .wa-dark.wa-screen.fixed.inset-0.z-\\[9999\\] {
+  background-color: var(--wa-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark:not(.theme-alt):not(.theme-dark2) .wa-dark.wa-screen .bg-gray-100,
+html.dark:not(.theme-alt):not(.theme-dark2) .wa-dark.wa-screen .rounded-2xl {
+  border: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark:not(.theme-alt):not(.theme-dark2) .wa-dark.wa-screen .wa-side-rail {
+  background-color: var(--wa-bg-rail) !important;
+}
+html.dark .wa-dark .wa-thread-canvas {
+  background-color: transparent !important;
+  border: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark .wa-dark .wa-contacts-panel,
+html.dark .wa-dark .wa-chat-sheet-shell,
+html.dark .wa-dark .wa-welcome-shell {
+  background-color: var(--wa-bg-raised) !important;
+  border: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-radius: 1rem !important;
+}
+html.dark .wa-dark .wa-contacts-list,
+html.dark .wa-dark .wa-chat-messages-pane {
+  background-color: var(--wa-bg) !important;
+  border: none !important;
+}
 
 /* ---- Theme switch: same control as the AI drawer's ai-theme-switch ---- */
 .wa-theme-switch {

@@ -12,6 +12,7 @@ type Props = {
   productionAutomationDisabled?: boolean;
   compact?: boolean;
   className?: string;
+  showToggle?: boolean;
 };
 
 type IntakeCategory = {
@@ -98,6 +99,7 @@ const WhatsAppIntakeChrome: React.FC<Props> = ({
   testConversation,
   productionAutomationDisabled,
   className,
+  showToggle = true,
 }) => {
   const [session, setSession] = useState<WhatsAppIntakeSession | null>(null);
   const [suggestion, setSuggestion] = useState<WhatsAppIntakeSuggestion | null>(null);
@@ -167,15 +169,17 @@ const WhatsAppIntakeChrome: React.FC<Props> = ({
           automationMode={automationMode}
           categoryName={categoryName}
         />
-        <button
-          type="button"
-          className="btn btn-ghost btn-xs shrink-0 ml-auto"
-          onClick={() => setExpanded((open) => !open)}
-        >
-          {expanded ? 'Less' : 'More'}
-        </button>
+        {showToggle && (
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs shrink-0 ml-auto"
+            onClick={() => setExpanded((open) => !open)}
+          >
+            {expanded ? 'Less' : 'More'}
+          </button>
+        )}
       </div>
-      {expanded && (
+      {showToggle && expanded && (
         <div className="mt-2 space-y-2">
           {testConversation && productionAutomationDisabled && (
             <p className="text-xs text-gray-500">Production automation remains disabled.</p>

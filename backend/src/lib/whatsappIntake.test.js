@@ -51,6 +51,8 @@ const {
   categoryLooksEligible,
   factsLookFarFetched,
   farFetchedMeetingReply,
+  clientAskedToCancelMeeting,
+  meetingCancelAckReply,
   shouldCreateIntakeLead,
   shouldOfferIntakeMeeting,
   parseMeetingRequest,
@@ -1235,6 +1237,44 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(clientSaidAbroad('אני גר בחו״ל'), true);
   });
 
+  it('acknowledges a meeting cancellation instead of declining eligibility', async () => {
+    const inbound = 'בסוף הסתדרתי מבקשת לבטל את הפגישה';
+    assert.equal(clientAskedToCancelMeeting(inbound), true);
+    assert.equal(clientAskedForMeeting(inbound), false);
+    const crm = await runIntakeCrmActions({
+      conversation: { id: 'conv-cancel' },
+      session: { language: 'he', lifecycle: 'ready_for_review', category_id: 94 },
+      output: {
+        reply: 'תודה.',
+        eligibilityPlausible: false,
+        intakeStatus: 'ready_for_review',
+      },
+      phone: '972500000000',
+      messages: [{ direction: 'in', message: inbound }],
+      inboundText: inbound,
+      categoryConfig: [],
+      categoryName: 'Green Cards',
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.equal(crm.reply, meetingCancelAckReply('he'));
+  });
+
+  it('does not treat an online-only reply as a confirmed date and time', () => {
+    const onlineOnly = resolveMeetingWhen({
+      inboundText: 'אונליין בבקשה',
+      messages: [
+        { direction: 'out', message: 'הפגישה ב-08/01/2027 בשעה 08:01' },
+        { direction: 'in', message: 'אונליין בבקשה' },
+      ],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-28T14:00:00',
+    });
+    assert.equal(onlineOnly.confirmed, false);
+    assert.equal(onlineOnly.date, null);
+    assert.equal(onlineOnly.time, null);
+  });
+
   it('tells the client which other meeting times are available', () => {
     const withOffers = meetingUnavailableReply('en', {
       date: '2026-12-24',
@@ -1244,6 +1284,13 @@ describe('whatsapp intake partner referral', () => {
     assert.match(withOffers, /\*18:00\* on \*Thursday, 24\/12\/2026\* is not available\./);
     assert.match(withOffers, /Available times:\n\n\*Thursday, 24\/12\/2026\*\n15:00\n16:30/);
     assert.equal(/Other available times include/.test(withOffers), false);
+    const otherDays = meetingUnavailableReply('he', {
+      date: '2027-01-08',
+      time: '08:01',
+      offers: [{ date: '2026-12-29', times: ['09:00', '12:00'] }],
+    });
+    assert.match(otherDays, /אינה פנויה/);
+    assert.match(otherDays, /אלה שעות פנויות בימים אחרים/);
     const manyOffers = meetingUnavailableReply('en', {
       date: '2026-12-23',
       time: '17:00',

@@ -8,6 +8,8 @@ const {
   clientAskedForMeeting,
   clientAskedMeetingCost,
   clientAskedToBookMeeting,
+  clientAskedToCancelMeeting,
+  meetingCancelAckReply,
   farFetchedMeetingReply,
   formatMeetingDate,
   meetingBookedReply,
@@ -226,6 +228,13 @@ async function runIntakeCrmActions({
   };
 
   const withCostAnswer = (text) => (askedCost ? ensureMeetingCostAnswer(text, language) : text);
+
+  if (clientAskedToCancelMeeting(inboundText)) {
+    result.reply = meetingCancelAckReply(language);
+    result.session = nextSession;
+    return result;
+  }
+
   let country = eligible
     ? await resolveClientPlace({ session: nextSession, output, inboundText, messages })
     : null;
@@ -573,10 +582,8 @@ async function runIntakeCrmActions({
         }
         const available = await clientSlotAvailable(leadRef, meetingRequest.date, meetingRequest.time, bookingTimezone);
         if (!available) {
-          const offers = (await offeredSlotsForDate(leadRef, meetingRequest.date, bookingTimezone).catch(() => []))
-            || result.slots
-            || [];
-          result.slots = offers.length ? offers : result.slots;
+          const offers = await offeredSlotsForDate(leadRef, meetingRequest.date, bookingTimezone).catch(() => []);
+          result.slots = offers;
           result.reply = meetingUnavailableReply(language, {
             date: meetingRequest.date,
             time: meetingRequest.time,
@@ -617,9 +624,11 @@ async function runIntakeCrmActions({
           result.session = nextSession;
           return result;
         }
-        const offers = result.slots[0]
-          ? result.slots
-          : await offeredSlotsForDate(leadNumber || leadId, meetingRequest.date, country?.timezone || meetingRequest.timezone || 'Asia/Jerusalem').catch(() => []);
+        const offers = await offeredSlotsForDate(
+          leadNumber || leadId,
+          meetingRequest.date,
+          country?.timezone || meetingRequest.timezone || 'Asia/Jerusalem',
+        ).catch(() => []);
         result.slots = offers;
         result.reply = meetingUnavailableReply(language, {
           date: meetingRequest.date,

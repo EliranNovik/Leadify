@@ -195,6 +195,14 @@ function collectMeetingTexts({ inboundText, messages }) {
   return texts.filter(Boolean);
 }
 
+function looksLikeLocationOnlyReply(text) {
+  const primary = String(text || '').trim();
+  if (!primary) return false;
+  if (/\d{1,2}[:.]\d{2}/.test(primary) || /\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/.test(primary)) return false;
+  if (/^(online|teams|zoom|אונליין|טימס|מקוון|רמת גן|ramat gan)[\s!.?,]*$/i.test(primary)) return true;
+  return /^(בבקשה\s+)?(אונליין|מקוון)|^(online\s+)?please|^(אונליין|מקוון)\s+בבקשה/i.test(primary);
+}
+
 function dateFromLatestSlotOffer(messages, time) {
   const outbound = [...(messages || [])].reverse().filter((row) => String(row?.direction || '') === 'out');
   for (const row of outbound) {
@@ -213,6 +221,17 @@ function dateFromLatestSlotOffer(messages, time) {
 }
 
 function resolveMeetingWhen({ output, inboundText, messages, timezone, now = null } = {}) {
+  if (looksLikeLocationOnlyReply(inboundText)) {
+    return {
+      date: null,
+      time: null,
+      clientGaveDate: false,
+      clientGaveTime: false,
+      confirmed: false,
+      availability: parseMeetingAvailability(inboundText, { timezone, now }),
+    };
+  }
+
   const availability = parseMeetingAvailability(inboundText, { timezone, now });
   if (availability.window) {
     return {
