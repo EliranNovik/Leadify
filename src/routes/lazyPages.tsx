@@ -25,6 +25,9 @@ export const LazyAdminPage = lazy(() => import('../components/admin/AdminPage'))
 export const LazyTeamsPage = lazy(() => import('../pages/TeamsPage'));
 export const LazyWhatsAppPage = lazy(() => import('../pages/WhatsAppPage'));
 export const LazyWhatsAppCoexistencePage = lazy(() => import('../pages/WhatsAppCoexistencePage'));
+export const LazyWhatsAppWabaAccountsPage = lazy(() =>
+  import('../pages/WhatsAppCoexistencePage').then((module) => ({ default: module.WhatsAppWabaAccountsPage })),
+);
 export const LazyWhatsAppLeadsPage = lazy(() => import('../pages/WhatsAppLeadsPage'));
 export const LazyEmailThreadLeadPage = lazy(() => import('../pages/EmailThreadLeadPage'));
 export const LazyCollectionPage = lazy(() => import('../pages/CollectionPage'));

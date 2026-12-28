@@ -134,6 +134,7 @@ const desktopSidebarItems: SidebarItem[] = [
   { icon: InboxIcon, label: 'Communications', path: '/communications' },
   // { icon: DocumentArrowUpIcon, label: 'Documents', path: '/documents' },
   { icon: ChatBubbleLeftRightIcon, label: 'WhatsApp Leads', path: '/whatsapp-leads' },
+  { icon: ChatBubbleLeftRightIcon, label: 'WABA accounts', path: '/waba-accounts' },
   // { icon: ChatBubbleLeftRightIcon, label: 'My WhatsApp', path: '/my-whatsapp' },
   { icon: EnvelopeIcon, label: 'Email Leads', path: '/email-leads' },
   { icon: PhoneIcon, label: 'Calls Ledger', path: '/calls-ledger' },
@@ -180,6 +181,7 @@ const mobileSidebarItems: SidebarItem[] = [
   { icon: InboxIcon, label: 'Communications', path: '/communications' },
   // { icon: DocumentArrowUpIcon, label: 'Documents', path: '/documents' },
   { icon: ChatBubbleLeftRightIcon, label: 'WhatsApp Leads', path: '/whatsapp-leads' },
+  { icon: ChatBubbleLeftRightIcon, label: 'WABA accounts', path: '/waba-accounts' },
   // { icon: ChatBubbleLeftRightIcon, label: 'My WhatsApp', path: '/my-whatsapp' },
   { icon: EnvelopeIcon, label: 'Email Leads', path: '/email-leads' },
   { icon: PhoneIcon, label: 'Calls Ledger', path: '/calls-ledger' },
@@ -738,6 +740,7 @@ const Sidebar: React.FC<SidebarProps> = ({
       hideLeadTime(desktopSidebarItems)
         .filter(item =>
           item.label !== 'WhatsApp Leads' &&
+          item.label !== 'WABA accounts' &&
           item.label !== 'Email Leads' &&
           item.label !== 'Calls Ledger' &&
           item.label !== 'HR Management'
@@ -771,6 +774,7 @@ const Sidebar: React.FC<SidebarProps> = ({
       hideLeadTime(mobileSidebarItems)
         .filter(item =>
           item.label !== 'WhatsApp Leads' &&
+          item.label !== 'WABA accounts' &&
           item.label !== 'Email Leads' &&
           item.label !== 'Calls Ledger' &&
           item.label !== 'HR Management'

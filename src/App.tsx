@@ -160,6 +160,7 @@ import {
   LazyWhatsAppLeadsPage,
   LazyWhatsAppPage,
   LazyWhatsAppCoexistencePage,
+  LazyWhatsAppWabaAccountsPage,
   LazyRMQMessagesPage,
   LazyRmqAiControlPage,
 } from './routes/lazyPages';
@@ -226,6 +227,10 @@ const AppContentInner: React.FC = () => {
   );
   const isMyWhatsAppPage = useMemo(
     () => location.pathname === '/my-whatsapp',
+    [location.pathname],
+  );
+  const isWabaAccountsPage = useMemo(
+    () => location.pathname === '/waba-accounts',
     [location.pathname],
   );
   const isClientsRoute = useMemo(
@@ -1195,6 +1200,8 @@ const AppContentInner: React.FC = () => {
                         ? 'max-md:overflow-x-hidden max-md:overflow-y-auto md:overflow-hidden md:flex md:flex-col'
                         : isMyWhatsAppPage
                           ? 'overflow-hidden flex flex-col'
+                        : isWabaAccountsPage
+                          ? 'overflow-hidden flex flex-col'
                         : 'overflow-y-auto overflow-x-hidden md:overflow-x-auto'
                   } ${
                     isClientDetailRoute
@@ -1305,6 +1312,7 @@ const AppContentInner: React.FC = () => {
                     <Route path="/communications" element={<RouteSuspense><LazyCommunicationsInboxPage /></RouteSuspense>} />
                     <Route path="/whatsapp-leads" element={<RouteSuspense><LazyWhatsAppLeadsPage /></RouteSuspense>} />
                     <Route path="/my-whatsapp" element={<RouteSuspense><LazyWhatsAppCoexistencePage /></RouteSuspense>} />
+                    <Route path="/waba-accounts" element={<RouteSuspense><LazyWhatsAppWabaAccountsPage /></RouteSuspense>} />
                     <Route path="/email-leads" element={<RouteSuspense><LazyEmailThreadLeadPage /></RouteSuspense>} />
                     <Route path="/collection" element={<RouteSuspense><LazyCollectionPage /></RouteSuspense>} />
                     <Route path="/performance" element={<RouteSuspense><LazyMyPerformancePage /></RouteSuspense>} />

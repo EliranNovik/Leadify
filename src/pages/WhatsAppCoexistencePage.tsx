@@ -11,6 +11,8 @@ import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
 import WhatsAppConnectedMenu from '../components/whatsapp/WhatsAppConnectedMenu';
 import VoiceMessagePlayer from '../components/whatsapp/VoiceMessagePlayer';
 import DocumentViewerModal, { type DocumentViewerItem } from '../components/DocumentViewerModal';
+import DocxPreviewBox from '../components/whatsapp/DocxPreviewBox';
+import PdfPreviewBox from '../components/whatsapp/PdfPreviewBox';
 import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
 import WhatsAppThemeToggle from '../components/WhatsAppThemeToggle';
 import { useWhatsAppBusinessLines } from '../components/whatsapp/WhatsAppBusinessLineBadge';
@@ -40,6 +42,9 @@ import {
   preserveWhatsAppLineBreaks,
   whatsAppComposerDir,
 } from '../lib/whatsappOutgoingMessageStyle';
+import { splitWhatsAppBubbleLinks } from '../lib/whatsappBubbleLinks';
+import { isDocxFile } from '../lib/docxPreviewText';
+import { isPdfFile } from '../lib/pdfPreviewFile';
 import { fetchStageNames } from '../lib/stageUtils';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 import {
@@ -52,6 +57,13 @@ import {
   WHATSAPP_SYNC_MODAL_MAX_MS,
   type SignupInfo,
 } from '../lib/whatsappCoexistenceSignup';
+import {
+  fetchCoexistenceChatRows,
+  fetchRowsInChunks,
+  isOwnCoexistenceLinePhone,
+  shouldHideCoexistenceThreadAsWhatsAppLead,
+  wabaAccountMenuLabel,
+} from '../lib/whatsappCoexistenceChats';
 
 type ConnectedNumber = {
   id: number;
@@ -62,6 +74,12 @@ type ConnectedNumber = {
   history_sync_status: string | null;
   connected_at?: string | null;
   auto_create_leads?: boolean | null;
+  employee_id?: number | null;
+  employee_name?: string | null;
+};
+
+type WhatsAppCoexistencePageProps = {
+  scope?: 'mine' | 'all';
 };
 
 type ChatRow = {
@@ -326,10 +344,12 @@ function whatsAppMediaSrc(message: ChatRow) {
 
 function whatsAppMediaFileType(message: ChatRow) {
   if (message.media_mime_type) return message.media_mime_type;
+  const name = String(message.media_filename || '').toLowerCase();
+  if (name.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (name.endsWith('.pdf') || message.message_type === 'document') return 'application/pdf';
   if (message.message_type === 'image') return 'image/jpeg';
   if (message.message_type === 'video') return 'video/mp4';
   if (message.message_type === 'audio' || message.voice_note) return 'audio/mpeg';
-  if (message.message_type === 'document') return 'application/pdf';
   return '';
 }
 
@@ -425,7 +445,7 @@ function leadEnteredAsWhatsAppLead(source: string, createdAt: string, firstMessa
 
 function threadEnteredAsWhatsAppLead(messages: ChatRow[], labels: PartyLabels) {
   const linked = messages.filter((row) => row.lead_id || row.legacy_id != null);
-  if (!linked.length) return true;
+  if (!linked.length) return false;
   const firstMessageAt = earliestSentAt(messages);
   return linked.every((row) => {
     if (row.lead_id) {
@@ -509,6 +529,34 @@ function dedupeThread(messages: ChatRow[]) {
   return unique;
 }
 
+function renderBubbleTextWithLinks(text: string) {
+  const nodes: React.ReactNode[] = [];
+  splitWhatsAppBubbleLinks(text).forEach((part, partIndex) => {
+    if (part.type === 'link') {
+      nodes.push(
+        <a
+          key={`link-${partIndex}`}
+          href={part.href}
+          target={part.href.startsWith('mailto:') ? undefined : '_blank'}
+          rel={part.href.startsWith('mailto:') ? undefined : 'noopener noreferrer'}
+          className="break-all underline"
+          dir="ltr"
+          style={{ color: '#2563eb', textDecoration: 'underline' }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {part.value}
+        </a>,
+      );
+      return;
+    }
+    part.value.split('\n').forEach((line, lineIndex) => {
+      if (lineIndex > 0) nodes.push(<br key={`br-${partIndex}-${lineIndex}`} />);
+      if (line) nodes.push(<React.Fragment key={`text-${partIndex}-${lineIndex}`}>{line}</React.Fragment>);
+    });
+  });
+  return nodes;
+}
+
 async function authHeader(): Promise<Record<string, string>> {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
@@ -571,9 +619,10 @@ function loadFacebookSdk(appId: string) {
   return facebookSdkLoad;
 }
 
-const WhatsAppCoexistencePage: React.FC = () => {
+const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope = 'mine' }) => {
   const whatsAppTheme = useWhatsAppTheme();
-  const { isLoading: authLoading, sessionCheckComplete, userFullName } = useAuthContext();
+  const { isLoading: authLoading, sessionCheckComplete, userFullName, isSuperUser } = useAuthContext();
+  const viewingAllAccounts = scope === 'all';
   const whatsAppLines = useWhatsAppBusinessLines();
   const [contactQuery, setContactQuery] = useState('');
   const [numbers, setNumbers] = useState<ConnectedNumber[]>([]);
@@ -621,10 +670,13 @@ const WhatsAppCoexistencePage: React.FC = () => {
     if (!opts?.silent) setLoading(true);
     try {
       const headers = await authHeader();
-      const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/mine'), { headers });
+      const response = await fetch(
+        buildApiUrl(viewingAllAccounts ? '/api/whatsapp/coexistence/all' : '/api/whatsapp/coexistence/mine'),
+        { headers },
+      );
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        setNotice(body.error || 'Could not load your WhatsApp numbers.');
+        setNotice(body.error || (viewingAllAccounts ? 'Could not load WhatsApp numbers.' : 'Could not load your WhatsApp numbers.'));
         if (!opts?.silent) {
           setNumbers([]);
           setPendingFinish(false);
@@ -633,7 +685,9 @@ const WhatsAppCoexistencePage: React.FC = () => {
         return;
       }
       const list = ((body.numbers || []) as ConnectedNumber[]).filter((item) => item.status !== 'pending' && !String(item.phone_number_id || '').startsWith('pending:'));
-      const pending = ((body.numbers || []) as ConnectedNumber[]).some((item) => item.status === 'pending' || String(item.phone_number_id || '').startsWith('pending:'));
+      const pending = viewingAllAccounts
+        ? false
+        : ((body.numbers || []) as ConnectedNumber[]).some((item) => item.status === 'pending' || String(item.phone_number_id || '').startsWith('pending:'));
       setPendingFinish(pending);
       setNumbers(list);
       setNotice(body.error || '');
@@ -641,36 +695,34 @@ const WhatsAppCoexistencePage: React.FC = () => {
         setRows([]);
         return;
       }
-      const ids = list.map((item) => item.phone_number_id);
-      const { data, error } = await supabase
-        .from('whatsapp_messages')
-        .select('id, phone_number, sender_name, direction, message, sent_at, message_type, business_phone_number_id, ingest_source, lead_id, legacy_id, contact_id, whatsapp_message_id, media_url, media_id, media_filename, media_mime_type, caption, voice_note')
-        .in('business_phone_number_id', ids)
-        .order('sent_at', { ascending: false })
-        .limit(400);
+      const ids = viewingAllAccounts
+        ? [selectedLineId && list.some((item) => item.phone_number_id === selectedLineId)
+          ? selectedLineId
+          : list[0].phone_number_id]
+        : list.map((item) => item.phone_number_id);
+      const { rows: loadedRows, error } = await fetchCoexistenceChatRows<ChatRow>(supabase, ids);
       if (error) {
         setNotice('Could not load the chats.');
         if (!opts?.silent) setRows([]);
         return;
       }
-      const chatRows = (data || []) as ChatRow[];
+      const displayPhones = list
+        .filter((item) => ids.includes(item.phone_number_id))
+        .map((item) => item.display_phone_number);
+      const chatRows = loadedRows.filter((row) => !isOwnCoexistenceLinePhone(row.phone_number, displayPhones));
       setRows(chatRows);
       const leadIds = [...new Set(chatRows.map((row) => row.lead_id).filter((id): id is string => Boolean(id)))];
       const legacyIds = [...new Set(chatRows.map((row) => row.legacy_id).filter((id): id is number => id != null))];
-      const [leadRes, legacyRes, newLinks, legacyLinks] = await Promise.all([
-        leadIds.length
-          ? supabase.from('leads').select('id, name, lead_number, source, created_at, stage, status').in('id', leadIds)
-          : Promise.resolve({ data: [] as Array<{ id: string; name: string | null; lead_number: string | null; source: string | null; created_at: string | null; stage: string | number | null; status: string | null }> }),
-        legacyIds.length
-          ? supabase.from('leads_lead').select('id, name, lead_number, stage, status').in('id', legacyIds)
-          : Promise.resolve({ data: [] as Array<{ id: number; name: string | null; lead_number: string | null; stage: string | number | null; status: string | number | null }> }),
-        leadIds.length
-          ? supabase.from('lead_leadcontact').select('contact_id, newlead_id, main').in('newlead_id', leadIds)
-          : Promise.resolve({ data: [] as Array<{ contact_id: number | null; newlead_id: string | null; main: boolean | null }> }),
-        legacyIds.length
-          ? supabase.from('lead_leadcontact').select('contact_id, lead_id, main').in('lead_id', legacyIds)
-          : Promise.resolve({ data: [] as Array<{ contact_id: number | null; lead_id: number | null; main: boolean | null }> }),
+      const [leadRows, legacyRows, newLinkRows, legacyLinkRows] = await Promise.all([
+        fetchRowsInChunks(leadIds, (chunk) => supabase.from('leads').select('id, name, lead_number, source, created_at, stage, status').in('id', chunk)),
+        fetchRowsInChunks(legacyIds, (chunk) => supabase.from('leads_lead').select('id, name, lead_number, stage, status').in('id', chunk)),
+        fetchRowsInChunks(leadIds, (chunk) => supabase.from('lead_leadcontact').select('contact_id, newlead_id, main').in('newlead_id', chunk)),
+        fetchRowsInChunks(legacyIds, (chunk) => supabase.from('lead_leadcontact').select('contact_id, lead_id, main').in('lead_id', chunk)),
       ]);
+      const leadRes = { data: leadRows as Array<{ id: string; name: string | null; lead_number: string | null; source: string | null; created_at: string | null; stage: string | number | null; status: string | null }> };
+      const legacyRes = { data: legacyRows as Array<{ id: number; name: string | null; lead_number: string | null; stage: string | number | null; status: string | number | null }> };
+      const newLinks = { data: newLinkRows as Array<{ contact_id: number | null; newlead_id: string | null; main: boolean | null }> };
+      const legacyLinks = { data: legacyLinkRows as Array<{ contact_id: number | null; lead_id: number | null; main: boolean | null }> };
       const leadContactIds: Record<string, number> = {};
       for (const link of newLinks.data || []) {
         if (link.contact_id == null || !link.newlead_id) continue;
@@ -688,9 +740,9 @@ const WhatsAppCoexistencePage: React.FC = () => {
         ...Object.values(leadContactIds),
         ...Object.values(legacyContactIds),
       ])];
-      const contactRes = contactIds.length
-        ? await supabase.from('leads_contact').select('id, name').in('id', contactIds)
-        : { data: [] as Array<{ id: number; name: string | null }> };
+      const contactRes = {
+        data: await fetchRowsInChunks(contactIds, (chunk) => supabase.from('leads_contact').select('id, name').in('id', chunk)) as Array<{ id: number; name: string | null }>,
+      };
       const nextLabels: PartyLabels = { contacts: {}, leads: {}, legacy: {}, leadContactIds, legacyContactIds };
       for (const contact of contactRes.data || []) {
         if (contact.name) nextLabels.contacts[Number(contact.id)] = contact.name;
@@ -720,15 +772,16 @@ const WhatsAppCoexistencePage: React.FC = () => {
     } finally {
       if (!opts?.silent) setLoading(false);
     }
-  }, []);
+  }, [selectedLineId, viewingAllAccounts]);
 
   useEffect(() => {
     if (!sessionCheckComplete || authLoading) return;
+    if (viewingAllAccounts && !isSuperUser) return;
     void load();
-  }, [authLoading, load, sessionCheckComplete]);
+  }, [authLoading, isSuperUser, load, sessionCheckComplete, viewingAllAccounts]);
 
   useRealtimeRefresh({
-    channelName: 'my-whatsapp-messages',
+    channelName: viewingAllAccounts ? 'waba-accounts-messages' : 'my-whatsapp-messages',
     enabled: sessionCheckComplete && !authLoading,
     debounceMs: 300,
     tables: [
@@ -745,7 +798,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
   });
 
   useEffect(() => {
-    if (!META_APP_ID || isSafariBrowser()) return;
+    if (viewingAllAccounts || !META_APP_ID || isSafariBrowser()) return;
     let cancelled = false;
     void loadFacebookSdk(META_APP_ID)
       .then(() => {
@@ -760,7 +813,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [viewingAllAccounts]);
 
   const threads = useMemo(() => {
     const map = new Map<string, ChatRow[]>();
@@ -771,7 +824,13 @@ const WhatsAppCoexistencePage: React.FC = () => {
       map.set(key, list);
     }
     return Array.from(map.entries())
-      .filter(([, bundled]) => !threadEnteredAsWhatsAppLead(bundled, labels))
+      .filter(([, bundled]) => {
+        const linkedLeadCount = bundled.filter((row) => row.lead_id || row.legacy_id != null).length;
+        return !shouldHideCoexistenceThreadAsWhatsAppLead(
+          linkedLeadCount,
+          threadEnteredAsWhatsAppLead(bundled, labels),
+        );
+      })
       .map(([key, bundled]) => {
         const messages = dedupeThread(bundled);
         const connections = collectConnections(bundled, labels);
@@ -842,6 +901,10 @@ const WhatsAppCoexistencePage: React.FC = () => {
     const el = chatMessagesRef.current;
     if (!el) return;
     const apply = () => {
+      if (el.scrollHeight <= el.clientHeight + 8) {
+        el.scrollTop = 0;
+        return;
+      }
       el.scrollTop = el.scrollHeight;
     };
     apply();
@@ -1319,7 +1382,15 @@ const WhatsAppCoexistencePage: React.FC = () => {
     />
   );
 
-  if (!sessionCheckComplete || authLoading || (loading && numbers.length === 0)) {
+  if (viewingAllAccounts && sessionCheckComplete && !authLoading && !isSuperUser) {
+    return (
+      <div className="flex min-h-[calc(100vh-5rem)] items-center justify-center px-4">
+        <p className="text-sm text-gray-600">Superuser access is required to see every WABA account.</p>
+      </div>
+    );
+  }
+
+  if (!sessionCheckComplete || authLoading || (loading && numbers.length === 0) || (viewingAllAccounts && !isSuperUser)) {
     return (
       <>
         <div className="flex min-h-[calc(100vh-5rem)] items-center justify-center">
@@ -1340,14 +1411,16 @@ const WhatsAppCoexistencePage: React.FC = () => {
               <path d="M12.04 2C6.58 2 2.15 6.4 2.15 11.83c0 1.74.46 3.44 1.34 4.94L2 22l5.39-1.41a10 10 0 0 0 4.65 1.12h.01c5.46 0 9.89-4.4 9.89-9.83C21.94 6.4 17.5 2 12.04 2zm5.76 14.05c-.24.68-1.4 1.25-1.94 1.33-.5.07-1.12.1-1.81-.11-.41-.13-.95-.31-1.64-.6-2.88-1.25-4.76-4.15-4.9-4.35-.14-.19-1.17-1.55-1.17-2.96s.74-2.1 1-2.39c.26-.28.57-.35.76-.35h.55c.17 0 .41-.07.64.49.24.58.82 2 .89 2.15.07.14.12.31.02.5-.1.19-.14.31-.28.48-.14.17-.3.37-.42.5-.14.14-.28.29-.12.56.16.26.7 1.15 1.5 1.86 1.03.92 1.9 1.2 2.17 1.34.26.14.42.12.57-.07.16-.19.66-.77.84-1.03.17-.26.35-.22.58-.13.24.1 1.5.71 1.76.84.26.12.43.19.49.29.07.1.07.61-.17 1.29z" />
             </svg>
           </div>
-          <h1 className="text-xl font-semibold tracking-tight">My WhatsApp</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{viewingAllAccounts ? 'WABA accounts' : 'My WhatsApp'}</h1>
           <p className="mt-1 text-sm text-base-content/60">
-            {pendingFinish
-              ? 'Meta already connected this number. Saving it in the CRM now.'
-              : 'Connect your WhatsApp number to see the chats.'}
+            {viewingAllAccounts
+              ? 'No employee WhatsApp numbers are connected yet.'
+              : pendingFinish
+                ? 'Meta already connected this number. Saving it in the CRM now.'
+                : 'Connect your WhatsApp number to see the chats.'}
           </p>
           {notice && <p className="mt-4 text-sm text-rose-600">{notice}</p>}
-          {pendingFinish ? (
+          {viewingAllAccounts ? null : pendingFinish ? (
             <button type="button" className="btn btn-primary mt-6 w-full" onClick={() => void finishConnectSaved()} disabled={connecting}>
               {connecting ? 'Finishing…' : 'Finish connection'}
             </button>
@@ -1406,20 +1479,20 @@ const WhatsAppCoexistencePage: React.FC = () => {
         <div className="flex-none px-4 pb-3 pt-4">
           <div className="flex items-center gap-3">
             <FaWhatsapp className="h-7 w-7 flex-shrink-0 text-green-600" />
-            <h1 className="text-xl font-semibold tracking-tight text-gray-900">Contacts</h1>
+            <h1 className="text-xl font-semibold tracking-tight text-gray-900">{viewingAllAccounts ? 'WABA accounts' : 'Contacts'}</h1>
             <div className="ml-auto flex items-center gap-1">
-              {numbers.length > 1 && (
+              {(viewingAllAccounts ? numbers.length > 0 : numbers.length > 1) && (
                 <button
                   ref={numbersButtonRef}
                   type="button"
-                  className="inline-flex h-8 max-w-[12.5rem] items-center gap-1 rounded-full border-0 bg-gray-100 px-3 text-xs font-medium text-gray-600 hover:bg-gray-200"
+                  className={`inline-flex h-8 items-center gap-1 rounded-full border-0 bg-gray-100 px-3 text-xs font-medium text-gray-600 hover:bg-gray-200 ${viewingAllAccounts ? 'max-w-[16rem]' : 'max-w-[12.5rem]'}`}
                   aria-expanded={numbersOpen}
                   aria-haspopup="menu"
                   aria-label="Switch WhatsApp number"
                   onClick={() => {
                     const rect = numbersButtonRef.current?.getBoundingClientRect();
                     if (rect) {
-                      const width = 240;
+                      const width = viewingAllAccounts ? 300 : 240;
                       const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
                       const top = rect.bottom + 8;
                       setNumbersMenuStyle({
@@ -1427,14 +1500,22 @@ const WhatsAppCoexistencePage: React.FC = () => {
                         top,
                         left,
                         width,
-                        maxHeight: Math.min(280, Math.max(120, window.innerHeight - top - 8)),
+                        maxHeight: Math.min(viewingAllAccounts ? 420 : 280, Math.max(120, window.innerHeight - top - 8)),
                         zIndex: 60,
                       });
                     }
                     setNumbersOpen((open) => !open);
                   }}
                 >
-                  <span className="truncate">{formatEmployeeLineNumber(selectedNumber?.display_phone_number) || 'Number'}</span>
+                  <span className="truncate">
+                    {viewingAllAccounts
+                      ? wabaAccountMenuLabel(
+                        selectedNumber?.employee_name,
+                        selectedNumber?.display_phone_number,
+                        formatEmployeeLineNumber(selectedNumber?.display_phone_number) || '',
+                      )
+                      : (formatEmployeeLineNumber(selectedNumber?.display_phone_number) || 'Number')}
+                  </span>
                   <ChevronDownIcon className="h-3.5 w-3.5 flex-shrink-0" />
                 </button>
               )}
@@ -1456,6 +1537,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
                   />
                 </label>
               )}
+              {!viewingAllAccounts && (
               <button
                 type="button"
                 className="btn btn-circle btn-ghost btn-sm"
@@ -1466,9 +1548,10 @@ const WhatsAppCoexistencePage: React.FC = () => {
               >
                 {connecting || awaitingMeta ? <span className="loading loading-spinner loading-xs" /> : <PlusIcon className="h-5 w-5" />}
               </button>
+              )}
             </div>
           </div>
-          {numbersOpen && numbers.length > 1 && createPortal(
+          {numbersOpen && (viewingAllAccounts ? numbers.length > 0 : numbers.length > 1) && createPortal(
             <>
               <button
                 type="button"
@@ -1483,7 +1566,10 @@ const WhatsAppCoexistencePage: React.FC = () => {
               >
                 {numbers.map((item) => {
                   const active = item.phone_number_id === selectedLineId;
-                  const label = formatEmployeeLineNumber(item.display_phone_number) || item.phone_number_id;
+                  const phoneLabel = formatEmployeeLineNumber(item.display_phone_number) || item.phone_number_id;
+                  const label = viewingAllAccounts
+                    ? wabaAccountMenuLabel(item.employee_name, item.display_phone_number, phoneLabel)
+                    : phoneLabel;
                   return (
                     <button
                       key={item.phone_number_id}
@@ -1506,7 +1592,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
             </>,
             document.body
           )}
-          {pendingFinish && (
+          {!viewingAllAccounts && pendingFinish && (
             <button
               type="button"
               className="btn btn-primary mt-3 w-full"
@@ -1636,7 +1722,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
             className="scrollbar-hide flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain px-4 pb-4"
             style={{ paddingTop: 52 }}
           >
-            <div className="mt-auto flex flex-col space-y-6">
+            <div className="flex flex-col space-y-6">
             {(selected?.messages || []).map((message, index, list) => {
               const mine = message.direction === 'out';
               const previous = list[index - 1];
@@ -1718,7 +1804,19 @@ const WhatsAppCoexistencePage: React.FC = () => {
                             <video src={mediaSrc} muted playsInline preload="metadata" className="max-h-80 w-full rounded-lg" />
                           </button>
                         ) : null}
-                        {message.message_type === 'document' && mediaSrc ? (
+                        {message.message_type === 'document' && mediaSrc && isDocxFile(message.media_filename, message.media_mime_type) ? (
+                          <DocxPreviewBox
+                            name={message.media_filename || 'Document.docx'}
+                            url={mediaSrc}
+                            onOpen={() => openChatMedia(message)}
+                          />
+                        ) : message.message_type === 'document' && mediaSrc && isPdfFile(message.media_filename, message.media_mime_type) ? (
+                          <PdfPreviewBox
+                            name={message.media_filename || 'Document.pdf'}
+                            url={mediaSrc}
+                            onOpen={() => openChatMedia(message)}
+                          />
+                        ) : message.message_type === 'document' && mediaSrc ? (
                           <button
                             type="button"
                             className="text-[15px] font-medium underline"
@@ -1737,9 +1835,12 @@ const WhatsAppCoexistencePage: React.FC = () => {
                           <p
                             className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-[17px] leading-snug`}
                             dir={whatsAppComposerDir(message.caption || preview)}
-                            style={{ color: mine ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined }}
+                            style={{
+                              color: mine ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined,
+                              whiteSpace: 'pre-wrap',
+                            }}
                           >
-                            {message.message_type === 'image' && mediaSrc ? (message.caption || '') : preview}
+                            {renderBubbleTextWithLinks(message.message_type === 'image' && mediaSrc ? (message.caption || '') : preview)}
                           </p>
                         ) : null}
                         <div className={WHATSAPP_CHAT_BUBBLE_META_CLASS}>
@@ -1790,6 +1891,10 @@ declare global {
     FB: any;
     fbAsyncInit?: () => void;
   }
+}
+
+export function WhatsAppWabaAccountsPage() {
+  return <WhatsAppCoexistencePage scope="all" />;
 }
 
 export default WhatsAppCoexistencePage;

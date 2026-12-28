@@ -735,6 +735,74 @@ async function listForEmployee(req, res) {
   }
 }
 
+async function requesterIsSuperuser(req) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) return false;
+  const { data, error } = await supabase.auth.getUser(token);
+  if (error || !data?.user) return false;
+  const { data: userRow } = await supabase
+    .from('users')
+    .select('is_superuser')
+    .eq('auth_id', data.user.id)
+    .maybeSingle();
+  return userRow?.is_superuser === true || userRow?.is_superuser === 't' || userRow?.is_superuser === 'true';
+}
+
+async function listAll(req, res) {
+  try {
+    const listed = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at, auto_create_leads')
+      .order('connected_at', { ascending: false });
+    let data = listed.data;
+    let error = listed.error;
+    if (error && /auto_create_leads/i.test(error.message || '')) {
+      const fallback = await supabase
+        .from('whatsapp_coexistence_numbers')
+        .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at')
+        .order('connected_at', { ascending: false });
+      data = fallback.data;
+      error = fallback.error;
+    }
+    if (error) {
+      console.error('WhatsApp coexistence all-lines list failed:', error.message);
+      const missing = /whatsapp_coexistence_numbers|schema cache|does not exist/i.test(error.message || '');
+      return res.json({ numbers: [], error: missing ? '' : 'Could not load WhatsApp numbers.' });
+    }
+    const numbers = (data || []).filter((row) => {
+      const id = String(row.phone_number_id || '').trim();
+      return id && !id.startsWith('pending:') && row.status !== 'pending';
+    });
+    const employeeIds = [...new Set(numbers.map((row) => Number(row.employee_id)).filter((id) => Number.isFinite(id) && id > 0))];
+    const names = new Map();
+    if (employeeIds.length) {
+      const { data: employees } = await supabase
+        .from('tenants_employee')
+        .select('id, display_name')
+        .in('id', employeeIds);
+      for (const employeeRow of employees || []) {
+        if (employeeRow.display_name) names.set(Number(employeeRow.id), employeeRow.display_name);
+      }
+    }
+    return res.json({
+      numbers: numbers
+        .map((row) => ({
+          ...row,
+          employee_name: names.get(Number(row.employee_id)) || null,
+        }))
+        .sort((left, right) => {
+          const nameDiff = String(left.employee_name || '').localeCompare(String(right.employee_name || ''));
+          if (nameDiff) return nameDiff;
+          return String(left.display_phone_number || '').localeCompare(String(right.display_phone_number || ''));
+        }),
+    });
+  } catch (err) {
+    console.error('WhatsApp coexistence all-lines list failed:', err?.message || err);
+    return res.status(500).json({ error: 'Could not load WhatsApp numbers.', numbers: [] });
+  }
+}
+
 async function listMine(req, res) {
   try {
     const employee = await employeeFromRequest(req);
@@ -787,11 +855,13 @@ async function setAutoCreateLeads(req, res) {
     if (!phoneNumberId) {
       return res.status(400).json({ error: 'A WhatsApp number is required.' });
     }
-    const { data, error } = await supabase
+    const isSuperuser = await requesterIsSuperuser(req);
+    let updateQuery = supabase
       .from('whatsapp_coexistence_numbers')
       .update({ auto_create_leads: enabled, updated_at: new Date().toISOString() })
-      .eq('employee_id', employee.employee_id)
-      .eq('phone_number_id', phoneNumberId)
+      .eq('phone_number_id', phoneNumberId);
+    if (!isSuperuser) updateQuery = updateQuery.eq('employee_id', employee.employee_id);
+    const { data, error } = await updateQuery
       .select('phone_number_id, auto_create_leads')
       .maybeSingle();
     if (error) {
@@ -802,7 +872,13 @@ async function setAutoCreateLeads(req, res) {
           : 'Could not save the auto-create lead setting.',
       });
     }
-    if (!data) return res.status(404).json({ error: 'That WhatsApp number is not connected to your account.' });
+    if (!data) {
+      return res.status(404).json({
+        error: isSuperuser
+          ? 'That WhatsApp number is not connected.'
+          : 'That WhatsApp number is not connected to your account.',
+      });
+    }
 
     if (enabled) {
       const { scanNumberForAutoLeads } = require('./whatsappCoexistenceAutoLeadService');
@@ -824,6 +900,7 @@ module.exports = {
   connectNumber,
   finishNumber,
   listMine,
+  listAll,
   listForEmployee,
   listConnectedEmployees,
   listLines,
