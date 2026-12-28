@@ -5,6 +5,8 @@ import {
   EnvelopeIcon,
   ArrowDownIcon,
   ArrowUpIcon,
+  ArchiveBoxIcon,
+  ArchiveBoxArrowDownIcon,
 } from '@heroicons/react/24/outline';
 import { format } from 'date-fns';
 import { toast } from 'react-hot-toast';
@@ -52,6 +54,8 @@ type WhatsAppClientInfoPanelProps = {
   leadContacts?: ContactInfo[];
   onClose: () => void;
   className?: string;
+  archived?: boolean;
+  onArchiveToggle?: () => void;
 };
 
 const WhatsAppClientInfoPanel: React.FC<WhatsAppClientInfoPanelProps> = ({
@@ -59,6 +63,8 @@ const WhatsAppClientInfoPanel: React.FC<WhatsAppClientInfoPanelProps> = ({
   leadContacts = [],
   onClose,
   className = '',
+  archived = false,
+  onArchiveToggle,
 }) => {
   const [factsText, setFactsText] = useState<string | null>(null);
   const [loadingFacts, setLoadingFacts] = useState(false);
@@ -264,6 +270,26 @@ const WhatsAppClientInfoPanel: React.FC<WhatsAppClientInfoPanelProps> = ({
               Email
             </button>
           </div>
+
+          {onArchiveToggle && (
+            <button
+              type="button"
+              onClick={onArchiveToggle}
+              className="btn btn-sm w-full gap-2 bg-gray-100 hover:bg-gray-200 border-0 text-gray-900"
+            >
+              {archived ? (
+                <>
+                  <ArchiveBoxArrowDownIcon className="w-4 h-4" />
+                  Restore from archive
+                </>
+              ) : (
+                <>
+                  <ArchiveBoxIcon className="w-4 h-4" />
+                  Archive contact
+                </>
+              )}
+            </button>
+          )}
 
           <dl className="space-y-3 text-sm">
             {client.phone && (

@@ -36,6 +36,15 @@ import WhatsAppAvatar from './whatsapp/WhatsAppAvatar';
 import { collectWhatsAppPhoneVariants, whatsAppPhonesMatch } from '../lib/whatsappPhone';
 import { fetchWhatsAppRowsPaged } from '../lib/whatsappChatMessages';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
+
+const schedulerWhatsAppThreadCache = new Map<string, any[]>();
+
+function schedulerWhatsAppThreadKey(
+  clientId: string | number | null | undefined,
+  contactId: string | number | null | undefined,
+) {
+  return `${String(clientId || '')}:${contactId == null ? 'lead' : String(contactId)}`;
+}
 import { useNavigate } from 'react-router-dom';
 import {
   WHATSAPP_OUTGOING_BUBBLE_CLASS,
@@ -479,8 +488,10 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
       setLeadContacts([propSelectedContact.contact]);
       // A freshly clicked interaction should reset the sidebar's active contact to it
       setActiveContactOverride(propSelectedContact.contact);
-      // Clear messages when contact changes to force refetch
-      setMessages([]);
+      const cachedThread = schedulerWhatsAppThreadCache.get(
+        schedulerWhatsAppThreadKey(client?.id, propSelectedContact.contact.id),
+      );
+      setMessages(cachedThread || []);
     } else if (isOpen && hideContactSelector) {
       // If modal is open with hideContactSelector but no propSelectedContact, 
       // it means we're waiting for it - don't clear selectedContactId yet
@@ -576,9 +587,12 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
   const handleSidebarContactSelect = (contact: ContactInfo) => {
     setActiveContactOverride(contact);
     setSelectedContactId(contact.id);
-    setMessages([]);
+    const cachedThread = schedulerWhatsAppThreadCache.get(
+      schedulerWhatsAppThreadKey(client?.id, contact.id),
+    );
+    setMessages(cachedThread || []);
     setShouldAutoScroll(true);
-    setIsFirstLoad(true);
+    setIsFirstLoad(!cachedThread?.length);
   };
 
   // Fetch contacts for the client (only if no propSelectedContact)
@@ -1035,9 +1049,15 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
   useEffect(() => {
     const fetchMessages = async (isPolling = false) => {
       if (!client?.id || !isOpen) {
-        setMessages([]);
         return;
       }
+      const threadKey = schedulerWhatsAppThreadKey(
+        client.id,
+        activeContactOverride?.id || propSelectedContact?.contact.id || selectedContactId,
+      );
+      const rememberThread = (nextMessages: any[]) => {
+        schedulerWhatsAppThreadCache.set(threadKey, nextMessages);
+      };
 
       // If hideContactSelector is true and we're expecting a propSelectedContact but don't have it yet, wait
       // This prevents fetching messages with client's phone when a contact should be selected
@@ -1157,9 +1177,11 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
               );
 
               const processedMessages = filteredMessages.map(processTemplateMessage);
-              setMessages((prevMessages) =>
-                applyWhatsAppFetchedMessages(processedMessages, prevMessages, isPolling),
-              );
+              setMessages((prevMessages) => {
+                const next = applyWhatsAppFetchedMessages(processedMessages, prevMessages, isPolling);
+                rememberThread(next);
+                return next;
+              });
               return;
             }
           } else {
@@ -1292,9 +1314,11 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
           const processedMessages = transformedMessages.map(processTemplateMessage);
 
-          setMessages((prevMessages) =>
-            applyWhatsAppFetchedMessages(processedMessages, prevMessages, isPolling),
-          );
+          setMessages((prevMessages) => {
+            const next = applyWhatsAppFetchedMessages(processedMessages, prevMessages, isPolling);
+            rememberThread(next);
+            return next;
+          });
           return;
         }
 
@@ -1311,9 +1335,11 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
 
         const processedMessages = rows.map(processTemplateMessage);
 
-        setMessages((prevMessages) =>
-          applyWhatsAppFetchedMessages(processedMessages, prevMessages, isPolling),
-        );
+        setMessages((prevMessages) => {
+          const next = applyWhatsAppFetchedMessages(processedMessages, prevMessages, isPolling);
+          rememberThread(next);
+          return next;
+        });
 
         // Mark incoming messages as read
         if (currentUser && rows.length > 0 && !isPolling) {
@@ -1382,8 +1408,10 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
   useEffect(() => {
     if (isOpen && propSelectedContact && client?.id) {
       console.log('🔄 propSelectedContact changed, refetching messages for contact:', propSelectedContact.contact.name);
-      // Clear messages first to show loading state
-      setMessages([]);
+      const cachedThread = schedulerWhatsAppThreadCache.get(
+        schedulerWhatsAppThreadKey(client.id, propSelectedContact.contact.id),
+      );
+      setMessages(cachedThread || []);
       // Refetch after a short delay to ensure state is updated
       const timeoutId = setTimeout(() => {
         // Trigger refetch by calling fetchMessages
@@ -2198,12 +2226,14 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                         size="sm"
                       />
                     )}
-                    <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`}>
-                    <WhatsAppBusinessLineBadge
-                      direction={message.direction}
-                      businessPhoneNumberId={message.business_phone_number_id}
-                      lines={whatsAppLines}
-                    />
+                    <div className={`flex min-w-0 max-w-full flex-1 flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`}>
+                    {message.direction === 'out' && (
+                      <WhatsAppBusinessLineBadge
+                        direction={message.direction}
+                        businessPhoneNumberId={message.business_phone_number_id}
+                        lines={whatsAppLines}
+                      />
+                    )}
                     {/* Image or Emoji-only messages - render outside bubble */}
                     {(message.message_type === 'image' || (message.message_type === 'text' && isEmojiOnly(message.message))) ? (
                       <div className={`flex flex-col ${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(message.direction)}`}>
@@ -2396,11 +2426,18 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                         </div>
                       </div>
                     )}
+                    {message.direction === 'in' && (
+                      <WhatsAppBusinessLineBadge
+                        direction={message.direction}
+                        businessPhoneNumberId={message.business_phone_number_id}
+                        lines={whatsAppLines}
+                      />
+                    )}
                     </div>
                     {message.direction === 'out' && (
                       <div className="flex shrink-0 flex-col items-center gap-1">
                         <span className="max-w-[7.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
-                          Sent to {outgoingSenderLabel}
+                          {outgoingSenderLabel}
                         </span>
                         {outgoingEmployeeId ? (
                           <EmployeeAvatar

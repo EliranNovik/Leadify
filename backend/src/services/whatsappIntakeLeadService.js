@@ -36,7 +36,8 @@ async function resolveWhatsAppSource(messages) {
   return { source: data.name || 'WhatsApp', sourceCode, sourceId: data.id };
 }
 
-async function createLeadRow({ name, email, phone, topic, language, source, sourceCode }) {
+async function createLeadRow({ name, email, phone, topic, language, source, sourceCode, createdBy }) {
+  const createdByValue = String(createdBy || '').trim() || 'whatsapp-intake@system';
   const payload = {
     p_lead_name: name,
     p_lead_email: email,
@@ -44,7 +45,7 @@ async function createLeadRow({ name, email, phone, topic, language, source, sour
     p_lead_topic: topic,
     p_lead_language: language,
     p_lead_source: source,
-    p_created_by: 'whatsapp-intake@system',
+    p_created_by: createdByValue,
     p_balance_currency: 'NIS',
     p_proposal_currency: 'NIS',
   };
@@ -65,7 +66,7 @@ async function createLeadRow({ name, email, phone, topic, language, source, sour
     p_lead_topic: topic,
     p_lead_language: language,
     p_lead_source: source,
-    p_created_by: 'whatsapp-intake@system',
+    p_created_by: createdByValue,
   });
   if (v3.error) throw v3.error;
   if (!v3.data?.[0]?.id) throw new Error('Lead create returned no id');
@@ -226,6 +227,24 @@ async function createIntakeLead({ conversation, session, phone, messages, catego
   };
 }
 
+async function ensureSmallWithoutMeetingLead({
+  conversation,
+  session,
+  phone,
+  messages,
+  categoryName,
+  persist = true,
+} = {}) {
+  return ensurePartnerReferralLead({
+    conversation,
+    session,
+    phone,
+    messages,
+    categoryName,
+    persist,
+  });
+}
+
 async function ensurePartnerReferralLead({
   conversation,
   session,
@@ -259,6 +278,7 @@ async function ensurePartnerReferralLead({
 module.exports = {
   createIntakeLead,
   ensurePartnerReferralLead,
+  ensureSmallWithoutMeetingLead,
   createLeadRow,
   languageFields,
   intakeLeadDisplayName,

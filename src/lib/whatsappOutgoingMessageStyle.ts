@@ -95,10 +95,12 @@ export const WHATSAPP_READ_RECEIPT_ICON_CLASS = 'w-5 h-5';
 
 /**
  * Incoming and outgoing bubbles share the same max width.
+ * Cap against the chat column, which must have a real width — a shrink-wrapped
+ * parent plus a percentage max-width makes short lines wrap too early.
  * Column layout keeps the timestamp on its own row at the bottom-right.
  */
 export const WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS =
-  'flex flex-col w-fit max-w-[min(85%,28rem)] box-border overflow-hidden';
+  'flex flex-col w-fit max-w-[min(100%,36rem)] box-border overflow-hidden';
 
 export function whatsAppChatBubbleAlignClass(direction: 'in' | 'out'): string {
   return direction === 'out' ? 'self-end ml-auto' : 'self-start';
@@ -122,7 +124,7 @@ export const WHATSAPP_CHAT_BUBBLE_META_CLASS =
 
 /** Message body — block so Hebrew `dir`/`text-start` actually align the text. */
 export const WHATSAPP_BUBBLE_TEXT_CLASS =
-  'block w-full max-w-full min-w-0 break-words whitespace-pre-wrap text-start [unicode-bidi:plaintext]';
+  'block max-w-full min-w-0 break-words whitespace-pre-wrap text-start [unicode-bidi:plaintext]';
 
 /** Keep the line breaks WhatsApp stored, including literal `\\n`, `<br>`, and Unicode separators. */
 export function preserveWhatsAppLineBreaks(text: string | null | undefined): string {

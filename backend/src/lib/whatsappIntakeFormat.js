@@ -297,6 +297,7 @@ module.exports = {
   conversationLanguage,
   intakeQuestionState,
   formatIntakeWhatsAppReply,
+  availabilityFallback,
   limitFollowUpQuestions,
   normalizeWhatsAppMarkup,
   stripRepeatedIntroduction,

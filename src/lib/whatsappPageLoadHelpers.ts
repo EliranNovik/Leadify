@@ -1,8 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { messageSenderKeys, staffSenderKeys, type ConversationStaffActor } from './staffConversationMatch';
+import { COMPANY_WHATSAPP_MESSAGE_OR_FILTER, isCompanyWhatsAppBusinessNumber } from './whatsappBusinessLine';
 
 export const WHATSAPP_MESSAGE_INDEX_SELECT =
-  'lead_id, contact_id, legacy_id, phone_number, sent_at, direction, is_read, message, message_type, caption, voice_note, media_filename, sender_id, sender_name';
+  'lead_id, contact_id, legacy_id, phone_number, sent_at, direction, is_read, message, message_type, caption, voice_note, media_filename, sender_id, sender_name, business_phone_number_id';
 
 export type WhatsAppMessagePreviewFields = {
   message?: string | null;
@@ -45,6 +46,7 @@ export async function fetchWhatsAppMessageIndex(
   const { data, error } = await client
     .from('whatsapp_messages')
     .select(WHATSAPP_MESSAGE_INDEX_SELECT)
+    .or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER)
     .order('sent_at', { ascending: false })
     .limit(MESSAGE_INDEX_FALLBACK_LIMIT);
 
@@ -509,6 +511,7 @@ export function leadIdIsParticipated(participation: WhatsAppOutgoingParticipatio
 export function applyMessageRowsToIndexState(messages: any[]): WhatsAppConversationIndexState {
   const state = emptyConversationIndexState();
   for (const msg of messages) {
+    if (!isCompanyWhatsAppBusinessNumber(msg.business_phone_number_id)) continue;
     recordOutgoingParticipation(state, msg);
     const sentAt = msg.sent_at ? String(msg.sent_at) : '';
     if (msg.lead_id) {
@@ -777,4 +780,187 @@ export async function fetchContactIdsLinkedToLeads(
   }
 
   return Array.from(out);
+}
+
+/** Local midnight at the start of yesterday. Used to paint recent chats first. */
+export function startOfYesterdayLocal(now = new Date()): Date {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+}
+
+export function isSentAtOnOrAfter(sentAt: string | null | undefined, since: Date): boolean {
+  if (!sentAt) return false;
+  const ms = new Date(sentAt).getTime();
+  return Number.isFinite(ms) && ms >= since.getTime();
+}
+
+function lastSentAtForLead(index: WhatsAppConversationIndexState, leadId: string): string | undefined {
+  for (const key of leadIndexLookupKeys(leadId)) {
+    const sentAt = index.lastSentAtByLeadId.get(key);
+    if (sentAt) return sentAt;
+  }
+  return undefined;
+}
+
+export type WhatsAppConversationIdScope = {
+  newLeadIds: string[];
+  uniqueLeadIds: Set<string>;
+  uniqueLegacyIds: Set<string>;
+  uniqueContactIds: Set<number>;
+};
+
+export function splitConversationIdsByRecency(
+  index: WhatsAppConversationIndexState,
+  scope: WhatsAppConversationIdScope,
+  since: Date,
+  alwaysInclude?: {
+    newLeadIds?: string[];
+    legacyIds?: Array<string | number>;
+    contactIds?: number[];
+  },
+): { recent: WhatsAppConversationIdScope; older: WhatsAppConversationIdScope } {
+  const pinnedNew = new Set((alwaysInclude?.newLeadIds || []).map((id) => String(id)));
+  const pinnedLegacy = new Set((alwaysInclude?.legacyIds || []).map((id) => String(id)));
+  const pinnedContacts = new Set((alwaysInclude?.contactIds || []).map((id) => Number(id)));
+
+  const recent: WhatsAppConversationIdScope = {
+    newLeadIds: [],
+    uniqueLeadIds: new Set(),
+    uniqueLegacyIds: new Set(),
+    uniqueContactIds: new Set(),
+  };
+  const older: WhatsAppConversationIdScope = {
+    newLeadIds: [],
+    uniqueLeadIds: new Set(),
+    uniqueLegacyIds: new Set(),
+    uniqueContactIds: new Set(),
+  };
+
+  for (const id of scope.newLeadIds) {
+    const keepRecent = pinnedNew.has(String(id)) || isSentAtOnOrAfter(lastSentAtForLead(index, id), since);
+    (keepRecent ? recent : older).newLeadIds.push(id);
+    (keepRecent ? recent : older).uniqueLeadIds.add(id);
+  }
+  for (const id of scope.uniqueLeadIds) {
+    if (recent.uniqueLeadIds.has(id) || older.uniqueLeadIds.has(id)) continue;
+    const keepRecent = pinnedNew.has(String(id)) || isSentAtOnOrAfter(lastSentAtForLead(index, id), since);
+    (keepRecent ? recent : older).uniqueLeadIds.add(id);
+    if (keepRecent) recent.newLeadIds.push(id);
+    else older.newLeadIds.push(id);
+  }
+  for (const id of scope.uniqueLegacyIds) {
+    const numeric = Number(id);
+    const sentAt = Number.isFinite(numeric) ? index.lastSentAtByLegacyId.get(numeric) : undefined;
+    const keepRecent = pinnedLegacy.has(String(id)) || isSentAtOnOrAfter(sentAt, since);
+    (keepRecent ? recent : older).uniqueLegacyIds.add(String(id));
+  }
+  for (const id of scope.uniqueContactIds) {
+    const sentAt = index.lastSentAtByContactId.get(Number(id));
+    const keepRecent = pinnedContacts.has(Number(id)) || isSentAtOnOrAfter(sentAt, since);
+    (keepRecent ? recent : older).uniqueContactIds.add(Number(id));
+  }
+
+  return { recent, older };
+}
+
+export function conversationIdScopeCount(scope: WhatsAppConversationIdScope): number {
+  return scope.newLeadIds.length + scope.uniqueLegacyIds.size + scope.uniqueContactIds.size;
+}
+
+export const WHATSAPP_OLDER_CHAT_BATCH_SIZE = 20;
+
+function emptyConversationIdScope(): WhatsAppConversationIdScope {
+  return {
+    newLeadIds: [],
+    uniqueLeadIds: new Set(),
+    uniqueLegacyIds: new Set(),
+    uniqueContactIds: new Set(),
+  };
+}
+
+function sentAtMs(sentAt: string | undefined): number {
+  if (!sentAt) return 0;
+  const ms = new Date(sentAt).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function addScopeItem(
+  scope: WhatsAppConversationIdScope,
+  kind: 'lead' | 'legacy' | 'contact',
+  id: string,
+) {
+  if (kind === 'lead') {
+    if (!scope.uniqueLeadIds.has(id)) scope.newLeadIds.push(id);
+    scope.uniqueLeadIds.add(id);
+    return;
+  }
+  if (kind === 'legacy') {
+    scope.uniqueLegacyIds.add(id);
+    return;
+  }
+  scope.uniqueContactIds.add(Number(id));
+}
+
+/** Next older-chat batch, newest remaining conversations first. Parent leads of batched contacts stay with that batch. */
+export function takeNextConversationIdScopeBatch(
+  index: WhatsAppConversationIndexState,
+  scope: WhatsAppConversationIdScope,
+  batchSize = WHATSAPP_OLDER_CHAT_BATCH_SIZE,
+  parentRels?: Array<{
+    contact_id?: number | null;
+    newlead_id?: string | null;
+    lead_id?: string | number | null;
+  }>,
+): { batch: WhatsAppConversationIdScope; remaining: WhatsAppConversationIdScope } {
+  const items: Array<{ kind: 'lead' | 'legacy' | 'contact'; id: string; sentAt: number }> = [];
+  const seenLeads = new Set<string>();
+  for (const id of scope.newLeadIds) {
+    if (seenLeads.has(id)) continue;
+    seenLeads.add(id);
+    items.push({ kind: 'lead', id, sentAt: sentAtMs(lastSentAtForLead(index, id)) });
+  }
+  for (const id of scope.uniqueLeadIds) {
+    if (seenLeads.has(id)) continue;
+    seenLeads.add(id);
+    items.push({ kind: 'lead', id, sentAt: sentAtMs(lastSentAtForLead(index, id)) });
+  }
+  for (const id of scope.uniqueLegacyIds) {
+    const numeric = Number(id);
+    const sentAt = Number.isFinite(numeric) ? index.lastSentAtByLegacyId.get(numeric) : undefined;
+    items.push({ kind: 'legacy', id: String(id), sentAt: sentAtMs(sentAt) });
+  }
+  for (const id of scope.uniqueContactIds) {
+    items.push({
+      kind: 'contact',
+      id: String(id),
+      sentAt: sentAtMs(index.lastSentAtByContactId.get(Number(id))),
+    });
+  }
+  items.sort((a, b) => b.sentAt - a.sentAt || a.id.localeCompare(b.id));
+
+  const chosen = new Set(
+    items.slice(0, Math.max(1, batchSize)).map((item) => `${item.kind}:${item.id}`),
+  );
+  const chosenContacts = new Set(
+    items
+      .filter((item) => item.kind === 'contact' && chosen.has(`contact:${item.id}`))
+      .map((item) => Number(item.id)),
+  );
+  for (const rel of parentRels || []) {
+    if (rel?.contact_id == null || !chosenContacts.has(Number(rel.contact_id))) continue;
+    if (rel.newlead_id) {
+      const id = String(rel.newlead_id);
+      if (scope.uniqueLeadIds.has(id) || scope.newLeadIds.includes(id)) chosen.add(`lead:${id}`);
+    }
+    if (rel.lead_id != null && rel.lead_id !== '') {
+      const id = String(rel.lead_id);
+      if (scope.uniqueLegacyIds.has(id)) chosen.add(`legacy:${id}`);
+    }
+  }
+
+  const batch = emptyConversationIdScope();
+  const remaining = emptyConversationIdScope();
+  for (const item of items) {
+    addScopeItem(chosen.has(`${item.kind}:${item.id}`) ? batch : remaining, item.kind, item.id);
+  }
+  return { batch, remaining };
 }

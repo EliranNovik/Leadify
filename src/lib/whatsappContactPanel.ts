@@ -256,7 +256,10 @@ export function collapseWhatsAppContactClients<T extends WhatsAppPanelClient>(
       crmLeadName,
       phone,
     });
-    const unreadCount = members.reduce((sum, member) => sum + (Number(member.unreadCount) || 0), 0);
+    const unreadCount = members.reduce(
+      (max, member) => Math.max(max, Number(member.unreadCount) || 0),
+      0,
+    );
 
     return {
       ...primary,
@@ -421,9 +424,10 @@ export async function loadWhatsAppContactPanelMeta(
   await fetchInChunks([...contactIds], MESSAGE_NAME_CHUNK, async (chunk) => {
     const { data } = await client
       .from('whatsapp_messages')
-      .select('phone_number, contact_id, sender_name, sent_at')
+      .select('phone_number, contact_id, sender_name, sent_at, business_phone_number_id')
       .eq('direction', 'in')
       .in('contact_id', chunk)
+      .or('business_phone_number_id.is.null,business_phone_number_id.eq.601524413037232')
       .order('sent_at', { ascending: false })
       .limit(chunk.length * 8);
     for (const row of data || []) rememberWhatsAppName(meta, row);
@@ -432,9 +436,10 @@ export async function loadWhatsAppContactPanelMeta(
   await fetchInChunks([...newLeadIds], MESSAGE_NAME_CHUNK, async (chunk) => {
     const { data } = await client
       .from('whatsapp_messages')
-      .select('phone_number, contact_id, sender_name, sent_at')
+      .select('phone_number, contact_id, sender_name, sent_at, business_phone_number_id')
       .eq('direction', 'in')
       .in('lead_id', chunk)
+      .or('business_phone_number_id.is.null,business_phone_number_id.eq.601524413037232')
       .order('sent_at', { ascending: false })
       .limit(chunk.length * 8);
     for (const row of data || []) rememberWhatsAppName(meta, row);
@@ -443,9 +448,10 @@ export async function loadWhatsAppContactPanelMeta(
   await fetchInChunks([...legacyIds], MESSAGE_NAME_CHUNK, async (chunk) => {
     const { data } = await client
       .from('whatsapp_messages')
-      .select('phone_number, contact_id, sender_name, sent_at')
+      .select('phone_number, contact_id, sender_name, sent_at, business_phone_number_id')
       .eq('direction', 'in')
       .in('legacy_id', chunk)
+      .or('business_phone_number_id.is.null,business_phone_number_id.eq.601524413037232')
       .order('sent_at', { ascending: false })
       .limit(chunk.length * 8);
     for (const row of data || []) rememberWhatsAppName(meta, row);
@@ -466,6 +472,10 @@ export function expandWhatsAppPanelClients<T extends WhatsAppPanelClient>(rows: 
           groupedMembers: undefined,
           connectedLeads: undefined,
           connectedContacts: undefined,
+          lastMessageAt: undefined,
+          lastMessagePreview: undefined,
+          lastMessageDirection: undefined,
+          unreadCount: undefined,
         });
       }
     } else {
@@ -513,16 +523,21 @@ export function addCompanyLineConversationMessage(
 
 export async function loadCompanyLineConversationKeys(
   client: SupabaseClient,
+  opts?: { since?: Date },
 ): Promise<{ keys: CompanyLineConversationKeys; ok: boolean }> {
   const keys = emptyCompanyLineConversationKeys();
   const pageSize = 1000;
   let from = 0;
   for (;;) {
-    const { data, error } = await client
+    let query = client
       .from('whatsapp_messages')
       .select('phone_number, contact_id, lead_id, legacy_id, business_phone_number_id')
       .order('id', { ascending: true })
       .range(from, from + pageSize - 1);
+    if (opts?.since) {
+      query = query.gte('sent_at', opts.since.toISOString());
+    }
+    const { data, error } = await query;
     if (error) {
       console.error('WhatsApp: company line conversation keys failed', error);
       return { keys, ok: false };

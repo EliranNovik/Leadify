@@ -5,6 +5,7 @@ import {
   clientMatchesCompanyLineConversations,
   collapseWhatsAppContactClients,
   emptyCompanyLineConversationKeys,
+  expandWhatsAppPanelClients,
   resolveWhatsAppContactTitle,
   usableWhatsAppProfileName,
   whatsAppContactGroupKey,
@@ -68,9 +69,48 @@ describe('whatsappContactPanel', () => {
     assert.equal(collapsed.length, 1);
     assert.equal(collapsed[0].id, 'contact_9');
     assert.equal(collapsed[0].name, 'WhatsApp Dana');
-    assert.equal(collapsed[0].unreadCount, 3);
+    assert.equal(collapsed[0].unreadCount, 2);
     assert.equal(collapsed[0].connectedContacts?.[0]?.name, 'Contact Name');
     assert.equal(whatsAppContactGroupKey(collapsed[0]), 'p:972501112233');
+  });
+
+  it('does not copy a grouped unread total onto every expanded member', () => {
+    const collapsed = collapseWhatsAppContactClients(
+      [
+        {
+          id: 'lead-1',
+          name: 'Lead Name',
+          lead_number: 'L1',
+          phone: '0501112233',
+          lastMessageAt: '2026-12-21T10:00:00.000Z',
+          unreadCount: 1,
+        },
+        {
+          id: 'contact_9',
+          name: 'Contact Name',
+          lead_number: 'L1',
+          lead_id: 'lead-1',
+          contact_id: 9,
+          isContact: true,
+          phone: '972501112233',
+          lastMessageAt: '2026-12-21T11:00:00.000Z',
+          unreadCount: 2,
+        },
+      ],
+      {
+        whatsappNamesByPhone: { '972501112233': 'WhatsApp Dana' },
+        whatsappNamesByContactId: {},
+        crmContactNames: { 9: 'Contact Name' },
+        leadNames: { 'lead-1': 'Lead Name' },
+        legacyNames: {},
+        leadContactIds: { 'lead-1': 9 },
+        legacyContactIds: {},
+      },
+    );
+    const expanded = expandWhatsAppPanelClients(collapsed);
+    assert.equal(expanded.length, 2);
+    assert.equal(expanded.every((row) => row.unreadCount == null), true);
+    assert.equal(expanded.every((row) => row.lastMessageAt == null), true);
   });
 
   it('keeps company-line and crossed-over contacts, and drops other WABA-only contacts', () => {

@@ -5,6 +5,7 @@ import {
   COMPANY_WHATSAPP_LINE,
   formatWhatsAppLineDisplay,
   mergeWhatsAppBusinessLines,
+  receivedWhatsAppLineBadgeText,
   whatsAppLineForMessage,
   type WhatsAppBusinessLine,
 } from '../../lib/whatsappBusinessLine';
@@ -82,20 +83,20 @@ export function WhatsAppBusinessLineBadge({
   if (!line.test && line.phoneNumberId === COMPANY_WHATSAPP_LINE.phoneNumberId) return null;
 
   const outgoing = direction === 'out';
-  const employeeName = line.employeeName || '';
   const display = formatWhatsAppLineDisplay(line.display, line.phoneNumberId);
+  const receivedLabel = receivedWhatsAppLineBadgeText(line);
+  const receivedText = receivedLabel ? `Sent to ${receivedLabel}` : '';
   const showWaba = !line.test;
 
   return (
     <span
-      className={`mb-1 inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none ${
+      className={`${outgoing ? 'mb-1' : 'mt-1'} inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none ${
         line.test ? 'bg-amber-100 text-amber-900' : 'bg-white text-base-content/70 shadow-sm'
       }`}
-      title={outgoing ? `Sent from ${display || 'WhatsApp number'}` : `Sent to ${display || 'WhatsApp number'}`}
+      title={outgoing ? `Sent from ${display || 'WhatsApp number'}` : (receivedText ? `${receivedText} WhatsApp Business` : 'WhatsApp Business')}
     >
-      {!outgoing && employeeName ? <span className="truncate">{employeeName}</span> : null}
-      {!outgoing && employeeName ? <span aria-hidden="true">·</span> : null}
-      {display ? <span className="truncate">{display}</span> : null}
+      {!outgoing && receivedText ? <span className="truncate">{receivedText}</span> : null}
+      {outgoing && display ? <span className="truncate">{display}</span> : null}
       {showWaba ? (
         <span className="shrink-0 rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
           WABA

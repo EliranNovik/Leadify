@@ -72,6 +72,10 @@ export function isCompanyWhatsAppBusinessNumber(businessPhoneNumberId: string | 
   return !id || id === COMPANY_WHATSAPP_LINE.phoneNumberId;
 }
 
+/** PostgREST OR filter for company-line rows, including messages saved before per-number tagging. */
+export const COMPANY_WHATSAPP_MESSAGE_OR_FILTER =
+  `business_phone_number_id.is.null,business_phone_number_id.eq.${COMPANY_WHATSAPP_LINE.phoneNumberId}`;
+
 /** Latest customer reply on the company line. Replies to another number do not open its 24-hour window. */
 export function latestIncomingOnCompanyLine<T extends {
   direction?: string | null;
@@ -122,4 +126,59 @@ export function whatsAppLineForMessage(
     display: id,
     test: false,
   };
+}
+
+/** A connected employee WhatsApp Business number, not the company line or a test line. */
+export function isWabaWhatsAppLine(line: WhatsAppBusinessLine | null | undefined): boolean {
+  if (!line || line.test) return false;
+  const id = String(line.phoneNumberId || '').trim();
+  return Boolean(id) && id !== COMPANY_WHATSAPP_LINE.phoneNumberId;
+}
+
+export function threadWhatsAppWabaId(
+  messages: Array<{ business_phone_number_id?: string | null }>,
+): string | null {
+  for (const message of messages || []) {
+    const id = String(message.business_phone_number_id || '').trim();
+    if (id && !isCompanyWhatsAppBusinessNumber(id)) return id;
+  }
+  return null;
+}
+
+export function resolveWhatsAppLineIdForMessage(
+  message: {
+    business_phone_number_id?: string | null;
+    sender_name?: string | null;
+    employee?: string | null;
+  },
+  fallbackLineId?: string | null,
+): string | null {
+  const id = String(message.business_phone_number_id || '').trim();
+  if (id) return id;
+  if (
+    fallbackLineId
+    && (isGenericWhatsAppBusinessSender(message.sender_name) || isGenericWhatsAppBusinessSender(message.employee))
+  ) {
+    return String(fallbackLineId).trim() || null;
+  }
+  return null;
+}
+
+/** Received-bubble label: employee name only, never the WABA phone number. */
+export function receivedWhatsAppLineBadgeText(
+  line: WhatsAppBusinessLine | null | undefined,
+  employees?: Array<{ id?: unknown; display_name?: string | null }>,
+): string {
+  return whatsAppLineEmployeeName(line, employees);
+}
+
+export function whatsAppLineEmployeeName(
+  line: WhatsAppBusinessLine | null | undefined,
+  employees?: Array<{ id?: unknown; display_name?: string | null }>,
+): string {
+  const fromLine = String(line?.employeeName || '').trim();
+  if (fromLine) return fromLine;
+  if (line?.employeeId == null || !employees?.length) return '';
+  const match = employees.find((employee) => Number(employee.id) === Number(line.employeeId));
+  return String(match?.display_name || '').trim();
 }

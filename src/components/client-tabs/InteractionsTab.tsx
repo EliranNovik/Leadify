@@ -146,11 +146,14 @@ import {
 } from '../../lib/handlerEmailFlag';
 import { fetchWhatsAppTemplates, type WhatsAppTemplate } from '../../lib/whatsappTemplates';
 import {
-  COMPANY_WHATSAPP_LINE,
-  mergeWhatsAppBusinessLines,
+  isGenericWhatsAppBusinessSender,
+  isWabaWhatsAppLine,
+  resolveWhatsAppLineIdForMessage,
+  threadWhatsAppWabaId,
+  whatsAppLineEmployeeName,
   whatsAppLineForMessage,
-  type WhatsAppBusinessLine,
 } from '../../lib/whatsappBusinessLine';
+import { useWhatsAppBusinessLines } from '../whatsapp/WhatsAppBusinessLineBadge';
 import { preserveWhatsAppLineBreaks } from '../../lib/whatsappOutgoingMessageStyle';
 import { interactionsDevLog, interactionsDevWarn } from '../../lib/interactions/devLog';
 import {
@@ -3213,36 +3216,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   
   // WhatsApp templates state
   const [whatsAppTemplates, setWhatsAppTemplates] = useState<WhatsAppTemplate[]>([]);
-  const [whatsAppLines, setWhatsAppLines] = useState<WhatsAppBusinessLine[]>(() => mergeWhatsAppBusinessLines([]));
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const { data } = await supabase
-        .from('whatsapp_coexistence_numbers')
-        .select('phone_number_id, display_phone_number, status, employee_id');
-      if (cancelled || !data) return;
-      const employeeIds = [...new Set(data.map((row) => Number(row.employee_id)).filter((id) => Number.isFinite(id)))];
-      const names = new Map<number, string>();
-      if (employeeIds.length) {
-        const { data: employees } = await supabase
-          .from('tenants_employee')
-          .select('id, display_name')
-          .in('id', employeeIds);
-        for (const employee of employees || []) {
-          if (employee.display_name) names.set(Number(employee.id), employee.display_name);
-        }
-      }
-      if (cancelled) return;
-      setWhatsAppLines(mergeWhatsAppBusinessLines(data.map((row) => ({
-        ...row,
-        employee_name: names.get(Number(row.employee_id)) || null,
-      }))));
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const whatsAppLines = useWhatsAppBusinessLines();
   
   // Emoji picker state
   const [isEmojiPickerOpen, setIsEmojiPickerOpen] = useState(false);
@@ -3502,6 +3476,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   }, [interactionsLoading, sortedInteractions.length]);
 
   const hasMoreInteractions = sortedInteractions.length > visibleInteractionsCount;
+  const threadWabaId = useMemo(
+    () => threadWhatsAppWabaId(sortedInteractions.filter((row) => row.kind === 'whatsapp')),
+    [sortedInteractions],
+  );
 
   useEffect(() => {
     const el = loadMoreSentinelRef.current;
@@ -10576,18 +10554,20 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               }
               
               const whatsAppLine = row.kind === 'whatsapp'
-                ? whatsAppLineForMessage((row as any).business_phone_number_id, whatsAppLines)
+                ? whatsAppLineForMessage(
+                  resolveWhatsAppLineIdForMessage(row as any, threadWabaId),
+                  whatsAppLines,
+                )
                 : null;
-              const genericWhatsAppSender = String(row.employee || '').trim().toLowerCase() === 'whatsapp business';
-              const displayEmployee = whatsAppLine?.employeeName && genericWhatsAppSender
-                ? whatsAppLine.employeeName
+              const lineEmployeeName = whatsAppLineEmployeeName(whatsAppLine, allEmployees);
+              const genericWhatsAppSender = isGenericWhatsAppBusinessSender(row.employee);
+              const displayEmployee = genericWhatsAppSender && lineEmployeeName
+                ? lineEmployeeName
                 : (row.employee || 'Unknown');
               const showWabaBadge = Boolean(
                 row.kind === 'whatsapp'
                 && row.direction === 'out'
-                && whatsAppLine?.employeeName
-                && !whatsAppLine.test
-                && whatsAppLine.phoneNumberId !== COMPANY_WHATSAPP_LINE.phoneNumberId,
+                && isWabaWhatsAppLine(whatsAppLine),
               );
 
               // Get employee photo if available
@@ -10887,13 +10867,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                                       </div>
                                     ) : null;
                                   } else if (row.kind === 'whatsapp') {
-                                    const line = whatsAppLineForMessage((row as any).business_phone_number_id, whatsAppLines);
-                                    const employeeRecipientName = line.employeeName || 'Team';
-                                    const showIncomingWaba = Boolean(
-                                      line.employeeName
-                                      && !line.test
-                                      && line.phoneNumberId !== COMPANY_WHATSAPP_LINE.phoneNumberId,
+                                    const line = whatsAppLineForMessage(
+                                      resolveWhatsAppLineIdForMessage(row as any, threadWabaId),
+                                      whatsAppLines,
                                     );
+                                    const employeeRecipientName = whatsAppLineEmployeeName(line, allEmployees) || 'Team';
+                                    const showIncomingWaba = isWabaWhatsAppLine(line);
                                     return (
                                       <div className="text-sm sm:text-xs text-gray-500 flex items-center gap-1">
                                         <span>To:</span>
@@ -10935,7 +10914,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                             >
                               {/* Show status badge for WhatsApp and Call interactions */}
                               {row.kind === 'whatsapp' && !row.editable && (() => {
-                                const line = whatsAppLineForMessage((row as any).business_phone_number_id, whatsAppLines);
+                                const line = whatsAppLineForMessage(
+                                  resolveWhatsAppLineIdForMessage(row as any, threadWabaId),
+                                  whatsAppLines,
+                                );
                                 if (!line.test) return null;
                                 return (
                                   <span

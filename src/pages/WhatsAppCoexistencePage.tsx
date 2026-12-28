@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowPathIcon, ChevronDownIcon, ExclamationTriangleIcon, MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline';
 import { UserIcon } from '@heroicons/react/24/solid';
@@ -14,7 +14,14 @@ import DocumentViewerModal, { type DocumentViewerItem } from '../components/Docu
 import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
 import WhatsAppThemeToggle from '../components/WhatsAppThemeToggle';
 import { useWhatsAppBusinessLines } from '../components/whatsapp/WhatsAppBusinessLineBadge';
-import { COMPANY_WHATSAPP_LINE } from '../lib/whatsappBusinessLine';
+import {
+  COMPANY_WHATSAPP_LINE,
+  isGenericWhatsAppBusinessSender,
+  isWabaWhatsAppLine,
+  resolveWhatsAppLineIdForMessage,
+  whatsAppLineEmployeeName,
+  whatsAppLineForMessage,
+} from '../lib/whatsappBusinessLine';
 import { buildContactBridgeRoute } from '../lib/contactBridgeApi';
 import { useWhatsAppTheme } from '../lib/whatsappTheme';
 import {
@@ -35,6 +42,16 @@ import {
 } from '../lib/whatsappOutgoingMessageStyle';
 import { fetchStageNames } from '../lib/stageUtils';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
+import {
+  historySyncKind,
+  metaSignupReadyToSave,
+  readSignupPayload,
+  syncModalStartedAt,
+  syncModalTimedOut,
+  WHATSAPP_SYNC_MODAL_DISMISS_KEY,
+  WHATSAPP_SYNC_MODAL_MAX_MS,
+  type SignupInfo,
+} from '../lib/whatsappCoexistenceSignup';
 
 type ConnectedNumber = {
   id: number;
@@ -44,6 +61,7 @@ type ConnectedNumber = {
   status: string;
   history_sync_status: string | null;
   connected_at?: string | null;
+  auto_create_leads?: boolean | null;
 };
 
 type ChatRow = {
@@ -100,24 +118,6 @@ type ConnectedContact = {
   path: string;
 };
 
-type SignupInfo = {
-  phone_number_id?: string;
-  waba_id?: string;
-  business_id?: string;
-  cancelled?: boolean;
-};
-
-function facebookOrigin(origin: string) {
-  return origin.endsWith('facebook.com') || origin.endsWith('facebook.net');
-}
-
-function historySyncKind(status: string | null | undefined): 'done' | 'failed' | 'syncing' {
-  const value = String(status || '').trim().toLowerCase();
-  if (!value || value === 'test number') return 'done';
-  if (value === 'complete' || value === 'empty') return 'done';
-  if (value === 'declined' || value === 'error') return 'failed';
-  return 'syncing';
-}
 
 function connectedRecently(value: string | null | undefined, windowMs: number): boolean {
   const time = Date.parse(String(value || ''));
@@ -158,29 +158,32 @@ function WhatsAppSyncModal({
   progressLabel,
   error,
   onTryAgain,
+  onClose,
 }: {
   open: boolean;
   mode: 'working' | 'error' | 'done';
   progressLabel: string | null;
   error: string;
   onTryAgain: () => void;
+  onClose: () => void;
 }) {
   useEffect(() => {
     if (!open) return undefined;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    const blockEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && mode !== 'error') {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        onClose();
       }
     };
-    window.addEventListener('keydown', blockEscape, true);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.body.style.overflow = previousOverflow;
-      window.removeEventListener('keydown', blockEscape, true);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [mode, open]);
+  }, [onClose, open]);
 
   if (!open || typeof document === 'undefined') return null;
 
@@ -191,7 +194,15 @@ function WhatsAppSyncModal({
       aria-modal="true"
       aria-labelledby="whatsapp-sync-modal-title"
     >
-      <div className="w-full max-w-md rounded-3xl border border-white/70 bg-white px-7 py-8 text-center shadow-[0_24px_60px_-28px_rgba(15,23,42,0.55)]">
+      <div className="relative w-full max-w-md rounded-3xl border border-white/70 bg-white px-7 py-8 text-center shadow-[0_24px_60px_-28px_rgba(15,23,42,0.55)]">
+        <button
+          type="button"
+          className="btn btn-ghost btn-circle btn-sm absolute right-3 top-3 text-slate-500"
+          aria-label="Close sync modal"
+          onClick={onClose}
+        >
+          ✕
+        </button>
         {mode === 'error' ? (
           <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-rose-50 text-rose-600">
             <ExclamationTriangleIcon className="h-8 w-8" />
@@ -209,37 +220,30 @@ function WhatsAppSyncModal({
             ? error
             : mode === 'done'
               ? 'The latest chats are now on this page.'
-              : 'Please wait until the sync is done. Keep the WhatsApp Business app open.'}
+              : 'Please wait until the sync is done. Keep the WhatsApp Business app open. You can close this window if history sharing was skipped.'}
         </p>
         {mode === 'working' && progressLabel ? (
           <p className="mt-3 text-xs font-medium uppercase tracking-[0.16em] text-[#128C7E]">{progressLabel}</p>
         ) : null}
-        {mode === 'error' ? (
-          <button type="button" className="btn mt-6 w-full border-0 bg-[#25D366] text-white hover:bg-[#1ebe5d]" onClick={onTryAgain}>
-            Try again
+        {mode === 'working' ? (
+          <button type="button" className="btn btn-ghost mt-6 w-full" onClick={onClose}>
+            Close
           </button>
+        ) : null}
+        {mode === 'error' ? (
+          <div className="mt-6 flex flex-col gap-2">
+            <button type="button" className="btn w-full border-0 bg-[#25D366] text-white hover:bg-[#1ebe5d]" onClick={onTryAgain}>
+              Try again
+            </button>
+            <button type="button" className="btn btn-ghost w-full" onClick={onClose}>
+              Close
+            </button>
+          </div>
         ) : null}
       </div>
     </div>,
     document.body,
   );
-}
-
-function readSignupPayload(event: MessageEvent, signup: SignupInfo) {
-  if (!facebookOrigin(String(event.origin || ''))) return;
-  let payload: any = event.data;
-  if (typeof payload === 'string') {
-    try { payload = JSON.parse(payload); } catch { return; }
-  }
-  if (payload?.type !== 'WA_EMBEDDED_SIGNUP') return;
-  if (payload.event === 'CANCEL') signup.cancelled = true;
-  const data = payload.data || payload;
-  if (data.phone_number_id) signup.phone_number_id = String(data.phone_number_id);
-  if (data.waba_id) signup.waba_id = String(data.waba_id);
-  if (!signup.waba_id && Array.isArray(data.waba_ids) && data.waba_ids[0]) {
-    signup.waba_id = String(data.waba_ids[0]);
-  }
-  if (data.business_id) signup.business_id = String(data.business_id);
 }
 
 const META_APP_ID = import.meta.env.VITE_META_APP_ID || '';
@@ -538,27 +542,38 @@ function openFacebookRedirect(appId: string, configId: string) {
   window.location.assign(url.toString());
 }
 
+let facebookSdkLoad: Promise<void> | null = null;
+
 function loadFacebookSdk(appId: string) {
   if (window.FB) {
     window.FB.init({ appId, cookie: true, xfbml: false, version: 'v21.0' });
     return Promise.resolve();
   }
-  return new Promise<void>((resolve, reject) => {
-    window.fbAsyncInit = () => {
-      window.FB.init({ appId, cookie: true, xfbml: false, version: 'v21.0' });
-      resolve();
-    };
-    const script = document.createElement('script');
-    script.src = 'https://connect.facebook.net/en_US/sdk.js';
-    script.async = true;
-    script.onerror = () => reject(new Error('Facebook SDK failed to load'));
-    document.body.appendChild(script);
-  });
+  if (!facebookSdkLoad) {
+    facebookSdkLoad = new Promise<void>((resolve, reject) => {
+      window.fbAsyncInit = () => {
+        window.FB.init({ appId, cookie: true, xfbml: false, version: 'v21.0' });
+        resolve();
+      };
+      const existing = document.querySelector<HTMLScriptElement>('script[data-facebook-sdk="true"]');
+      if (existing) return;
+      const script = document.createElement('script');
+      script.src = 'https://connect.facebook.net/en_US/sdk.js';
+      script.async = true;
+      script.dataset.facebookSdk = 'true';
+      script.onerror = () => {
+        facebookSdkLoad = null;
+        reject(new Error('Facebook SDK failed to load'));
+      };
+      document.body.appendChild(script);
+    });
+  }
+  return facebookSdkLoad;
 }
 
 const WhatsAppCoexistencePage: React.FC = () => {
   const whatsAppTheme = useWhatsAppTheme();
-  const { isLoading: authLoading, sessionCheckComplete } = useAuthContext();
+  const { isLoading: authLoading, sessionCheckComplete, userFullName } = useAuthContext();
   const whatsAppLines = useWhatsAppBusinessLines();
   const [contactQuery, setContactQuery] = useState('');
   const [numbers, setNumbers] = useState<ConnectedNumber[]>([]);
@@ -572,11 +587,17 @@ const WhatsAppCoexistencePage: React.FC = () => {
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+  const chatMessagesRef = useRef<HTMLDivElement>(null);
+  const stickChatToBottomRef = useRef(true);
   const [numbersOpen, setNumbersOpen] = useState(false);
   const numbersButtonRef = useRef<HTMLButtonElement>(null);
   const [numbersMenuStyle, setNumbersMenuStyle] = useState<React.CSSProperties>({});
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
+  const [autoCreateSaving, setAutoCreateSaving] = useState(false);
+  const [awaitingMeta, setAwaitingMeta] = useState(false);
+  const [sdkReady, setSdkReady] = useState(() => typeof window !== 'undefined' && Boolean(window.FB));
+  const [sdkFailed, setSdkFailed] = useState(false);
   const [pendingFinish, setPendingFinish] = useState(false);
   const [notice, setNotice] = useState('');
   const [syncModal, setSyncModal] = useState<'hidden' | 'working' | 'error' | 'done'>('hidden');
@@ -584,6 +605,13 @@ const WhatsAppCoexistencePage: React.FC = () => {
   const [syncProgress, setSyncProgress] = useState<string | null>(null);
   const syncWatchStartedAt = useRef<number | null>(null);
   const syncTimedOut = useRef(false);
+  const syncDismissed = useRef((() => {
+    try {
+      return sessionStorage.getItem(WHATSAPP_SYNC_MODAL_DISMISS_KEY) === '1';
+    } catch {
+      return false;
+    }
+  })());
   const [mediaViewer, setMediaViewer] = useState<{ docs: DocumentViewerItem[]; index: number } | null>(null);
 
   const numbersRef = useRef<string[]>([]);
@@ -718,7 +746,20 @@ const WhatsAppCoexistencePage: React.FC = () => {
 
   useEffect(() => {
     if (!META_APP_ID || isSafariBrowser()) return;
-    void loadFacebookSdk(META_APP_ID).catch(() => undefined);
+    let cancelled = false;
+    void loadFacebookSdk(META_APP_ID)
+      .then(() => {
+        if (!cancelled) {
+          setSdkReady(true);
+          setSdkFailed(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSdkFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const threads = useMemo(() => {
@@ -794,19 +835,57 @@ const WhatsAppCoexistencePage: React.FC = () => {
 
   const selected = lineThreads.find((thread) => thread.key === selectedKey) || lineThreads[0] || null;
   const selectedNumber = numbers.find((item) => item.phone_number_id === selectedLineId) || numbers[0] || null;
+  const selectedLatestId = selected?.latest?.id ?? null;
+  const selectedMessageCount = selected?.messages.length ?? 0;
+
+  const scrollChatToBottom = useCallback(() => {
+    const el = chatMessagesRef.current;
+    if (!el) return;
+    const apply = () => {
+      el.scrollTop = el.scrollHeight;
+    };
+    apply();
+    requestAnimationFrame(apply);
+  }, []);
+
+  const handleChatMessagesScroll = useCallback(() => {
+    const el = chatMessagesRef.current;
+    if (!el) return;
+    stickChatToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  }, []);
+
+  useLayoutEffect(() => {
+    stickChatToBottomRef.current = true;
+    scrollChatToBottom();
+  }, [selected?.key, scrollChatToBottom]);
+
+  useLayoutEffect(() => {
+    if (!stickChatToBottomRef.current) return;
+    scrollChatToBottom();
+  }, [selectedLatestId, selectedMessageCount, scrollChatToBottom]);
 
   useEffect(() => {
     setNumbersOpen(false);
   }, [selected?.key, selectedLineId]);
   const returnHandled = useRef(false);
   const pendingAutoFinishStarted = useRef(false);
+  const returnedFromMeta = useRef(false);
+  const metaFlowActive = useRef(false);
 
   const finishConnectSaved = useCallback(async (opts?: { quiet?: boolean }) => {
+    setAwaitingMeta(false);
+    metaFlowActive.current = false;
     setConnecting(true);
     setSyncModal('working');
     setSyncError('');
     syncWatchStartedAt.current = Date.now();
     syncTimedOut.current = false;
+    syncDismissed.current = false;
+    try {
+      sessionStorage.removeItem(WHATSAPP_SYNC_MODAL_DISMISS_KEY);
+    } catch {
+      /* ignore */
+    }
     try {
       const headers = await authHeader();
       const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/finish'), {
@@ -856,11 +935,19 @@ const WhatsAppCoexistencePage: React.FC = () => {
   }, [finishConnectSaved]);
 
   const finishConnect = useCallback(async (code: string, signup: SignupInfo, redirectUri = '') => {
+    setAwaitingMeta(false);
+    metaFlowActive.current = false;
     setConnecting(true);
     setSyncModal('working');
     setSyncError('');
     syncWatchStartedAt.current = Date.now();
     syncTimedOut.current = false;
+    syncDismissed.current = false;
+    try {
+      sessionStorage.removeItem(WHATSAPP_SYNC_MODAL_DISMISS_KEY);
+    } catch {
+      /* ignore */
+    }
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 120000);
     try {
@@ -929,6 +1016,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
     const code = params.get('code');
     const facebookError = params.get('error_description') || params.get('error');
     if (code) {
+      returnedFromMeta.current = true;
       try { sessionStorage.setItem('wa_oauth_code', code); } catch { /* ignore */ }
     }
     if (facebookError) {
@@ -946,6 +1034,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
     try { code = sessionStorage.getItem('wa_oauth_code') || ''; } catch { code = ''; }
     if (!code) return;
     returnHandled.current = true;
+    returnedFromMeta.current = true;
     let saved: SignupInfo = {};
     try {
       saved = JSON.parse(sessionStorage.getItem('wa_signup_info') || '{}') as SignupInfo;
@@ -960,25 +1049,31 @@ const WhatsAppCoexistencePage: React.FC = () => {
       pendingAutoFinishStarted.current = false;
       return;
     }
-    if (connecting || pendingAutoFinishStarted.current) return;
+    if (connecting || awaitingMeta || pendingAutoFinishStarted.current) return;
+    if (!returnedFromMeta.current) return;
     pendingAutoFinishStarted.current = true;
     void finishPendingAutomatically();
-  }, [connecting, finishPendingAutomatically, pendingFinish]);
+  }, [awaitingMeta, connecting, finishPendingAutomatically, pendingFinish]);
 
   useEffect(() => {
     const watching = syncModal === 'working'
       || connecting
-      || pendingFinish
+      || (pendingFinish && returnedFromMeta.current)
       || numbers.some((item) => historySyncKind(item.history_sync_status) === 'syncing');
     if (!watching) return undefined;
     const timer = window.setInterval(() => {
       void load({ silent: true });
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [connecting, load, numbers, pendingFinish, syncModal]);
+  }, [awaitingMeta, connecting, load, numbers, pendingFinish, syncModal]);
+
+
 
   useEffect(() => {
-    if (connecting || pendingFinish) {
+    if (awaitingMeta) return;
+    if (syncDismissed.current && syncModal !== 'working') return;
+    if (connecting || (pendingFinish && returnedFromMeta.current && syncModal === 'working')) {
+      if (syncDismissed.current) return;
       if (syncModal !== 'error') setSyncModal('working');
       setSyncProgress(pendingFinish ? 'Saving the number' : 'Connecting');
       if (!syncWatchStartedAt.current) syncWatchStartedAt.current = Date.now();
@@ -986,22 +1081,33 @@ const WhatsAppCoexistencePage: React.FC = () => {
     }
 
     const failed = numbers.find((item) => historySyncKind(item.history_sync_status) === 'failed');
-    if (failed && syncModal !== 'error' && syncModal !== 'done' && (syncModal === 'working' || connectedRecently(failed.connected_at, 24 * 60 * 60 * 1000))) {
+    if (
+      failed
+      && !syncDismissed.current
+      && syncModal !== 'error'
+      && syncModal !== 'done'
+      && (syncModal === 'working' || connectedRecently(failed.connected_at, 24 * 60 * 60 * 1000))
+    ) {
       setSyncError(historySyncFailureReason(failed.history_sync_status));
       setSyncModal('error');
       return;
     }
 
     const syncing = numbers.find((item) => historySyncKind(item.history_sync_status) === 'syncing');
-    if (syncing && !syncTimedOut.current && (syncModal === 'working' || connectedRecently(syncing.connected_at, 30 * 60 * 1000))) {
+    if (
+      syncing
+      && !syncTimedOut.current
+      && !syncDismissed.current
+      && (syncModal === 'working' || connectedRecently(syncing.connected_at, 30 * 60 * 1000))
+    ) {
       const status = String(syncing.history_sync_status || 'syncing');
       setSyncProgress(status.toLowerCase().startsWith('syncing') ? status.replace(/^syncing/i, 'Syncing') : 'Syncing chats');
       if (syncModal !== 'error') setSyncModal('working');
-      if (!syncWatchStartedAt.current) syncWatchStartedAt.current = Date.now();
-      const elapsed = Date.now() - (syncWatchStartedAt.current || Date.now());
-      if (elapsed > 8 * 60 * 1000) {
+      const startedAt = syncModalStartedAt(syncing.connected_at, syncWatchStartedAt.current);
+      syncWatchStartedAt.current = startedAt;
+      if (syncModalTimedOut(startedAt)) {
         syncTimedOut.current = true;
-        if (rows.length > 0) {
+        if (rows.length > 0 || numbers.length > 0) {
           setSyncModal('done');
         } else {
           setSyncError('The chat sync is taking too long and no chats have arrived yet.');
@@ -1014,7 +1120,26 @@ const WhatsAppCoexistencePage: React.FC = () => {
     if (syncModal === 'working' && numbers.length > 0) {
       setSyncModal('done');
     }
-  }, [connecting, numbers, pendingFinish, rows.length, syncModal]);
+  }, [awaitingMeta, connecting, numbers, pendingFinish, rows.length, syncModal]);
+
+  useEffect(() => {
+    if (syncModal !== 'working' || syncDismissed.current) return undefined;
+    const syncing = numbers.find((item) => historySyncKind(item.history_sync_status) === 'syncing');
+    const startedAt = syncModalStartedAt(syncing?.connected_at, syncWatchStartedAt.current);
+    syncWatchStartedAt.current = startedAt;
+    const remaining = Math.max(0, WHATSAPP_SYNC_MODAL_MAX_MS - (Date.now() - startedAt));
+    const timer = window.setTimeout(() => {
+      if (syncDismissed.current) return;
+      syncTimedOut.current = true;
+      if (rows.length > 0 || numbers.length > 0) {
+        setSyncModal('done');
+      } else {
+        setSyncError('The chat sync is taking too long. You can close this window and keep using the connected number.');
+        setSyncModal('error');
+      }
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [numbers, rows.length, syncModal]);
 
   useEffect(() => {
     if (syncModal !== 'done') return undefined;
@@ -1022,66 +1147,123 @@ const WhatsAppCoexistencePage: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [syncModal]);
 
+  const setAutoCreateLeads = async (enabled: boolean) => {
+    if (!selectedNumber?.phone_number_id || autoCreateSaving) return;
+    const phoneNumberId = selectedNumber.phone_number_id;
+    setAutoCreateSaving(true);
+    setNumbers((prev) => prev.map((item) => (
+      item.phone_number_id === phoneNumberId ? { ...item, auto_create_leads: enabled } : item
+    )));
+    try {
+      const headers = await authHeader();
+      const response = await fetch(buildApiUrl('/api/whatsapp/coexistence/auto-create-leads'), {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone_number_id: phoneNumberId, enabled }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(body.error || 'Could not save the auto-create lead setting.');
+      }
+      if (enabled) {
+        toast.success('Auto-create is on. Chats with no CRM lead will get a lead.');
+        void load({ silent: true });
+      } else {
+        toast.success('Auto-create is off for this number.');
+      }
+    } catch (err: any) {
+      setNumbers((prev) => prev.map((item) => (
+        item.phone_number_id === phoneNumberId ? { ...item, auto_create_leads: !enabled } : item
+      )));
+      toast.error(err?.message || 'Could not save the auto-create lead setting.');
+    } finally {
+      setAutoCreateSaving(false);
+    }
+  };
+
   const connect = () => {
     if (!META_APP_ID || !META_CONFIG_ID) {
       toast.error('Set VITE_META_APP_ID and VITE_META_WHATSAPP_CONFIG_ID, then reload.');
       return;
     }
-    if (window.location.protocol !== 'https:' || isSafariBrowser() || !window.FB) {
+    if (metaFlowActive.current || connecting || awaitingMeta) return;
+
+    const safari = isSafariBrowser();
+    if (safari || (sdkFailed && !window.FB)) {
       openFacebookRedirect(META_APP_ID, META_CONFIG_ID);
       return;
     }
-    setConnecting(true);
-    setSyncModal('working');
+    if (!window.FB) {
+      toast('Meta is still loading. Click Connect again in a moment.');
+      void loadFacebookSdk(META_APP_ID)
+        .then(() => {
+          setSdkReady(true);
+          setSdkFailed(false);
+        })
+        .catch(() => setSdkFailed(true));
+      return;
+    }
+
+    metaFlowActive.current = true;
+    setAwaitingMeta(true);
+    setConnecting(false);
+    setSyncModal('hidden');
     setSyncError('');
-    setSyncProgress('Waiting for Meta');
-    syncWatchStartedAt.current = Date.now();
-    syncTimedOut.current = false;
+    setNotice('');
     const signup: SignupInfo = {};
     const onMessage = (event: MessageEvent) => {
       readSignupPayload(event, signup);
     };
     window.addEventListener('message', onMessage);
-    const timeout = window.setTimeout(() => {
+
+    const stopWaitingForMeta = (message?: string) => {
       window.removeEventListener('message', onMessage);
+      metaFlowActive.current = false;
+      setAwaitingMeta(false);
       setConnecting(false);
-      const message = 'The WhatsApp connection window did not return a code. Click Connect and finish the Meta window again.';
-      toast.error(message);
-      setSyncError(message);
-      setSyncModal('error');
-    }, 180000);
+      if (message) toast.error(message);
+    };
+
+    let settled = false;
+    const timeout = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      stopWaitingForMeta('The WhatsApp connection window did not finish. Click Connect and complete the Meta form.');
+    }, 15 * 60 * 1000);
+
     window.FB.login((response: any) => {
       window.clearTimeout(timeout);
-      const code = response?.authResponse?.code;
+      if (settled) return;
+      const code = String(response?.authResponse?.code || '');
       void (async () => {
         try {
-          if (!code) {
-            const message = 'The WhatsApp connection window was closed.';
-            toast.error(message);
-            setSyncError(message);
-            setSyncModal('error');
-            setConnecting(false);
-            return;
-          }
-          for (let attempt = 0; attempt < 80 && !(signup.waba_id && signup.phone_number_id); attempt += 1) {
+          const waitUntil = Date.now() + (code ? 60000 : 3000);
+          while (Date.now() < waitUntil) {
+            if (signup.cancelled && !signup.finished) break;
+            if (code && metaSignupReadyToSave(code, signup)) break;
+            if (!code && (signup.finished || signup.cancelled)) break;
             await new Promise((resolve) => window.setTimeout(resolve, 250));
           }
+          if (settled) return;
+          settled = true;
           try {
             sessionStorage.setItem('wa_signup_info', JSON.stringify(signup));
           } catch {
             /* ignore */
           }
           if (signup.cancelled && !signup.waba_id && !signup.phone_number_id) {
-            const message = 'The WhatsApp connection was cancelled.';
-            toast.error(message);
-            setSyncError(message);
-            setSyncModal('error');
-            setConnecting(false);
+            stopWaitingForMeta('The WhatsApp connection was cancelled.');
             return;
           }
-          await finishConnect(code, signup);
-        } finally {
+          if (!code) {
+            stopWaitingForMeta('The WhatsApp connection window was closed.');
+            return;
+          }
           window.removeEventListener('message', onMessage);
+          await finishConnect(code, signup);
+        } catch (err: any) {
+          if (!settled) settled = true;
+          stopWaitingForMeta(err?.message || 'Could not finish the Meta connection.');
         }
       })();
     }, {
@@ -1095,12 +1277,29 @@ const WhatsAppCoexistencePage: React.FC = () => {
     });
   };
 
+  const closeSyncModal = useCallback(() => {
+    syncDismissed.current = true;
+    syncTimedOut.current = true;
+    setSyncModal('hidden');
+    try {
+      sessionStorage.setItem(WHATSAPP_SYNC_MODAL_DISMISS_KEY, '1');
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const retryWhatsAppSync = () => {
     setSyncError('');
     setSyncProgress(null);
     setSyncModal('working');
     syncWatchStartedAt.current = Date.now();
     syncTimedOut.current = false;
+    syncDismissed.current = false;
+    try {
+      sessionStorage.removeItem(WHATSAPP_SYNC_MODAL_DISMISS_KEY);
+    } catch {
+      /* ignore */
+    }
     pendingAutoFinishStarted.current = false;
     if (pendingFinish) {
       void finishPendingAutomatically();
@@ -1116,6 +1315,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
       progressLabel={syncProgress}
       error={syncError || notice || 'The WhatsApp chat sync did not finish.'}
       onTryAgain={retryWhatsAppSync}
+      onClose={closeSyncModal}
     />
   );
 
@@ -1152,8 +1352,13 @@ const WhatsAppCoexistencePage: React.FC = () => {
               {connecting ? 'Finishing…' : 'Finish connection'}
             </button>
           ) : (
-            <button type="button" className="btn btn-primary mt-6 w-full" onClick={() => void connect()} disabled={connecting}>
-              {connecting ? 'Connecting…' : 'Connect your number'}
+            <button
+              type="button"
+              className="btn btn-primary mt-6 w-full"
+              onClick={() => void connect()}
+              disabled={connecting || awaitingMeta || (!isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed)}
+            >
+              {awaitingMeta ? 'Finish in the Meta window…' : connecting ? 'Connecting…' : (!isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed) ? 'Loading Meta…' : 'Connect your number'}
             </button>
           )}
         </div>
@@ -1233,15 +1438,33 @@ const WhatsAppCoexistencePage: React.FC = () => {
                   <ChevronDownIcon className="h-3.5 w-3.5 flex-shrink-0" />
                 </button>
               )}
+              {selectedNumber && (
+                <label
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-gray-100 px-2 py-1"
+                  title={selectedNumber.auto_create_leads
+                    ? 'Auto-create leads is on for this number'
+                    : 'Auto-create a lead when a chat has no CRM lead'}
+                >
+                  <span className="hidden text-[10px] font-medium text-gray-600 sm:inline">Auto lead</span>
+                  <input
+                    type="checkbox"
+                    className="toggle toggle-success toggle-xs"
+                    checked={Boolean(selectedNumber.auto_create_leads)}
+                    disabled={autoCreateSaving}
+                    aria-label="Auto-create leads for chats with no CRM lead"
+                    onChange={(event) => void setAutoCreateLeads(event.target.checked)}
+                  />
+                </label>
+              )}
               <button
                 type="button"
                 className="btn btn-circle btn-ghost btn-sm"
                 onClick={() => void (pendingFinish ? finishConnectSaved() : connect())}
-                disabled={connecting}
+                disabled={connecting || awaitingMeta || (!pendingFinish && !isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed)}
                 aria-label={pendingFinish ? 'Finish connection' : 'Add a number'}
-                title={pendingFinish ? 'Finish connection' : 'Add a number'}
+                title={pendingFinish ? 'Finish connection' : awaitingMeta ? 'Finish in the Meta window' : 'Add a number'}
               >
-                {connecting ? <span className="loading loading-spinner loading-xs" /> : <PlusIcon className="h-5 w-5" />}
+                {connecting || awaitingMeta ? <span className="loading loading-spinner loading-xs" /> : <PlusIcon className="h-5 w-5" />}
               </button>
             </div>
           </div>
@@ -1408,9 +1631,12 @@ const WhatsAppCoexistencePage: React.FC = () => {
             </div>
           </div>
           <div
-            className="scrollbar-hide min-h-0 flex-1 space-y-6 overflow-x-hidden overflow-y-auto overscroll-contain px-4 pb-4"
+            ref={chatMessagesRef}
+            onScroll={handleChatMessagesScroll}
+            className="scrollbar-hide flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain px-4 pb-4"
             style={{ paddingTop: 52 }}
           >
+            <div className="mt-auto flex flex-col space-y-6">
             {(selected?.messages || []).map((message, index, list) => {
               const mine = message.direction === 'out';
               const previous = list[index - 1];
@@ -1418,10 +1644,18 @@ const WhatsAppCoexistencePage: React.FC = () => {
                 message.sent_at && previous?.sent_at
                 && new Date(message.sent_at).toDateString() !== new Date(previous.sent_at).toDateString()
               );
-              const line = whatsAppLines.find((item) => item.phoneNumberId === message.business_phone_number_id);
+              const lineId = resolveWhatsAppLineIdForMessage(
+                message,
+                selected?.lineId || headerLineId,
+              );
+              const line = whatsAppLineForMessage(lineId, whatsAppLines);
+              const employeeName = whatsAppLineEmployeeName(line)
+                || (!isGenericWhatsAppBusinessSender(message.sender_name) ? String(message.sender_name || '').trim() : '')
+                || String(userFullName || '').trim();
               const speaker = mine
-                ? (line?.employeeName || message.sender_name || 'You')
+                ? (employeeName || 'You')
                 : (selected?.title || message.sender_name || 'Unknown');
+              const showSentWaba = mine && isWabaWhatsAppLine(line);
               const mediaSrc = whatsAppMediaSrc(message);
               const preview = preserveWhatsAppLineBreaks(chatMessagePreview(message));
               const unnamedSpeaker = Boolean(selected && titleIsPhoneNumber(selected.title, selected.detail));
@@ -1443,7 +1677,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
                         size="sm"
                       />
                     )}
-                    <div className={`flex min-w-0 flex-col ${mine ? 'items-end' : 'items-start'}`}>
+                    <div className={`flex min-w-0 max-w-full flex-1 flex-col ${mine ? 'items-end' : 'items-start'}`}>
                       <div
                         className={`${WHATSAPP_CHAT_BUBBLE_WIDTH_CLASS} ${whatsAppChatBubbleAlignClass(mine ? 'out' : 'in')} ${whatsAppBubbleShapeClass(mine ? 'out' : 'in')} ${
                           mine ? WHATSAPP_OUTGOING_BUBBLE_CLASS : WHATSAPP_INCOMING_BUBBLE_CLASS
@@ -1460,6 +1694,9 @@ const WhatsAppCoexistencePage: React.FC = () => {
                               src={mediaSrc}
                               alt={message.caption || 'Photo'}
                               className="max-h-80 w-full rounded-lg object-cover"
+                              onLoad={() => {
+                                if (stickChatToBottomRef.current) scrollChatToBottom();
+                              }}
                             />
                           </button>
                         ) : null}
@@ -1518,8 +1755,13 @@ const WhatsAppCoexistencePage: React.FC = () => {
                     </div>
                     {mine && (
                       <div className="flex shrink-0 flex-col items-center gap-1">
-                        <span className="max-w-[4.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
-                          {speaker}
+                        <span className="inline-flex max-w-[7.5rem] items-center justify-center gap-1 text-center text-[11px] font-medium leading-none text-gray-500">
+                          <span className="truncate">{speaker}</span>
+                          {showSentWaba ? (
+                            <span className="shrink-0 rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
+                              WABA
+                            </span>
+                          ) : null}
                         </span>
                         <WhatsAppAvatar name={speaker} colorSeed={speaker} size="sm" />
                       </div>
@@ -1528,6 +1770,7 @@ const WhatsAppCoexistencePage: React.FC = () => {
                 </React.Fragment>
               );
             })}
+            </div>
           </div>
         </div>
       </div>

@@ -15,7 +15,13 @@ const {
   ensurePartnerReferralExplanation,
 } = require('../lib/whatsappIntakePartnerReferral');
 const { runIntakeCrmActions } = require('../services/whatsappIntakeCrmActions');
-const { ensurePartnerReferralLead } = require('../services/whatsappIntakeLeadService');
+const { ensurePartnerReferralLead, ensureSmallWithoutMeetingLead } = require('../services/whatsappIntakeLeadService');
+const {
+  isSmallWithoutMeetingCategory,
+  shouldHandleWhatsAppSmallWithoutMeeting,
+  remainingWhatsAppSmallWithoutMeetingQuestions,
+  shapeWhatsAppSmallWithoutMeetingReply,
+} = require('../lib/whatsappIntakeSmallWithoutMeeting');
 const { intakeMessageText } = require('../lib/whatsappIntakeMedia');
 const {
   authorizedTestPhones,
@@ -396,6 +402,7 @@ exports.approveSuggestion = async (req, res) => {
     const sendKind = edited && edited !== bundle.suggestion.reply_text ? 'copilot_edit' : 'copilot_approve';
     const partnerTemplateId = Number(bundle.suggestion.structured_output?.partnerReferralTemplateId);
     const sendPartnerTemplate = Number.isFinite(partnerTemplateId) && partnerTemplateId > 0;
+    const smallWithoutMeeting = Boolean(bundle.suggestion.structured_output?.smallWithoutMeeting);
     const textResult = await sendIntakeText({
       conversation: bundle.conversation,
       session: bundle.session,
@@ -404,7 +411,7 @@ exports.approveSuggestion = async (req, res) => {
       reply,
       sendKind,
       config: { ...config, enabled: true },
-      preserveReply: sendPartnerTemplate,
+      preserveReply: sendPartnerTemplate || smallWithoutMeeting,
     });
     if (!textResult.ok && !(sendPartnerTemplate && textResult.duplicate)) {
       return res.status(400).json({ success: false, error: textResult.error, deliveryState: textResult.deliveryState });
@@ -442,6 +449,36 @@ exports.approveSuggestion = async (req, res) => {
       });
       if (!result.ok) {
         return res.status(400).json({ success: false, error: result.error, deliveryState: result.deliveryState });
+      }
+    } else if (smallWithoutMeeting) {
+      const output = bundle.suggestion.structured_output || {};
+      if (output.smallWithoutMeetingHandover && !bundle.session.intake_created_lead_id) {
+        try {
+          const messages = await store.loadConversationMessages(bundle.conversation.canonical_phone);
+          const categories = await store.loadActiveCategories();
+          const categoryId = bundle.session.category_override_id || bundle.session.category_id;
+          const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+          const lead = await ensureSmallWithoutMeetingLead({
+            conversation: bundle.conversation,
+            session: bundle.session,
+            phone: bundle.conversation.canonical_phone,
+            messages,
+            categoryName,
+            persist: true,
+          });
+          if (lead?.leadId && lead.skipped !== 'existing_case') {
+            bundle.session.intake_created_lead_id = lead.leadId;
+          }
+        } catch (error) {
+          console.warn('WhatsApp intake could not create the Small without meeting lead:', error.message || error);
+        }
+      }
+      if (output.smallWithoutMeetingHandover) {
+        await store.updateSession(bundle.session.id, {
+          lifecycle: 'ready_for_review',
+          requires_human: true,
+          handover_reason: 'small_without_meeting',
+        });
       }
     } else {
       const output = bundle.suggestion.structured_output || {};
@@ -522,13 +559,19 @@ exports.playground = async (req, res) => {
     const messages = await require('../services/whatsappIntakeMediaService').prepareIntakeMediaMessages(incoming, { model: config.model });
     const raw = await callIntakeModel({ config, categories, categoryConfig, messages, session });
     const questionState = intakeQuestionState(messages, session);
+    const sessionSmallWithoutMeeting = isSmallWithoutMeetingCategory(
+      categories,
+      session.category_override_id || session.category_id,
+    );
     const validated = validateStructuredOutput(raw, {
       activeCategoryIds: categories.map((row) => row.id),
       conversationMessageIds: messages.map((row) => row.id).filter(Boolean),
       alreadyIntroduced: conversationAlreadyIntroduced(messages),
       alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
       phase: questionState.phase,
-      remainingQuestions: questionState.remainingQuestions,
+      remainingQuestions: sessionSmallWithoutMeeting
+        ? remainingWhatsAppSmallWithoutMeetingQuestions(questionState.questionsAsked)
+        : questionState.remainingQuestions,
       language: questionState.language,
     });
     if (!validated.ok) {
@@ -581,6 +624,12 @@ exports.playground = async (req, res) => {
       replies = [reply];
     } else {
       const partnerReferral = shouldSendPartnerReferral(referralDecision);
+      const smallWithoutMeeting = !partnerReferral && shouldHandleWhatsAppSmallWithoutMeeting({
+        categories,
+        categoryId,
+        classificationStatus: nextSession.classification_status,
+        confidence: output.classification.confidence,
+      });
       if (partnerReferral) {
         reply = ensurePartnerReferralExplanation(reply, nextSession.language || output.intake.language);
         const templates = await loadActiveTemplates(partnerReferral.templateIds);
@@ -590,6 +639,34 @@ exports.playground = async (req, res) => {
         if (templateText) nextSession.partner_referral_sent_at = new Date().toISOString();
         if (shouldCreatePartnerReferralLead({ ...referralDecision, channel: 'whatsapp' })) {
           const lead = await ensurePartnerReferralLead({
+            conversation: { id: 'playground' },
+            session: nextSession,
+            phone: 'playground',
+            messages,
+            categoryName: (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null,
+            persist: false,
+          });
+          if (lead?.leadId) nextSession.intake_created_lead_id = lead.leadId;
+        }
+      } else if (smallWithoutMeeting) {
+        const shaped = shapeWhatsAppSmallWithoutMeetingReply({
+          reply,
+          language: nextSession.language || output.intake.language,
+          alreadyIntroduced: conversationAlreadyIntroduced(messages),
+          questionsAsked: questionState.questionsAsked,
+          clientName: nextSession.client_name || output.intake.clientName,
+          phase: questionState.phase,
+        });
+        reply = shaped.reply;
+        replies = [reply];
+        output.reply = reply;
+        output.smallWithoutMeeting = true;
+        output.smallWithoutMeetingHandover = shaped.handover;
+        output.meeting = { requested: false, confirmed: false };
+        if (shaped.handover) {
+          output.intakeStatus = 'ready_for_review';
+          nextSession.lifecycle = 'ready_for_review';
+          const lead = await ensureSmallWithoutMeetingLead({
             conversation: { id: 'playground' },
             session: nextSession,
             phone: 'playground',

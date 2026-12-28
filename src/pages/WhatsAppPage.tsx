@@ -12,7 +12,7 @@ import { normalizeMessageUrlsForLinkify } from '../lib/normalizeMessageUrlsForLi
 import { isWhatsAppSystemNotice } from '../lib/whatsappSystemNotice';
 import { WhatsAppSystemNoticeLine } from '../components/whatsapp/WhatsAppSystemNoticeLine';
 import { useWhatsAppBusinessLines, WhatsAppBusinessLineBadge } from '../components/whatsapp/WhatsAppBusinessLineBadge';
-import { coexistenceEmployeeForOutgoingMessage, isCompanyWhatsAppBusinessNumber, isGenericWhatsAppBusinessSender, latestIncomingOnCompanyLine, whatsAppLineForMessage } from '../lib/whatsappBusinessLine';
+import { COMPANY_WHATSAPP_MESSAGE_OR_FILTER, coexistenceEmployeeForOutgoingMessage, isCompanyWhatsAppBusinessNumber, isGenericWhatsAppBusinessSender, latestIncomingOnCompanyLine, whatsAppLineForMessage } from '../lib/whatsappBusinessLine';
 import { fetchWhatsAppTemplates, testDatabaseAccess, refreshTemplatesFromAPI, type WhatsAppTemplate } from '../lib/whatsappTemplates';
 import WhatsAppTemplatePicker from '../components/whatsapp/WhatsAppTemplatePicker';
 import { generateTemplateParameters } from '../lib/whatsappTemplateParams';
@@ -30,6 +30,11 @@ import {
   fetchContactIdsLinkedToLeads,
   loadWhatsAppConversationIndexState,
   maxSentAtMsFromConversationIndex,
+  conversationIdScopeCount,
+  splitConversationIdsByRecency,
+  startOfYesterdayLocal,
+  takeNextConversationIdScopeBatch,
+  WHATSAPP_OLDER_CHAT_BATCH_SIZE,
   sortClientsForSidebar,
   clientMatchesReadFilter,
   clearUnreadForClientInIndex,
@@ -57,6 +62,13 @@ import {
 import { appendWhatsAppMessagesDeduped } from '../lib/whatsappOptimisticMessage';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 import { whatsAppPhoneMatchesSearch } from '../lib/whatsappPhone';
+import {
+  archiveWhatsAppContact,
+  fetchArchivedWhatsAppContactKeys,
+  unarchiveWhatsAppContact,
+  whatsAppContactIsArchived,
+  whatsAppContactsArchiveMissingTable,
+} from '../lib/whatsappContactsArchive';
 import { useWhatsAppTheme } from '../lib/whatsappTheme';
 import WhatsAppThemeStyles from '../components/WhatsAppThemeStyles';
 import WhatsAppThemeToggle from '../components/WhatsAppThemeToggle';
@@ -126,6 +138,8 @@ import {
   ChatBubbleLeftRightIcon,
   InboxIcon,
   ChevronDownIcon,
+  ArchiveBoxIcon,
+  ArchiveBoxArrowDownIcon,
 } from '@heroicons/react/24/outline';
 import { FaWhatsapp } from 'react-icons/fa';
 import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
@@ -137,6 +151,7 @@ import WhatsAppConnectedMenu from '../components/whatsapp/WhatsAppConnectedMenu'
 import {
   addCompanyLineConversationMessage,
   applyWhatsAppContactPanel,
+  expandWhatsAppPanelClients,
   clientMatchesCompanyLineConversations,
   cloneCompanyLineConversationKeys,
   emptyCompanyLineConversationKeys,
@@ -149,6 +164,13 @@ import {
   type WhatsAppPanelLead,
   type WhatsAppPanelMember,
 } from '../lib/whatsappContactPanel';
+import {
+  deserializeConversationIdScope,
+  readWhatsAppPageCache,
+  serializeConversationIdScope,
+  whatsappConversationFilterKey,
+  writeWhatsAppPageCache,
+} from '../lib/whatsappPageCache';
 import VoiceMessagePlayer from '../components/whatsapp/VoiceMessagePlayer';
 import VoiceMessageRecorder from '../components/whatsapp/VoiceMessageRecorder';
 import {
@@ -406,6 +428,14 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   const [readFilter, setReadFilter] = usePersistedState<WhatsAppReadFilter>('whatsapp_readFilter', 'all', {
     storage: 'sessionStorage',
   });
+  const [showArchivedView, setShowArchivedView] = usePersistedState('whatsapp_showArchived', false, {
+    storage: 'sessionStorage',
+  });
+  const cachedWhatsAppPage = readWhatsAppPageCache();
+  const [archivedContactKeys, setArchivedContactKeys] = useState<Set<string>>(
+    () => new Set(cachedWhatsAppPage.archivedContactKeys),
+  );
+  const [archivedContactsLoading, setArchivedContactsLoading] = useState(() => !cachedWhatsAppPage.hasArchived);
   const [newMessage, setNewMessage] = useState('');
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [arrivingSend, setArrivingSend] = useState<{ id: number; waId?: string | null } | null>(null);
@@ -431,32 +461,84 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     return () => window.removeEventListener(RMQ_AI_COMPOSE_DRAFT_EVENT, applyDraft);
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    const loadArchivedContacts = async () => {
+      try {
+        if (!readWhatsAppPageCache().hasArchived) setArchivedContactsLoading(true);
+        const keys = await fetchArchivedWhatsAppContactKeys();
+        if (!cancelled) {
+          setArchivedContactKeys(keys);
+          writeWhatsAppPageCache({ archivedContactKeys: Array.from(keys), hasArchived: true });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          toast.error(
+            whatsAppContactsArchiveMissingTable(error)
+              ? 'Run sql/2026-12-28_whatsapp_contacts_archive.sql to enable archive'
+              : 'Failed to load archived conversations',
+          );
+        }
+      } finally {
+        if (!cancelled) setArchivedContactsLoading(false);
+      }
+    };
+    void loadArchivedContacts();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const getHasCachedData = () => {
     const cached = showMyContactsOnly ? myContactsClients : allContactsClients;
     return cached.length > 0;
   };
 
-  const conversationIndexRef = useRef<WhatsAppConversationIndexState | null>(null);
+  const conversationIndexRef = useRef<WhatsAppConversationIndexState | null>(
+    cachedWhatsAppPage.conversationIndex,
+  );
   const conversationIndexPromiseRef = useRef<Promise<WhatsAppConversationIndexState | null> | null>(
     null,
   );
   const conversationIndexLoadGenRef = useRef(0);
-  const [conversationIndexReady, setConversationIndexReady] = useState(false);
+  const appliedConversationMessageIdsRef = useRef<Set<number>>(new Set());
+  const [conversationIndexReady, setConversationIndexReady] = useState(
+    Boolean(cachedWhatsAppPage.conversationIndex),
+  );
   const [conversationIndexTick, setConversationIndexTick] = useState(0);
-  const companyLineKeysRef = useRef<CompanyLineConversationKeys>(emptyCompanyLineConversationKeys());
-  const companyLineKeysFailedRef = useRef(false);
-  const [companyLineKeys, setCompanyLineKeys] = useState<CompanyLineConversationKeys | null>(null);
-  const [companyLineKeysReady, setCompanyLineKeysReady] = useState(false);
+  const companyLineKeysRef = useRef<CompanyLineConversationKeys>(
+    cachedWhatsAppPage.companyLineKeys || emptyCompanyLineConversationKeys(),
+  );
+  const companyLineKeysFailedRef = useRef(cachedWhatsAppPage.companyLineKeysFailed);
+  const [companyLineKeys, setCompanyLineKeys] = useState<CompanyLineConversationKeys | null>(
+    cachedWhatsAppPage.companyLineKeys,
+  );
+  const [companyLineKeysReady, setCompanyLineKeysReady] = useState(
+    Boolean(cachedWhatsAppPage.companyLineKeys) || cachedWhatsAppPage.companyLineKeysFailed,
+  );
 
   useEffect(() => {
     let cancelled = false;
-    void loadCompanyLineConversationKeys(supabase).then((result) => {
+    void (async () => {
+      const recent = await loadCompanyLineConversationKeys(supabase, { since: startOfYesterdayLocal() });
       if (cancelled) return;
-      companyLineKeysRef.current = result.keys;
-      companyLineKeysFailedRef.current = !result.ok;
-      setCompanyLineKeys(result.keys);
+      if (!readWhatsAppPageCache().companyLineKeys) {
+        companyLineKeysRef.current = recent.keys;
+        companyLineKeysFailedRef.current = !recent.ok;
+        setCompanyLineKeys(recent.keys);
+        setCompanyLineKeysReady(true);
+      }
+      const full = await loadCompanyLineConversationKeys(supabase);
+      if (cancelled) return;
+      companyLineKeysRef.current = full.keys;
+      companyLineKeysFailedRef.current = !full.ok;
+      setCompanyLineKeys(full.keys);
       setCompanyLineKeysReady(true);
-    });
+      writeWhatsAppPageCache({
+        companyLineKeys: full.keys,
+        companyLineKeysFailed: !full.ok,
+      });
+    })();
     return () => {
       cancelled = true;
     };
@@ -470,17 +552,19 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     const idx = conversationIndexRef.current;
     if (!idx) return 0;
     const members = client.groupedMembers?.length ? client.groupedMembers : [client];
-    return members.reduce((sum, member) => {
+    return members.reduce((max, member) => {
+      let unread = 0;
       if (member.isContact && member.contact_id != null) {
-        return sum + (idx.unreadByContactId.get(Number(member.contact_id)) || 0);
-      }
-      if (member.lead_type === 'legacy' || member.id?.toString().startsWith('legacy_')) {
+        unread = idx.unreadByContactId.get(Number(member.contact_id)) || 0;
+      } else if (member.lead_type === 'legacy' || member.id?.toString().startsWith('legacy_')) {
         const raw = member.id?.toString().replace('legacy_', '') ?? member.lead_id;
         const lid = Number(raw);
-        return sum + (!Number.isNaN(lid) ? idx.unreadByLegacyId.get(lid) || 0 : 0);
+        unread = !Number.isNaN(lid) ? idx.unreadByLegacyId.get(lid) || 0 : 0;
+      } else {
+        const leadKey = String(member.lead_id || member.id || '');
+        unread = idx.unreadByLeadId.get(leadKey) || idx.unreadByLeadId.get(normalizeUuidKey(leadKey)) || 0;
       }
-      const leadKey = String(member.lead_id || member.id || '');
-      return sum + (idx.unreadByLeadId.get(leadKey) || idx.unreadByLeadId.get(normalizeUuidKey(leadKey)) || 0);
+      return Math.max(max, unread);
     }, 0);
   };
 
@@ -546,6 +630,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   };
 
   const [loading, setLoading] = useState(!getHasCachedData()); // Start as false if we have cached data
+  const [loadingOlderChats, setLoadingOlderChats] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const hasMoreOlderMessagesRef = useRef(false);
@@ -673,12 +758,14 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     };
   }, [clients, setAllContactsClients, setMyContactsClients, setSelectedClient, showMyContactsOnly]);
 
-  const getOrLoadConversationIndex = useCallback(async (): Promise<WhatsAppConversationIndexState | null> => {
-    if (conversationIndexRef.current) {
+  const getOrLoadConversationIndex = useCallback(async (
+    opts?: { force?: boolean },
+  ): Promise<WhatsAppConversationIndexState | null> => {
+    if (!opts?.force && conversationIndexRef.current) {
       setConversationIndexReady(true);
       return conversationIndexRef.current;
     }
-    if (conversationIndexPromiseRef.current) {
+    if (!opts?.force && conversationIndexPromiseRef.current) {
       return conversationIndexPromiseRef.current;
     }
     const promise = (async () => {
@@ -705,6 +792,14 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         setConversationIndexReady(true);
         bumpConversationIndex();
         conversationIndexPromiseRef.current = null;
+        writeWhatsAppPageCache({
+          conversationIndex: idx,
+          conversationFilterKey: whatsappConversationFilterKey({
+            showMyContactsOnly,
+            employeeId: currentUserEmployeeId,
+            employeeName: currentUserFullName,
+          }),
+        });
         return idx;
       })
       .catch((err) => {
@@ -715,7 +810,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       });
     conversationIndexPromiseRef.current = promise;
     return promise;
-  }, [whatsappConversationFilter, bumpConversationIndex]);
+  }, [whatsappConversationFilter, bumpConversationIndex, showMyContactsOnly, currentUserEmployeeId, currentUserFullName]);
 
   // Load conversation index before showing sorted sidebar (avoids stale sessionStorage order flash).
   useEffect(() => {
@@ -727,13 +822,26 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       return;
     }
 
+    const filterKey = whatsappConversationFilterKey({
+      showMyContactsOnly,
+      employeeId: currentUserEmployeeId,
+      employeeName: currentUserFullName,
+    });
+    const cached = readWhatsAppPageCache();
+    const cacheMatches = Boolean(cached.conversationIndex) && cached.conversationFilterKey === filterKey;
     const gen = ++conversationIndexLoadGenRef.current;
-    setConversationIndexReady(false);
-    conversationIndexRef.current = null;
-    conversationIndexPromiseRef.current = null;
+
+    if (cacheMatches && cached.conversationIndex) {
+      conversationIndexRef.current = cached.conversationIndex;
+      setConversationIndexReady(true);
+    } else {
+      setConversationIndexReady(false);
+      conversationIndexRef.current = null;
+      conversationIndexPromiseRef.current = null;
+    }
 
     void (async () => {
-      await getOrLoadConversationIndex();
+      await getOrLoadConversationIndex(cacheMatches ? { force: true } : undefined);
       if (conversationIndexLoadGenRef.current !== gen) return;
     })();
   }, [
@@ -777,6 +885,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
   const hasInitialDataRef = useRef(getHasInitialData());
   const clientsFetchInFlightRef = useRef(false);
+  const clientsFetchGenRef = useRef(0);
 
   // Helper function to get employee by ID (exact copy from RolesTab)
   const getEmployeeById = (employeeIdOrName: string | number | null | undefined) => {
@@ -1738,6 +1847,10 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       if (hasCachedDataDirect) {
         setLoading(false);
       }
+      const olderTabKey = showMyContactsOnly ? 'my' : 'all';
+      const cachedOlderState = readWhatsAppPageCache();
+      const olderChatsComplete = cachedOlderState.olderChatsCompleteByTab[olderTabKey];
+      let resumeOlderOnly = false;
 
       // Get current tab's state
       const currentClients = showMyContactsOnly ? myContactsClients : allContactsClients;
@@ -1807,7 +1920,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         }
 
         fetchNewMessagesOnly();
-        return;
+        if (olderChatsComplete) return;
+        resumeOlderOnly = true;
       }
 
       // If "My Contacts" is enabled but user info isn't loaded yet, wait for it
@@ -1817,7 +1931,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       }
 
       // If we already have data for this tab, skip full fetch
-      if (hasInitialData && currentClients.length > 0) {
+      if (!resumeOlderOnly && hasInitialData && currentClients.length > 0) {
         logWa(`⏭️ Skipping full fetch - using cached data for ${showMyContactsOnly ? 'My Contacts' : 'All Contacts'} tab`);
         setLoading(false);
         try {
@@ -1829,15 +1943,20 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           console.error('WhatsApp: conversation index reload failed', indexErr);
         }
         fetchNewMessagesOnly();
-        return;
+        if (olderChatsComplete) return;
+        resumeOlderOnly = true;
       }
 
       // No cached data - need to fetch
-      logWa(`🔄 No cached data found, fetching fresh data for ${showMyContactsOnly ? 'My Contacts' : 'All Contacts'} tab`);
+      if (!resumeOlderOnly) {
+        logWa(`🔄 No cached data found, fetching fresh data for ${showMyContactsOnly ? 'My Contacts' : 'All Contacts'} tab`);
+      }
 
+      const fetchGen = ++clientsFetchGenRef.current;
+      const isCurrentFetch = () => fetchGen === clientsFetchGenRef.current;
       clientsFetchInFlightRef.current = true;
       try {
-        setLoading(true);
+        if (!resumeOlderOnly) setLoading(true);
         hasInitialDataRef.current = true;
         setHasInitialData(true);
 
@@ -1860,8 +1979,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           console.error('Error fetching legacy interactions:', legacyError);
         }
 
-        const uniqueLeadIds = conversationIndex.uniqueLeadIds;
-        const uniqueContactIds = conversationIndex.uniqueContactIds;
+        const uniqueLeadIds = new Set(conversationIndex.uniqueLeadIds);
+        const uniqueContactIds = new Set(conversationIndex.uniqueContactIds);
         const contactToLegacyIdMap = conversationIndex.contactToLegacyIdMap;
 
         logWa('WhatsApp conversation index:', {
@@ -1883,7 +2002,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         // Fetch new leads with conversations
         // IMPORTANT: Use the same approach as InteractionsTab - query leads that have messages directly
         // Instead of extracting lead_ids and querying, we'll query all leads and filter by those with messages
-        const newLeadIds = Array.from(uniqueLeadIds);
+        let newLeadIds = Array.from(uniqueLeadIds);
         let newLeadsData: any[] = [];
         let legacyLeadsData: any[] = [];
 
@@ -2053,6 +2172,58 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           }
         }
 
+        const fullConversationScope = {
+          newLeadIds: [...newLeadIds],
+          uniqueLeadIds: new Set(uniqueLeadIds),
+          uniqueLegacyIds: new Set(uniqueLegacyIds),
+          uniqueContactIds: new Set(uniqueContactIds),
+        };
+        const urlLeadId = String(searchParams.get('leadId') || '').trim();
+        const urlLegacyId = String(searchParams.get('legacyId') || '').trim();
+        const { recent: recentConversationScope, older: olderConversationScope } = splitConversationIdsByRecency(
+          conversationIndex,
+          fullConversationScope,
+          startOfYesterdayLocal(),
+          {
+            newLeadIds: urlLeadId && !urlLeadId.startsWith('legacy_') ? [urlLeadId] : [],
+            legacyIds: [
+              ...(urlLegacyId ? [urlLegacyId] : []),
+              ...(urlLeadId.startsWith('legacy_') ? [urlLeadId.replace(/^legacy_/, '')] : []),
+            ],
+          },
+        );
+        for (const rel of contactParentRels) {
+          if (rel?.contact_id == null || !recentConversationScope.uniqueContactIds.has(Number(rel.contact_id))) {
+            continue;
+          }
+          if (rel.newlead_id) {
+            const id = String(rel.newlead_id);
+            if (!recentConversationScope.uniqueLeadIds.has(id)) {
+              recentConversationScope.uniqueLeadIds.add(id);
+              recentConversationScope.newLeadIds.push(id);
+            }
+            olderConversationScope.uniqueLeadIds.delete(id);
+            olderConversationScope.newLeadIds = olderConversationScope.newLeadIds.filter((leadId) => leadId !== id);
+          }
+          if (rel.lead_id != null && rel.lead_id !== '') {
+            const id = String(rel.lead_id);
+            recentConversationScope.uniqueLegacyIds.add(id);
+            olderConversationScope.uniqueLegacyIds.delete(id);
+          }
+        }
+        const useRecentFirst = conversationIdScopeCount(recentConversationScope) > 0
+          && conversationIdScopeCount(olderConversationScope) > 0;
+
+        const applyConversationScope = (scope: typeof fullConversationScope) => {
+          newLeadIds = [...scope.newLeadIds];
+          uniqueLeadIds.clear();
+          scope.uniqueLeadIds.forEach((id) => uniqueLeadIds.add(id));
+          uniqueLegacyIds.clear();
+          scope.uniqueLegacyIds.forEach((id) => uniqueLegacyIds.add(id));
+          uniqueContactIds.clear();
+          scope.uniqueContactIds.forEach((id) => uniqueContactIds.add(id));
+        };
+
         const passesMyContactsLeadBundle = (newRow: any, legacyById: Map<number, any>) => {
           if (!showMyContactsOnly) return true;
           if (newRow?.id != null && assignedNewIds.has(String(newRow.id))) return true;
@@ -2069,6 +2240,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           );
         };
 
+        const hydrateClientsForCurrentScope = async () => {
+        newLeadsData = [];
+        legacyLeadsData = [];
         logWa('Fetching new leads:', newLeadIds.length);
 
         if (newLeadIds.length > 0) {
@@ -2511,31 +2685,158 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         });
 
         allClients = sortClientsForSidebar(
-          await applyWhatsAppContactPanel(
-            supabase,
-            [...newLeadsData, ...legacyLeadsData, ...filteredContactClients].map((row) =>
-              enrichClientFromIndex(row as Client),
-            ),
-          ),
+          (
+            await applyWhatsAppContactPanel(
+              supabase,
+              [...newLeadsData, ...legacyLeadsData, ...filteredContactClients].map((row) =>
+                enrichClientFromIndex(row as Client),
+              ),
+            )
+          ).map((client) => enrichClientFromIndex(client)),
           conversationIndexRef.current,
         );
         void fetchStageNames();
+        return allClients;
+        };
 
-        // Save to the appropriate tab's state
-        if (showMyContactsOnly) {
-          setMyContactsClients(allClients);
+        const saveClientsForTab = (clientsForTab: Client[]) => {
+          if (showMyContactsOnly) {
+            setMyContactsClients(clientsForTab);
+            try {
+              sessionStorage.setItem(
+                WHATSAPP_MY_CONTACTS_SIG_STORAGE_KEY,
+                `${WHATSAPP_MY_CONTACTS_CACHE_SIG_VERSION}|${String(currentUserEmployeeId ?? '')}|${String((currentUserFullName || '').trim()).toLowerCase()}`
+              );
+            } catch {
+              /* ignore */
+            }
+          } else {
+            setAllContactsClients(clientsForTab);
+          }
+        };
+
+        const rememberOlderProgress = (remaining: typeof olderConversationScope | null, complete: boolean) => {
+          const current = readWhatsAppPageCache();
+          writeWhatsAppPageCache({
+            olderChatsCompleteByTab: {
+              ...current.olderChatsCompleteByTab,
+              [olderTabKey]: complete,
+            },
+            remainingOlderByTab: {
+              ...current.remainingOlderByTab,
+              [olderTabKey]: remaining && conversationIdScopeCount(remaining) > 0
+                ? serializeConversationIdScope(remaining)
+                : null,
+            },
+          });
+        };
+
+        if (resumeOlderOnly) {
+          const cachedRemaining = deserializeConversationIdScope(
+            cachedOlderState.remainingOlderByTab[olderTabKey],
+          );
+          const remainingStart = conversationIdScopeCount(cachedRemaining) > 0
+            ? cachedRemaining
+            : olderConversationScope;
+          if (conversationIdScopeCount(remainingStart) === 0) {
+            rememberOlderProgress(null, true);
+            return;
+          }
+          setLoadingOlderChats(true);
           try {
-            sessionStorage.setItem(
-              WHATSAPP_MY_CONTACTS_SIG_STORAGE_KEY,
-              `${WHATSAPP_MY_CONTACTS_CACHE_SIG_VERSION}|${String(currentUserEmployeeId ?? '')}|${String((currentUserFullName || '').trim()).toLowerCase()}`
-            );
-          } catch {
-            /* ignore */
+            let loadedClients = currentClients;
+            let remainingOlder = remainingStart;
+            while (conversationIdScopeCount(remainingOlder) > 0) {
+              if (!isCurrentFetch()) return;
+              rememberOlderProgress(remainingOlder, false);
+              const { batch, remaining } = takeNextConversationIdScopeBatch(
+                conversationIndex,
+                remainingOlder,
+                WHATSAPP_OLDER_CHAT_BATCH_SIZE,
+                contactParentRels,
+              );
+              remainingOlder = remaining;
+              if (conversationIdScopeCount(batch) === 0) break;
+              applyConversationScope(batch);
+              const batchClients = await hydrateClientsForCurrentScope();
+              if (!isCurrentFetch()) return;
+              const merged = [...loadedClients];
+              const seen = new Set(loadedClients.map((client) => String(client.id)));
+              for (const client of batchClients) {
+                if (seen.has(String(client.id))) continue;
+                seen.add(String(client.id));
+                merged.push(client);
+              }
+              loadedClients = sortClientsForSidebar(
+                (
+                  await applyWhatsAppContactPanel(supabase, expandWhatsAppPanelClients(merged))
+                ).map((client) => enrichClientFromIndex(client)),
+                conversationIndexRef.current,
+              );
+              if (!isCurrentFetch()) return;
+              saveClientsForTab(loadedClients);
+              rememberOlderProgress(remainingOlder, conversationIdScopeCount(remainingOlder) === 0);
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+            rememberOlderProgress(null, true);
+          } finally {
+            if (isCurrentFetch()) setLoadingOlderChats(false);
+          }
+          return;
+        }
+
+        applyConversationScope(useRecentFirst ? recentConversationScope : fullConversationScope);
+        const firstClients = await hydrateClientsForCurrentScope();
+        if (!isCurrentFetch()) return;
+        saveClientsForTab(firstClients);
+        setLoading(false);
+
+        if (useRecentFirst) {
+          setLoadingOlderChats(true);
+          rememberOlderProgress(olderConversationScope, false);
+          try {
+            let loadedClients = firstClients;
+            let remainingOlder = olderConversationScope;
+            while (conversationIdScopeCount(remainingOlder) > 0) {
+              if (!isCurrentFetch()) return;
+              const { batch, remaining } = takeNextConversationIdScopeBatch(
+                conversationIndex,
+                remainingOlder,
+                WHATSAPP_OLDER_CHAT_BATCH_SIZE,
+                contactParentRels,
+              );
+              remainingOlder = remaining;
+              if (conversationIdScopeCount(batch) === 0) break;
+              applyConversationScope(batch);
+              const batchClients = await hydrateClientsForCurrentScope();
+              if (!isCurrentFetch()) return;
+              const merged = [...loadedClients];
+              const seen = new Set(loadedClients.map((client) => String(client.id)));
+              for (const client of batchClients) {
+                if (seen.has(String(client.id))) continue;
+                seen.add(String(client.id));
+                merged.push(client);
+              }
+              loadedClients = sortClientsForSidebar(
+                (
+                  await applyWhatsAppContactPanel(supabase, expandWhatsAppPanelClients(merged))
+                ).map((client) => enrichClientFromIndex(client)),
+                conversationIndexRef.current,
+              );
+              if (!isCurrentFetch()) return;
+              saveClientsForTab(loadedClients);
+              rememberOlderProgress(remainingOlder, conversationIdScopeCount(remainingOlder) === 0);
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+            rememberOlderProgress(null, true);
+          } finally {
+            if (isCurrentFetch()) setLoadingOlderChats(false);
           }
         } else {
-          setAllContactsClients(allClients);
+          rememberOlderProgress(null, true);
         }
       } catch (error) {
+        if (!isCurrentFetch()) return;
         console.error('Error fetching clients with conversations:', error);
         toast.error(
           showMyContactsOnly
@@ -2543,23 +2844,34 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
             : 'Failed to load clients',
         );
       } finally {
-        clientsFetchInFlightRef.current = false;
-        setLoading(false);
+        if (isCurrentFetch()) {
+          clientsFetchInFlightRef.current = false;
+          setLoading(false);
+        }
       }
     };
 
     fetchClientsWithConversations();
+    return () => {
+      clientsFetchGenRef.current += 1;
+      clientsFetchInFlightRef.current = false;
+      setLoadingOlderChats(false);
+    };
   }, [showMyContactsOnly, currentUserEmployeeId, currentUserFullName]);
 
   // Function to fetch only new messages (polling for updates)
   const fetchNewMessagesOnly = useCallback(async () => {
-    const mostRecentTimestamp =
+    const mostRecentFromMessages =
       allMessages.length > 0
         ? allMessages.reduce((latest, msg) => {
             const msgTime = new Date(msg.sent_at).getTime();
             return msgTime > latest ? msgTime : latest;
           }, 0)
-        : maxSentAtMsFromConversationIndex(conversationIndexRef.current);
+        : 0;
+    const mostRecentTimestamp = Math.max(
+      mostRecentFromMessages,
+      maxSentAtMsFromConversationIndex(conversationIndexRef.current),
+    );
 
     if (!mostRecentTimestamp) return;
 
@@ -2568,6 +2880,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       const { data: newMessages, error } = await supabase
         .from('whatsapp_messages')
         .select('*')
+        .or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER)
         .gt('sent_at', new Date(mostRecentTimestamp).toISOString())
         .order('sent_at', { ascending: true });
 
@@ -2576,7 +2889,15 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         return;
       }
 
-      if (newMessages && newMessages.length > 0) {
+      const unseenMessages = (newMessages || []).filter((msg) => {
+        const id = Number(msg.id);
+        if (!Number.isFinite(id) || appliedConversationMessageIdsRef.current.has(id)) return false;
+        appliedConversationMessageIdsRef.current.add(id);
+        return true;
+      });
+
+      if (unseenMessages.length > 0) {
+        const newMessages = unseenMessages;
         logWa(`Found ${newMessages.length} new WhatsApp messages`);
 
         if (conversationIndexRef.current) {
@@ -2593,9 +2914,18 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           delta.unreadByLegacyId.forEach((v, k) =>
             cur.unreadByLegacyId.set(k, (cur.unreadByLegacyId.get(k) || 0) + v),
           );
-          delta.lastSentAtByLeadId.forEach((v, k) => cur.lastSentAtByLeadId.set(k, v));
-          delta.lastSentAtByContactId.forEach((v, k) => cur.lastSentAtByContactId.set(k, v));
-          delta.lastSentAtByLegacyId.forEach((v, k) => cur.lastSentAtByLegacyId.set(k, v));
+          delta.lastSentAtByLeadId.forEach((v, k) => {
+            const prev = cur.lastSentAtByLeadId.get(k);
+            if (!prev || new Date(v).getTime() > new Date(prev).getTime()) cur.lastSentAtByLeadId.set(k, v);
+          });
+          delta.lastSentAtByContactId.forEach((v, k) => {
+            const prev = cur.lastSentAtByContactId.get(k);
+            if (!prev || new Date(v).getTime() > new Date(prev).getTime()) cur.lastSentAtByContactId.set(k, v);
+          });
+          delta.lastSentAtByLegacyId.forEach((v, k) => {
+            const prev = cur.lastSentAtByLegacyId.get(k);
+            if (!prev || new Date(v).getTime() > new Date(prev).getTime()) cur.lastSentAtByLegacyId.set(k, v);
+          });
           delta.lastPreviewByLeadId.forEach((v, k) => {
             const prev = cur.lastPreviewByLeadId.get(k);
             if (!prev || new Date(v.sentAt).getTime() > new Date(prev.sentAt).getTime()) {
@@ -2617,6 +2947,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           applyFallbackSortRanks(cur);
           mergeOutgoingParticipation(cur, delta);
           bumpConversationIndex();
+          writeWhatsAppPageCache({ conversationIndex: cur });
         }
 
         setAllMessages((prev) => (prev.length ? appendWhatsAppMessagesDeduped(prev, newMessages) : prev));
@@ -2629,6 +2960,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           for (const msg of companyLineNewMessages) addCompanyLineConversationMessage(nextKeys, msg);
           companyLineKeysRef.current = nextKeys;
           setCompanyLineKeys(nextKeys);
+          writeWhatsAppPageCache({ companyLineKeys: nextKeys });
         }
 
         const currentList = showMyContactsOnly ? myContactsClients : allContactsClients;
@@ -3041,6 +3373,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
       try {
         const threadQuery = buildWhatsAppThreadQuery(selectedClient, {
           beforeSentAt: options?.beforeSentAt ?? null,
+          companyLineOnly: true,
         });
 
         if (!isPolling) {
@@ -3228,7 +3561,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
         ) {
           const newest = chatMessagesSnapshotRef.current[chatMessagesSnapshotRef.current.length - 1]?.sent_at;
           if (newest) {
-            const pollQuery = buildWhatsAppThreadQuery(selectedClient);
+            const pollQuery = buildWhatsAppThreadQuery(selectedClient, { companyLineOnly: true });
             const newerRows = await fetchWhatsAppThreadNewerThan(supabase, {
               ...pollQuery,
               afterSentAt: newest,
@@ -3262,6 +3595,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
               contactPhone,
               contactMobile,
               beforeSentAt: options?.beforeSentAt ?? null,
+              companyLineOnly: true,
             });
           }
           hasMoreOlderMessagesRef.current = contactPage.hasMore;
@@ -3732,6 +4066,83 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     setMyContactsSelectedClient,
     setAllContactsSelectedClient,
   ]);
+
+  const closeSelectedConversation = useCallback(() => {
+    setSelectedClient(null);
+    setMessages([]);
+    setShowChat(false);
+    setShowClientInfoPanel(false);
+  }, [setMessages, setSelectedClient]);
+
+  const handleArchiveClient = useCallback(async (client: Client) => {
+    setShowSidePanelSettingsMenu(false);
+    try {
+      const keys = await archiveWhatsAppContact(client);
+      setArchivedContactKeys((prev) => {
+        const next = new Set(prev);
+        keys.forEach((key) => next.add(key));
+        writeWhatsAppPageCache({ archivedContactKeys: Array.from(next), hasArchived: true });
+        return next;
+      });
+      if (selectedClient && whatsAppContactIsArchived(selectedPanelClient || selectedClient, new Set(keys))) {
+        closeSelectedConversation();
+      }
+      toast.success('Contact archived');
+    } catch (error) {
+      toast.error(
+        whatsAppContactsArchiveMissingTable(error)
+          ? 'Run sql/2026-12-28_whatsapp_contacts_archive.sql to enable archive'
+          : 'Failed to archive contact',
+      );
+    }
+  }, [closeSelectedConversation, selectedClient, selectedPanelClient]);
+
+  const handleUnarchiveClient = useCallback(async (client: Client) => {
+    setShowSidePanelSettingsMenu(false);
+    try {
+      const keys = await unarchiveWhatsAppContact(client);
+      setArchivedContactKeys((prev) => {
+        const next = new Set(prev);
+        keys.forEach((key) => next.delete(key));
+        writeWhatsAppPageCache({ archivedContactKeys: Array.from(next), hasArchived: true });
+        return next;
+      });
+      if (selectedClient && whatsAppContactIsArchived(selectedPanelClient || selectedClient, new Set(keys))) {
+        closeSelectedConversation();
+      }
+      toast.success('Contact restored to inbox');
+    } catch (error) {
+      toast.error(
+        whatsAppContactsArchiveMissingTable(error)
+          ? 'Run sql/2026-12-28_whatsapp_contacts_archive.sql to enable archive'
+          : 'Failed to restore contact',
+      );
+    }
+  }, [closeSelectedConversation, selectedClient, selectedPanelClient]);
+
+  const handleArchiveConversation = useCallback(async () => {
+    if (!selectedClient) {
+      toast.error('Select a conversation first');
+      return;
+    }
+    await handleArchiveClient(selectedPanelClient || selectedClient);
+  }, [handleArchiveClient, selectedClient, selectedPanelClient]);
+
+  const handleUnarchiveConversation = useCallback(async () => {
+    if (!selectedClient) {
+      toast.error('Select a conversation first');
+      return;
+    }
+    await handleUnarchiveClient(selectedPanelClient || selectedClient);
+  }, [handleUnarchiveClient, selectedClient, selectedPanelClient]);
+
+  const handleArchiveToggle = useCallback(() => {
+    if (showArchivedView) {
+      void handleUnarchiveConversation();
+      return;
+    }
+    void handleArchiveConversation();
+  }, [handleArchiveConversation, handleUnarchiveConversation, showArchivedView]);
 
   const scrollChatToBottom = useCallback((smooth = false) => {
     const apply = () => {
@@ -5246,10 +5657,19 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
   // State for lazy loading contacts
   const [visibleClientsCount, setVisibleClientsCount] = useState(20);
 
+  const clientIsArchived = useCallback(
+    (client: Client) => whatsAppContactIsArchived(client, archivedContactKeys),
+    [archivedContactKeys],
+  );
+
   // Search + read/unread filter; sort by last message time only.
   const filteredClients = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
-    let list = clients.filter((client) => clientMatchesReadFilter(client, readFilter));
+    let list = clients.filter((client) => {
+      const archived = clientIsArchived(client);
+      return showArchivedView ? archived : !archived;
+    });
+    list = list.filter((client) => clientMatchesReadFilter(client, readFilter));
     if (companyLineKeysReady && !companyLineKeysFailedRef.current && companyLineKeys) {
       list = list.filter((client) => clientMatchesCompanyLineConversations(client, companyLineKeys));
     }
@@ -5267,9 +5687,9 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     }
 
     return sortClientsForSidebar(list, conversationIndexRef.current);
-  }, [clients, searchTerm, readFilter, conversationIndexTick, companyLineKeys, companyLineKeysReady]);
+  }, [clients, searchTerm, readFilter, conversationIndexTick, companyLineKeys, companyLineKeysReady, clientIsArchived, showArchivedView]);
 
-  const sidebarListLoading = loading || !companyLineKeysReady || (clients.length > 0 && !conversationIndexReady);
+  const sidebarListLoading = loading || archivedContactsLoading || !companyLineKeysReady || (clients.length > 0 && !conversationIndexReady);
 
   useEffect(() => {
     if (!companyLineKeysReady || companyLineKeysFailedRef.current || !companyLineKeys || !selectedClient) return;
@@ -5286,6 +5706,15 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     setSelectedClient,
   ]);
 
+  useEffect(() => {
+    if (!selectedClient) return;
+    const archived = clientIsArchived(selectedPanelClient || selectedClient);
+    const visibleInList = showArchivedView ? archived : !archived;
+    if (!visibleInList) {
+      closeSelectedConversation();
+    }
+  }, [clientIsArchived, closeSelectedConversation, selectedClient, selectedPanelClient, showArchivedView]);
+
   // Visible clients for lazy loading
   const visibleClients = useMemo(() => {
     return filteredClients.slice(0, visibleClientsCount);
@@ -5301,7 +5730,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
 
   useEffect(() => {
     setVisibleClientsCount(20);
-  }, [readFilter, searchTerm, showMyContactsOnly]);
+  }, [readFilter, searchTerm, showMyContactsOnly, showArchivedView]);
 
   // Handle file selection
   const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -5966,6 +6395,19 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
     <>
       {renderContactsSearch()}
       <div className="mt-3">{renderContactsReadFiltersHorizontal()}</div>
+      <button
+        type="button"
+        aria-pressed={showArchivedView}
+        onClick={() => setShowArchivedView((prev) => !prev)}
+        className={`mt-2 w-full flex items-center justify-center gap-2 px-2 py-2 rounded-lg text-xs font-medium transition-all border-0 outline-none ring-0 ${
+          showArchivedView
+            ? 'bg-gray-200 text-gray-800 font-semibold'
+            : 'bg-transparent text-gray-500 hover:bg-gray-100 hover:text-gray-700'
+        }`}
+      >
+        <ArchiveBoxIcon className="w-4 h-4 flex-shrink-0" />
+        {showArchivedView ? 'Showing archived' : 'Archive'}
+      </button>
     </>
   );
 
@@ -6082,7 +6524,21 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                 </div>
               </div>
               <div className="flex-1 min-h-0" />
-              <div className="relative flex flex-col items-center pb-4 px-1" ref={sidePanelSettingsRef}>
+              <div className="relative flex flex-col items-center gap-2 pb-4 px-1" ref={sidePanelSettingsRef}>
+                <button
+                  type="button"
+                  title="Archived conversations"
+                  aria-label="Archived conversations"
+                  aria-pressed={showArchivedView}
+                  onClick={() => {
+                    setShowArchivedView((prev) => !prev);
+                    setShowSidePanelSettingsMenu(false);
+                  }}
+                  className={sidePanelFilterBtnClass(showArchivedView)}
+                >
+                  <ArchiveBoxIcon className="w-6 h-6 flex-shrink-0" />
+                  <span className="text-[10px] font-medium leading-none">Archive</span>
+                </button>
                 <button
                   type="button"
                   title="Settings"
@@ -6112,6 +6568,22 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                       <EnvelopeIcon className="w-5 h-5 text-gray-600 flex-shrink-0" />
                       <span className="text-sm text-gray-700 whitespace-nowrap">Mark as unread</span>
                     </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!selectedClient}
+                      onClick={() => handleArchiveToggle()}
+                      className="w-full flex items-center gap-3 px-4 py-3 hover:bg-gray-50 text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed rounded-lg"
+                    >
+                      {showArchivedView ? (
+                        <ArchiveBoxArrowDownIcon className="w-5 h-5 text-gray-600 flex-shrink-0" />
+                      ) : (
+                        <ArchiveBoxIcon className="w-5 h-5 text-gray-600 flex-shrink-0" />
+                      )}
+                      <span className="text-sm text-gray-700 whitespace-nowrap">
+                        {showArchivedView ? 'Restore from archive' : 'Archive contact'}
+                      </span>
+                    </button>
                     <WhatsAppPexUnlockMenuItem
                       isPex={isPexChat}
                       isSuperuser={isSuperuser === true}
@@ -6132,7 +6604,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
               <div className="flex-shrink-0 px-4 pt-4 pb-1 bg-white">
                 <div className="flex items-center gap-3">
                   <FaWhatsapp className="w-7 h-7 text-green-600 flex-shrink-0" />
-                  <h1 className="text-xl font-semibold text-gray-900 tracking-tight">Chats</h1>
+                  <h1 className="text-xl font-semibold text-gray-900 tracking-tight">{showArchivedView ? 'Archive' : 'Chats'}</h1>
                   <WhatsAppThemeToggle
                     isDark={whatsAppTheme.isDark}
                     onToggle={whatsAppTheme.toggle}
@@ -6178,7 +6650,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                     <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-3 bg-white">
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         <FaWhatsapp className="w-6 h-6 text-green-600 flex-shrink-0" />
-                        <h1 className="text-xl font-semibold text-gray-900 tracking-tight">Chats</h1>
+                        <h1 className="text-xl font-semibold text-gray-900 tracking-tight">{showArchivedView ? 'Archive' : 'Chats'}</h1>
                       </div>
                       <WhatsAppThemeToggle
                         isDark={whatsAppTheme.isDark}
@@ -6202,26 +6674,41 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                   <div className="flex items-center justify-center h-32">
                     <div className="loading loading-spinner loading-lg text-green-600"></div>
                   </div>
+                ) : filteredClients.length === 0 && loadingOlderChats ? (
+                  <div className="flex flex-col items-center justify-center h-32 gap-2 text-sm text-gray-500">
+                    <div className="loading loading-spinner loading-lg text-green-600"></div>
+                    <span>Loading older chats…</span>
+                  </div>
                 ) : filteredClients.length === 0 ? (
                   <div className="p-8 text-center text-gray-500">
-                    <FaWhatsapp className="w-12 h-12 mx-auto mb-4 text-gray-300" />
+                    {showArchivedView ? (
+                      <ArchiveBoxIcon className="w-12 h-12 mx-auto mb-4 text-gray-300" />
+                    ) : (
+                      <FaWhatsapp className="w-12 h-12 mx-auto mb-4 text-gray-300" />
+                    )}
                     <p className="text-lg font-medium">
-                      {searchTerm.trim()
-                        ? 'No clients found'
-                        : readFilter === 'unread'
-                          ? 'No unread conversations'
-                          : readFilter === 'read'
-                            ? 'No read conversations'
-                            : 'No conversations yet'}
+                      {showArchivedView
+                        ? 'No archived conversations'
+                        : searchTerm.trim()
+                          ? 'No clients found'
+                          : readFilter === 'unread'
+                            ? 'No unread conversations'
+                            : readFilter === 'read'
+                              ? 'No read conversations'
+                              : 'No conversations yet'}
                     </p>
                     <p className="text-sm">
-                      {searchTerm.trim()
-                        ? 'No clients match your search criteria'
-                        : readFilter === 'unread'
-                          ? 'You have no unread WhatsApp messages'
-                          : readFilter === 'read'
-                            ? 'Switch to Unread or All to see other conversations'
-                            : 'Start a conversation or search for a client to begin'}
+                      {showArchivedView
+                        ? searchTerm.trim() || readFilter !== 'all'
+                          ? 'No archived conversations match your filters'
+                          : 'Archived contacts will appear here'
+                        : searchTerm.trim()
+                          ? 'No clients match your search criteria'
+                          : readFilter === 'unread'
+                            ? 'You have no unread WhatsApp messages'
+                            : readFilter === 'read'
+                              ? 'Switch to Unread or All to see other conversations'
+                              : 'Start a conversation or search for a client to begin'}
                     </p>
                   </div>
                 ) : (
@@ -6342,6 +6829,12 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                         >
                           Load More ({filteredClients.length - visibleClientsCount} remaining)
                         </button>
+                      </div>
+                    )}
+                    {loadingOlderChats && (
+                      <div className="flex items-center justify-center gap-2 px-4 py-3 text-xs text-gray-500">
+                        <span className="loading loading-spinner loading-sm text-green-600"></span>
+                        <span>Loading older chats…</span>
                       </div>
                     )}
                   </>
@@ -6752,12 +7245,14 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                 size="sm"
                               />
                             )}
-                            <div className={`flex min-w-0 flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`}>
-                              <WhatsAppBusinessLineBadge
-                                direction={message.direction}
-                                businessPhoneNumberId={resolvedLineId}
-                                lines={whatsAppLines}
-                              />
+                            <div className={`flex min-w-0 max-w-full flex-1 flex-col ${message.direction === 'out' ? 'items-end' : 'items-start'}`}>
+                              {message.direction === 'out' && (
+                                <WhatsAppBusinessLineBadge
+                                  direction={message.direction}
+                                  businessPhoneNumberId={resolvedLineId}
+                                  lines={whatsAppLines}
+                                />
+                              )}
 
                               {/* Image or Emoji-only messages - render outside bubble */}
                               {(message.message_type === 'image' || (message.message_type === 'text' && isEmojiOnly(message.message))) ? (
@@ -7186,11 +7681,18 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                                   </div>
                                 </div>
                               )}
+                              {message.direction === 'in' && (
+                                <WhatsAppBusinessLineBadge
+                                  direction={message.direction}
+                                  businessPhoneNumberId={resolvedLineId}
+                                  lines={whatsAppLines}
+                                />
+                              )}
                             </div>
                             {message.direction === 'out' && (
                               <div className="flex shrink-0 flex-col items-center gap-1">
                                 <span className="max-w-[7.5rem] truncate text-center text-[11px] font-medium leading-none text-gray-500">
-                                  Sent to {outgoingSenderLabel}
+                                  {outgoingSenderLabel}
                                 </span>
                                 {outgoingEmployeeId && getEmployeeById(outgoingEmployeeId) ? (
                                   <EmployeeAvatar
@@ -7798,6 +8300,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
                     client={selectedClient}
                     leadContacts={leadContacts}
                     onClose={() => setShowClientInfoPanel(false)}
+                    archived={showArchivedView || clientIsArchived(selectedPanelClient || selectedClient)}
+                    onArchiveToggle={handleArchiveToggle}
                   />
                 )}
               </div>
@@ -7835,6 +8339,8 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ selectedContact: propSelect
           client={selectedClient}
           leadContacts={leadContacts}
           onClose={() => setShowClientInfoPanel(false)}
+          archived={showArchivedView || clientIsArchived(selectedPanelClient || selectedClient)}
+          onArchiveToggle={handleArchiveToggle}
           className="fixed inset-0 z-[110] w-full max-w-none h-[100dvh] min-h-[100dvh] border-0 shadow-none"
         />
       )}

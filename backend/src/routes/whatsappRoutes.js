@@ -57,6 +57,7 @@ router.get('/coexistence/mine', coexistence.listMine);
 router.get('/coexistence/lines', coexistence.listLines);
 router.get('/coexistence/employee/:employeeId', requireStaff, coexistence.listForEmployee);
 router.get('/coexistence/connected-employees', requireStaff, coexistence.listConnectedEmployees);
+router.post('/coexistence/auto-create-leads', coexistence.setAutoCreateLeads);
 
 // Get media from WhatsApp
 router.get('/media/:mediaId', whatsappController.getMedia);

@@ -1,5 +1,6 @@
 const axios = require('axios');
 const { createClient } = require('@supabase/supabase-js');
+const { resolveHistoryCustomerPhone } = require('../lib/whatsappStaffPhone');
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
 const GRAPH = 'https://graph.facebook.com/v21.0';
@@ -205,10 +206,18 @@ async function ingestEchoes(value, wabaId, processIncomingMessage) {
   const phoneNumberId = value.metadata?.phone_number_id || null;
   let failed = false;
   for (const echo of value.message_echoes || []) {
+    const customerPhone = resolveHistoryCustomerPhone({
+      threadId: echo.to,
+      from: echo.from,
+      to: echo.to,
+      displayPhone: value.metadata?.display_phone_number,
+      outbound: true,
+    });
+    if (!customerPhone) continue;
     const saved = await processIncomingMessage(echo, value.contacts || [], {
       businessPhoneNumberId: phoneNumberId,
       wabaId,
-      customerPhone: echo.to,
+      customerPhone,
       direction: 'out',
       ingestSource: 'echo',
       skipNotify: true,
@@ -218,9 +227,25 @@ async function ingestEchoes(value, wabaId, processIncomingMessage) {
   return !failed;
 }
 
+async function displayPhoneForHistory(value) {
+  const fromMeta = digits(value.metadata?.display_phone_number);
+  if (fromMeta) return fromMeta;
+  const phoneNumberId = value.metadata?.phone_number_id || null;
+  if (!phoneNumberId) return '';
+  const { data } = await supabase
+    .from('whatsapp_coexistence_numbers')
+    .select('display_phone_number')
+    .eq('phone_number_id', phoneNumberId)
+    .maybeSingle();
+  return digits(data?.display_phone_number);
+}
+
 async function ingestHistory(value, wabaId, processIncomingMessage) {
   const phoneNumberId = value.metadata?.phone_number_id || null;
-  const displayPhone = digits(value.metadata?.display_phone_number);
+  const displayPhone = await displayPhoneForHistory(value);
+  if (displayPhone && !value.metadata?.display_phone_number) {
+    value.metadata = { ...(value.metadata || {}), display_phone_number: displayPhone };
+  }
   let failed = false;
   const blocks = value.history || [];
 
@@ -241,10 +266,18 @@ async function ingestHistory(value, wabaId, processIncomingMessage) {
         const fromDigits = digits(message.from);
         const outbound = Boolean(fromDigits && customerDigits && fromDigits !== customerDigits)
           || (displayPhone && fromDigits === displayPhone);
+        const customerPhone = resolveHistoryCustomerPhone({
+          threadId: customer,
+          from: message.from,
+          to: message.to,
+          displayPhone: value.metadata?.display_phone_number,
+          outbound,
+        });
+        if (!customerPhone) continue;
         const saved = await processIncomingMessage(message, value.contacts || [], {
           businessPhoneNumberId: phoneNumberId,
           wabaId,
-          customerPhone: customer,
+          customerPhone,
           direction: outbound ? 'out' : 'in',
           ingestSource: 'history',
           skipNotify: true,
@@ -259,11 +292,18 @@ async function ingestHistory(value, wabaId, processIncomingMessage) {
   for (const message of value.messages || []) {
     const fromDigits = digits(message.from);
     const outbound = Boolean(displayPhone && fromDigits === displayPhone);
-    const customer = outbound ? (message.to || message.from) : message.from;
+    const customerPhone = resolveHistoryCustomerPhone({
+      threadId: outbound ? message.to : message.from,
+      from: message.from,
+      to: message.to,
+      displayPhone: value.metadata?.display_phone_number,
+      outbound,
+    });
+    if (!customerPhone) continue;
     const saved = await processIncomingMessage(message, value.contacts || [], {
       businessPhoneNumberId: phoneNumberId,
       wabaId,
-      customerPhone: customer,
+      customerPhone,
       direction: outbound ? 'out' : 'in',
       ingestSource: 'history',
       skipNotify: true,
@@ -272,10 +312,18 @@ async function ingestHistory(value, wabaId, processIncomingMessage) {
   }
 
   for (const echo of value.message_echoes || []) {
+    const customerPhone = resolveHistoryCustomerPhone({
+      threadId: echo.to,
+      from: echo.from,
+      to: echo.to,
+      displayPhone: value.metadata?.display_phone_number,
+      outbound: true,
+    });
+    if (!customerPhone) continue;
     const saved = await processIncomingMessage(echo, value.contacts || [], {
       businessPhoneNumberId: phoneNumberId,
       wabaId,
-      customerPhone: echo.to,
+      customerPhone,
       direction: 'out',
       ingestSource: 'history',
       skipNotify: true,
@@ -317,7 +365,18 @@ function pendingPhoneId(employeeId) {
 }
 
 async function storeConnection(row) {
-  const { error } = await supabase.from('whatsapp_coexistence_numbers').upsert(row, { onConflict: 'phone_number_id' });
+  const next = { ...row };
+  if (next.auto_create_leads == null && next.phone_number_id) {
+    const { data: existing } = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .select('auto_create_leads')
+      .eq('phone_number_id', next.phone_number_id)
+      .maybeSingle();
+    if (existing && typeof existing.auto_create_leads === 'boolean') {
+      next.auto_create_leads = existing.auto_create_leads;
+    }
+  }
+  const { error } = await supabase.from('whatsapp_coexistence_numbers').upsert(next, { onConflict: 'phone_number_id' });
   if (error) {
     const missing = /whatsapp_coexistence_numbers|schema cache/i.test(error.message || '');
     const wrapped = new Error(missing
@@ -644,11 +703,22 @@ async function listForEmployee(req, res) {
     if (!Number.isFinite(employeeId) || employeeId <= 0) {
       return res.status(400).json({ error: 'A valid employee id is required.', numbers: [] });
     }
-    const { data, error } = await supabase
+    const listed = await supabase
       .from('whatsapp_coexistence_numbers')
-      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at')
+      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at, auto_create_leads')
       .eq('employee_id', employeeId)
       .order('connected_at', { ascending: false });
+    let data = listed.data;
+    let error = listed.error;
+    if (error && /auto_create_leads/i.test(error.message || '')) {
+      const fallback = await supabase
+        .from('whatsapp_coexistence_numbers')
+        .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at')
+        .eq('employee_id', employeeId)
+        .order('connected_at', { ascending: false });
+      data = fallback.data;
+      error = fallback.error;
+    }
     if (error) {
       console.error('WhatsApp coexistence employee list failed:', error.message);
       const missing = /whatsapp_coexistence_numbers|schema cache|does not exist/i.test(error.message || '');
@@ -674,11 +744,22 @@ async function listMine(req, res) {
         setup: setupStatus(false),
       });
     }
-    const { data, error } = await supabase
+    const listed = await supabase
       .from('whatsapp_coexistence_numbers')
-      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at')
+      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at, auto_create_leads')
       .eq('employee_id', employee.employee_id)
       .order('connected_at', { ascending: false });
+    let data = listed.data;
+    let error = listed.error;
+    if (error && /auto_create_leads/i.test(error.message || '')) {
+      const fallback = await supabase
+        .from('whatsapp_coexistence_numbers')
+        .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at')
+        .eq('employee_id', employee.employee_id)
+        .order('connected_at', { ascending: false });
+      data = fallback.data;
+      error = fallback.error;
+    }
     if (error) {
       console.error('WhatsApp coexistence list failed:', error.message);
       const missing = /whatsapp_coexistence_numbers|schema cache|does not exist/i.test(error.message || '');
@@ -695,6 +776,49 @@ async function listMine(req, res) {
   }
 }
 
+async function setAutoCreateLeads(req, res) {
+  try {
+    const employee = await employeeFromRequest(req);
+    if (!employee?.employee_id) {
+      return res.status(401).json({ error: 'Sign in with an employee account to change this setting.' });
+    }
+    const phoneNumberId = String(req.body?.phone_number_id || '').trim();
+    const enabled = Boolean(req.body?.enabled);
+    if (!phoneNumberId) {
+      return res.status(400).json({ error: 'A WhatsApp number is required.' });
+    }
+    const { data, error } = await supabase
+      .from('whatsapp_coexistence_numbers')
+      .update({ auto_create_leads: enabled, updated_at: new Date().toISOString() })
+      .eq('employee_id', employee.employee_id)
+      .eq('phone_number_id', phoneNumberId)
+      .select('phone_number_id, auto_create_leads')
+      .maybeSingle();
+    if (error) {
+      const missing = /auto_create_leads|schema cache|does not exist/i.test(error.message || '');
+      return res.status(missing ? 503 : 500).json({
+        error: missing
+          ? 'Run sql/2026-12-28_whatsapp_coexistence_auto_create_leads.sql, then try again.'
+          : 'Could not save the auto-create lead setting.',
+      });
+    }
+    if (!data) return res.status(404).json({ error: 'That WhatsApp number is not connected to your account.' });
+
+    if (enabled) {
+      const { scanNumberForAutoLeads } = require('./whatsappCoexistenceAutoLeadService');
+      setImmediate(() => {
+        scanNumberForAutoLeads(phoneNumberId).catch((scanError) => {
+          console.warn('WABA auto lead scan failed:', scanError.message || scanError);
+        });
+      });
+    }
+    return res.json({ ok: true, phone_number_id: data.phone_number_id, auto_create_leads: data.auto_create_leads });
+  } catch (err) {
+    console.error('WhatsApp coexistence auto-create setting failed:', err?.message || err);
+    return res.status(500).json({ error: 'Could not save the auto-create lead setting.' });
+  }
+}
+
 module.exports = {
   handleCoexistenceChange,
   connectNumber,
@@ -704,4 +828,5 @@ module.exports = {
   listConnectedEmployees,
   listLines,
   accessTokenForPhoneNumber,
+  setAutoCreateLeads,
 };

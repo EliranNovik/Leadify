@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { COMPANY_WHATSAPP_MESSAGE_OR_FILTER } from './whatsappBusinessLine';
 import {
   canonicalWhatsAppPhone,
   collectWhatsAppPhoneVariants,
@@ -18,7 +19,12 @@ export type WhatsAppThreadPageQuery = {
   phones?: string[];
   beforeSentAt?: string | null;
   limit?: number;
+  companyLineOnly?: boolean;
 };
+
+function applyCompanyLineFilter(q: any, companyLineOnly?: boolean) {
+  return companyLineOnly ? q.or(COMPANY_WHATSAPP_MESSAGE_OR_FILTER) : q;
+}
 
 function looksLikeUuid(value: unknown): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
@@ -70,7 +76,7 @@ export function buildWhatsAppThreadQuery(
     phone?: string | null;
     mobile?: string | null;
   },
-  opts?: { beforeSentAt?: string | null; limit?: number; extraPhones?: Array<string | null | undefined> },
+  opts?: { beforeSentAt?: string | null; limit?: number; extraPhones?: Array<string | null | undefined>; companyLineOnly?: boolean },
 ): WhatsAppThreadPageQuery {
   const isLegacy =
     client.lead_type === 'legacy' || String(client.id ?? '').startsWith('legacy_');
@@ -92,6 +98,7 @@ export function buildWhatsAppThreadQuery(
       phones,
       beforeSentAt: opts?.beforeSentAt ?? null,
       limit: opts?.limit,
+      companyLineOnly: opts?.companyLineOnly,
     };
   }
 
@@ -102,6 +109,7 @@ export function buildWhatsAppThreadQuery(
       phones,
       beforeSentAt: opts?.beforeSentAt ?? null,
       limit: opts?.limit,
+      companyLineOnly: opts?.companyLineOnly,
     };
   }
 
@@ -110,6 +118,7 @@ export function buildWhatsAppThreadQuery(
     phones,
     beforeSentAt: opts?.beforeSentAt ?? null,
     limit: opts?.limit,
+    companyLineOnly: opts?.companyLineOnly,
   };
 }
 
@@ -128,7 +137,10 @@ export async function fetchWhatsAppThreadPage(
   const pageSize = query.limit ?? WHATSAPP_CHAT_MESSAGE_PAGE_SIZE;
   const fetchLimit = pageSize + 1;
 
-  let q = applyThreadIdentityFilter(client.from('whatsapp_messages').select('*'), query);
+  let q = applyCompanyLineFilter(
+    applyThreadIdentityFilter(client.from('whatsapp_messages').select('*'), query),
+    query.companyLineOnly,
+  );
 
   if (query.beforeSentAt) {
     q = q.lt('sent_at', query.beforeSentAt);
@@ -180,12 +192,13 @@ export async function fetchWhatsAppContactThreadPage(
     contactMobile: string;
     beforeSentAt?: string | null;
     limit?: number;
+    companyLineOnly?: boolean;
   },
 ): Promise<WhatsAppThreadPageResult> {
   const pageSize = params.limit ?? WHATSAPP_CHAT_MESSAGE_PAGE_SIZE;
   const fetchLimit = pageSize + 1;
 
-  let q = client.from('whatsapp_messages').select('*');
+  let q = applyCompanyLineFilter(client.from('whatsapp_messages').select('*'), params.companyLineOnly);
   q = applyThreadIdentityFilter(q, {
     leadId: params.leadId,
     legacyId: params.legacyId,
@@ -205,7 +218,7 @@ export async function fetchWhatsAppContactThreadPage(
   }
 
   const dbLimit = pageSize + CONTACT_PHONE_MATCH_BUFFER + 1;
-  let fallbackQ = client.from('whatsapp_messages').select('*');
+  let fallbackQ = applyCompanyLineFilter(client.from('whatsapp_messages').select('*'), params.companyLineOnly);
   fallbackQ = applyThreadIdentityFilter(fallbackQ, {
     leadId: params.leadId,
     legacyId: params.legacyId,
@@ -395,7 +408,10 @@ export async function fetchWhatsAppThreadNewerThan(
   client: SupabaseClient,
   query: WhatsAppThreadPageQuery & { afterSentAt: string },
 ): Promise<any[]> {
-  let q = applyThreadIdentityFilter(client.from('whatsapp_messages').select('*'), query);
+  let q = applyCompanyLineFilter(
+    applyThreadIdentityFilter(client.from('whatsapp_messages').select('*'), query),
+    query.companyLineOnly,
+  );
 
   const { data, error } = await q
     .gt('sent_at', query.afterSentAt)

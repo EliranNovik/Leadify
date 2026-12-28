@@ -17,6 +17,13 @@ const {
 } = require('../lib/whatsappInboundSourceCode');
 const { scheduleVoiceTranscripts, transcribeVoiceMessagesById } = require('../services/whatsappVoiceTranscriptService');
 const { handleCoexistenceChange, accessTokenForPhoneNumber } = require('../services/whatsappCoexistenceService');
+const { maybeAutoCreateLeadForCoexistenceChat } = require('../services/whatsappCoexistenceAutoLeadService');
+const {
+  isWabaOwnNumberChat,
+  staffPhoneSetFromRows,
+  isStaffWhatsAppPhone,
+  restrictMatchesForStaffPhone,
+} = require('../lib/whatsappStaffPhone');
 const { enqueueInboundIntake, handleManualStaffSend } = require('../services/whatsappIntakeWorker');
 const { shouldPauseIntakeAfterOutbound } = require('../lib/whatsappIntakeLifecycle');
 const { requestTickSoon } = require('../services/whatsappIntakeScheduler');
@@ -26,6 +33,32 @@ const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
+
+let staffWhatsAppPhoneCache = { loadedAt: 0, phones: staffPhoneSetFromRows([]), displayByLineId: new Map() };
+
+async function loadStaffWhatsAppPhoneCache() {
+  if (Date.now() - staffWhatsAppPhoneCache.loadedAt < 60 * 1000) {
+    return staffWhatsAppPhoneCache;
+  }
+  const { data, error } = await supabase
+    .from('whatsapp_coexistence_numbers')
+    .select('phone_number_id, display_phone_number');
+  if (error) {
+    console.warn('WhatsApp staff phone lookup failed:', error.message || error);
+    return staffWhatsAppPhoneCache;
+  }
+  const displayByLineId = new Map();
+  for (const row of data || []) {
+    const lineId = String(row.phone_number_id || '').trim();
+    if (lineId) displayByLineId.set(lineId, row.display_phone_number || '');
+  }
+  staffWhatsAppPhoneCache = {
+    loadedAt: Date.now(),
+    phones: staffPhoneSetFromRows(data || []),
+    displayByLineId,
+  };
+  return staffWhatsAppPhoneCache;
+}
 
 // WhatsApp API configuration
 const WHATSAPP_API_URL = 'https://graph.facebook.com/v19.0';
@@ -962,6 +995,20 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
         .find(Boolean);
       if (fallback) phoneNumber = fallback;
     }
+    const staffPhoneCache = await loadStaffWhatsAppPhoneCache();
+    const coexistenceLineId = String(options.businessPhoneNumberId || '').trim();
+    if (coexistenceLineId && coexistenceLineId !== String(PHONE_NUMBER_ID || '').trim()) {
+      const lineDisplayPhone = staffPhoneCache.displayByLineId.get(coexistenceLineId);
+      if (isWabaOwnNumberChat(phoneNumber, lineDisplayPhone)) {
+        console.warn('Skipping WABA history row stored under the business own number', {
+          phoneNumber,
+          coexistenceLineId,
+          whatsappMessageId: whatsappMessageId || null,
+        });
+        return true;
+      }
+    }
+
     if (!phoneNumber) {
       console.warn(
         isSystemNotice
@@ -1185,6 +1232,22 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
           });
         }
       }
+    }
+
+    if (isStaffWhatsAppPhone(incomingNormalized, staffPhoneCache.phones)) {
+      const restricted = restrictMatchesForStaffPhone({
+        staffPhone: incomingNormalized,
+        contacts: allContacts,
+        matchingContactIds: matchingContacts,
+        matchingContactsWithLeads,
+        matchingLeads,
+      });
+      matchingContacts.length = 0;
+      matchingContacts.push(...restricted.matchingContactIds);
+      matchingContactsWithLeads.length = 0;
+      matchingContactsWithLeads.push(...restricted.matchingContactsWithLeads);
+      matchingLeads.length = 0;
+      matchingLeads.push(...restricted.matchingLeads);
     }
 
     // Find the contact profile for this phone number from webhook contacts
@@ -1731,6 +1794,17 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
     if (insertError) {
       console.error('Inbound WhatsApp saved only partially; returning failure so Meta retries:', insertError);
       return false;
+    }
+    if (!isSystemNotice && options.businessPhoneNumberId) {
+      setImmediate(() => {
+        maybeAutoCreateLeadForCoexistenceChat({
+          phoneNumberId: options.businessPhoneNumberId,
+          phone: phoneNumber,
+          senderName: options.direction === 'out' ? '' : senderName,
+        }).catch((error) => {
+          console.warn('WABA auto lead hook failed:', error.message || error);
+        });
+      });
     }
       // Log all saved messages
       const newLeadsCount = messagesToInsert.filter(msg => msg.lead_id).length;
