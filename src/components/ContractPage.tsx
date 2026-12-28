@@ -43,6 +43,7 @@ import {
   type EditorTextRange,
 } from '../lib/tiptapFindHighlight';
 import { JumpHighlightExtension } from '../lib/tiptapJumpHighlightExtension';
+import { sanitizeTiptapDoc } from '../lib/sanitizeTiptapDoc';
 import { extractAiBodyHighlights } from '../lib/aiChangeReview';
 import { getPricePerApplicant } from '../lib/contractPricing';
 import SignaturePad from 'react-signature-canvas';
@@ -293,7 +294,8 @@ function fillPlaceholdersInTiptapContent(content: any, customPricing: any, clien
     return processedArray.filter(item => {
       if (item === undefined || item === null) return false;
       if (item.type === 'text') {
-        return item.text && item.text.trim() !== '';
+        // Keep spaces and newline-only nodes so edit-mode line breaks survive.
+        return typeof item.text === 'string' && item.text.length > 0;
       }
       return true;
     });
@@ -521,8 +523,8 @@ function fillPlaceholdersInTiptapContent(content: any, customPricing: any, clien
     // Don't replace {{date}}, {{text}}, or {{signature}} — renderTiptapContent draws those as fields.
     // Never inject HTML into TipTap text nodes; it is escaped and shown as raw markup.
 
-    // Skip empty text nodes by returning undefined (will be filtered out)
-    if (!text || text.trim() === '') {
+    // Drop only truly empty text. Spaces and newline-only nodes are line breaks.
+    if (text == null || text === '') {
       return undefined;
     }
 
@@ -551,7 +553,8 @@ function cleanTiptapContent(content: any): any {
     return cleanedArray.filter(item => {
       if (item === undefined || item === null) return false;
       if (item.type === 'text') {
-        return item.text && item.text.trim() !== '';
+        // Keep spaces and newline-only nodes so edit-mode line breaks survive.
+        return typeof item.text === 'string' && item.text.length > 0;
       }
       // Always preserve paragraphs - even empty ones represent line breaks
       if (item.type === 'paragraph') {
@@ -562,7 +565,7 @@ function cleanTiptapContent(content: any): any {
   }
 
   if (content.type === 'text') {
-    if (!content.text || content.text.trim() === '') {
+    if (typeof content.text !== 'string' || content.text.length === 0) {
       return null;
     }
     return content;
@@ -576,12 +579,13 @@ function cleanTiptapContent(content: any): any {
       if (filteredContent.length === 0 && content.type !== 'doc') {
         return null;
       }
-      return { ...content, content: filteredContent };
+      const cleaned = { ...content, content: filteredContent };
+      return content.type === 'doc' ? sanitizeTiptapDoc(cleaned) : cleaned;
     }
     return { ...content, content: cleanedContent };
   }
 
-  return content;
+  return content.type === 'doc' ? sanitizeTiptapDoc(content) : content;
 }
 
 // Editor extensions for HTML to TipTap JSON conversion
@@ -665,10 +669,10 @@ function normalizeTiptapContent(content: any): any {
     // Validate that it has a content array
     if (Array.isArray(content.content)) {
       console.log('✅ Valid TipTap JSON structure detected with content array');
-      return content;
+      return sanitizeTiptapDoc(content);
     } else {
       console.warn('⚠️ TipTap doc structure but no content array, adding empty array');
-      return { type: 'doc', content: content.content || [] };
+      return sanitizeTiptapDoc({ type: 'doc', content: content.content || [] });
     }
   }
 
@@ -677,20 +681,20 @@ function normalizeTiptapContent(content: any): any {
     // Check if it's already an array (might be content array directly)
     if (Array.isArray(content)) {
       console.log('⚠️ Content is an array, wrapping in doc');
-      return { type: 'doc', content: content };
+      return sanitizeTiptapDoc({ type: 'doc', content });
     }
 
     // Check if it looks like it might be a single node (has type property)
     if (content.type && content.content !== undefined) {
       // It might be a node, wrap it in a doc
       console.log('⚠️ Content looks like a single node, wrapping in doc');
-      return { type: 'doc', content: [content] };
+      return sanitizeTiptapDoc({ type: 'doc', content: [content] });
     }
 
     // Check if it has a content property that's an array
     if (content.content && Array.isArray(content.content)) {
       console.log('⚠️ Content has content array but no type:doc, wrapping in doc');
-      return { type: 'doc', content: content.content };
+      return sanitizeTiptapDoc({ type: 'doc', content: content.content });
     }
 
     console.error('❌ Unknown content structure - cannot normalize');
@@ -809,6 +813,20 @@ function contractToolbarFocus(editor: Editor) {
   setTimeout(() => editor.commands.focus(), 10);
 }
 
+function sameContractPolicies(a: ContractAiPolicy[], b: ContractAiPolicy[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return a.every((row, index) => {
+    const other = b[index];
+    return (
+      row.id === other.id &&
+      row.title === other.title &&
+      row.summary === other.summary &&
+      row.line === other.line
+    );
+  });
+}
+
 /** Same tags as FIELD_TYPES in ContractPage — used by the rail “+” dropdown. */
 const CONTRACT_INPUT_FIELDS: Array<{ label: string; tag: string }> = [
   { label: 'Text Field (Generic)', tag: '{{text}}' },
@@ -868,10 +886,10 @@ function insertContractInputField(editor: Editor, tag: string) {
   contractToolbarFocus(editor);
 }
 
-function contractRibbonBtnClass(active: boolean) {
+function contractRibbonBtnClass(active: boolean, disabled = false) {
   return [
     'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[3px] border-0 text-[13px] leading-none text-[#323130]',
-    active ? 'bg-[#c5c5c5]' : 'bg-transparent hover:bg-[#e1dfdd]',
+    disabled ? 'cursor-not-allowed opacity-40' : active ? 'bg-[#c5c5c5]' : 'bg-transparent hover:bg-[#e1dfdd]',
   ].join(' ');
 }
 
@@ -1009,31 +1027,46 @@ function ContractRailDropdown({
 }
 
 function ContractEditorToolbar({ editor }: { editor: Editor }) {
+  const [, setToolbarTick] = useState(0);
   const fontFamily = editor.getAttributes('fontFamily').fontFamily || 'Arial';
   const fontSize = editor.getAttributes('fontSize').fontSize || '16px';
+  const canUndo = editor.can().undo();
+  const canRedo = editor.can().redo();
+
+  useEffect(() => {
+    const bumpToolbar = () => setToolbarTick((tick) => tick + 1);
+    editor.on('transaction', bumpToolbar);
+    return () => {
+      editor.off('transaction', bumpToolbar);
+    };
+  }, [editor]);
 
   return (
     <div className="contract-word-ribbon print-hide w-full max-w-full">
       <div className="flex flex-nowrap items-center gap-1 overflow-x-auto px-3 py-1.5 sm:px-4">
         <button
           type="button"
-          className={contractRibbonBtnClass(false)}
+          className={contractRibbonBtnClass(false, !canUndo)}
+          disabled={!canUndo}
           onClick={() => {
             editor.chain().focus().undo().run();
             contractToolbarFocus(editor);
           }}
           title="Undo"
+          aria-label="Undo"
         >
           <ArrowUturnLeftIcon className="h-4 w-4" />
         </button>
         <button
           type="button"
-          className={contractRibbonBtnClass(false)}
+          className={contractRibbonBtnClass(false, !canRedo)}
+          disabled={!canRedo}
           onClick={() => {
             editor.chain().focus().redo().run();
             contractToolbarFocus(editor);
           }}
           title="Redo"
+          aria-label="Redo"
         >
           <ArrowUturnRightIcon className="h-4 w-4" />
         </button>
@@ -1631,9 +1664,13 @@ const ContractPage: React.FC<{
     left: number;
   } | null>(null);
   const feePolicyRequestRef = useRef(0);
+  const feePolicyProofRef = useRef<FeeAgreementProof | null>(null);
+  feePolicyProofRef.current = feePolicyProof;
+  const applyPolicyHighlightRef = useRef<(policyId: string) => void>(() => {});
   const policyHighlightRangeRef = useRef<EditorTextRange | null>(null);
   const activePolicyHighlightIdRef = useRef<string | null>(null);
   const pendingPolicyHighlightRef = useRef<string | null>(null);
+  const policyCheckDirtyRef = useRef(false);
   const pendingReadonlyPinTextRef = useRef<string | null>(null);
   const feeAiWaivedRef = useRef(false);
   const feeGateRetryRef = useRef<null | (() => void)>(null);
@@ -1807,7 +1844,10 @@ const ContractPage: React.FC<{
 
       let found = range && range.from < range.to ? range : null;
       if (!found) {
-        found = highlightExcerptInEditor(editor, excerpt, null, 'selection');
+        found = highlightExcerptInEditor(editor, excerpt, null, 'selection', {
+          select: true,
+          scroll: true,
+        });
       } else {
         setJumpHighlightsInEditor(editor, [{ ...found, kind: 'selection' }]);
       }
@@ -1862,10 +1902,12 @@ const ContractPage: React.FC<{
         toast.error('Contract editor is not ready.');
         return;
       }
-      const item = feePolicyProof?.items.find((row) => row.id === policyId);
+      const proof = feePolicyProofRef.current;
+      const item = proof?.items.find((row) => row.id === policyId);
       const excerpt = displayContractExcerpt(item?.excerpt || '');
       if (!excerpt) {
-        if (!feePolicyProof) {
+        if (!proof) {
+          pendingPolicyHighlightRef.current = policyId;
           toast('Policies are still checking — try again in a moment.');
         } else if (item?.present === false && !item.partial) {
           toast('This policy is missing from the contract. Use Auto fix to add it.');
@@ -1876,7 +1918,11 @@ const ContractPage: React.FC<{
       }
 
       // Replace any previous policy / AI-change / selection highlight (does not auto-expire).
-      const found = highlightExcerptInEditor(editor, excerpt, null, 'policy');
+      const found = highlightExcerptInEditor(editor, excerpt, null, 'policy', {
+        select: false,
+        scroll: true,
+        placeCaret: true,
+      });
       if (!found) {
         toast('Could not find that passage in the visible contract.');
         clearContractHighlights();
@@ -1889,8 +1935,9 @@ const ContractPage: React.FC<{
       setContractHighlightMode('policy');
       placePolicyHighlightAnchor(policyId, found);
     },
-    [editor, feePolicyProof, placePolicyHighlightAnchor, clearContractHighlights],
+    [editor, placePolicyHighlightAnchor, clearContractHighlights],
   );
+  applyPolicyHighlightRef.current = applyPolicyHighlight;
 
   const focusPolicyInContract = useCallback(
     (policyId: string) => {
@@ -1931,7 +1978,11 @@ const ContractPage: React.FC<{
         clearContractHighlights();
         return;
       }
-      const applied = setJumpHighlightsInEditor(editor, ranges);
+      const applied = setJumpHighlightsInEditor(editor, ranges, {
+        select: false,
+        scroll: true,
+        placeCaret: false,
+      });
       if (!applied.length) {
         clearContractHighlights();
         return;
@@ -2010,6 +2061,9 @@ const ContractPage: React.FC<{
       placeSelectionPinOffer(selected);
     };
 
+    const cancelPendingPolicyJump = () => {
+      pendingPolicyHighlightRef.current = null;
+    };
     const onPointerUp = () => {
       window.setTimeout(offerFromSelection, 0);
     };
@@ -2030,16 +2084,19 @@ const ContractPage: React.FC<{
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      cancelPendingPolicyJump();
       if (event.key === 'Enter' || event.key.length === 1 || event.key === 'Backspace' || event.key === 'Delete') {
         setSelectionPinOffer(null);
       }
     };
 
+    dom.addEventListener('mousedown', cancelPendingPolicyJump);
     dom.addEventListener('mouseup', onPointerUp);
     dom.addEventListener('keyup', onKeyUp);
     dom.addEventListener('keydown', onKeyDown);
     editor.on('selectionUpdate', clearOfferIfEmpty);
     return () => {
+      dom.removeEventListener('mousedown', cancelPendingPolicyJump);
       dom.removeEventListener('mouseup', onPointerUp);
       dom.removeEventListener('keyup', onKeyUp);
       dom.removeEventListener('keydown', onKeyDown);
@@ -2060,13 +2117,14 @@ const ContractPage: React.FC<{
 
   useEffect(() => {
     if (!editing || !editor || !pendingPolicyHighlightRef.current) return;
+    if (!feePolicyProof) return;
     const policyId = pendingPolicyHighlightRef.current;
     pendingPolicyHighlightRef.current = null;
     const timer = window.setTimeout(() => {
-      applyPolicyHighlight(policyId);
+      applyPolicyHighlightRef.current(policyId);
     }, 60);
     return () => window.clearTimeout(timer);
-  }, [editing, editor, applyPolicyHighlight, feePolicyProof]);
+  }, [editing, editor, feePolicyProof]);
 
   useEffect(() => {
     if (!policyHighlightAnchor || !editor || !policyHighlightRangeRef.current) return;
@@ -2089,7 +2147,9 @@ const ContractPage: React.FC<{
     setFeePolicyError(null);
     try {
       const { policies } = await loadContractAiContext();
-      if (seq === feePolicyRequestRef.current) setFeePolicies(policies);
+      if (seq === feePolicyRequestRef.current) {
+        setFeePolicies((prev) => (sameContractPolicies(prev, policies) ? prev : policies));
+      }
       const proof = await checkFeeAgreementPolicy(text, policies);
       if (seq === feePolicyRequestRef.current) {
         setFeePolicyProof(proof);
@@ -2111,24 +2171,48 @@ const ContractPage: React.FC<{
   useEffect(() => {
     if (isNonClientContractMode || !editor) return;
     let timer: number | undefined;
+    const runCheck = () => {
+      const text = tiptapJsonToAiText(editor.getJSON());
+      policyCheckDirtyRef.current = false;
+      if (!text.trim()) {
+        setFeePolicyProof(proveFeeAgreementQuotes('', [], feePolicies));
+        return;
+      }
+      void refreshFeePolicy(text).catch(() => {});
+    };
     const schedule = () => {
       if (!editing && !editor.isEditable && !showAiReviewPanel) return;
+      policyCheckDirtyRef.current = true;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        const text = tiptapJsonToAiText(editor.getJSON());
-        if (!text.trim()) {
-          setFeePolicyProof(proveFeeAgreementQuotes('', [], feePolicies));
-          return;
-        }
-        void refreshFeePolicy(text).catch(() => {});
-      }, 1600);
+        // Keep typing uninterrupted: wait until the editor is idle and unfocused.
+        if (editor.isFocused) return;
+        runCheck();
+      }, 8000);
+    };
+    const onBlur = () => {
+      if (!policyCheckDirtyRef.current) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!policyCheckDirtyRef.current) return;
+        runCheck();
+      }, 400);
     };
     editor.on('update', schedule);
+    editor.on('blur', onBlur);
     return () => {
       editor.off('update', schedule);
+      editor.off('blur', onBlur);
       window.clearTimeout(timer);
     };
   }, [editor, editing, feePolicies, isNonClientContractMode, refreshFeePolicy, showAiReviewPanel]);
+
+  const recheckFeePolicyFromEditor = useCallback(() => {
+    if (isNonClientContractMode || !editor) return;
+    const text = tiptapJsonToAiText(editor.getJSON());
+    if (!text.trim()) return;
+    void refreshFeePolicy(text).catch(() => {});
+  }, [editor, isNonClientContractMode, refreshFeePolicy]);
 
   // Background policy auto-check whenever the AI panel is open with contract text.
   useEffect(() => {
@@ -2214,6 +2298,8 @@ const ContractPage: React.FC<{
 
   // Track last content hash to prevent unnecessary updates
   const lastContentHashRef = useRef<string>('');
+  const lastEditSourceRef = useRef<string>('');
+  const lastEditPricingRef = useRef<string>('');
   const readonlyViewCacheRef = useRef<{ key: string; node: React.ReactNode }>({ key: '', node: null });
   const readonlyCacheHitLogsRef = useRef(0);
   const lastEditingStateRef = useRef<boolean>(false);
@@ -3281,6 +3367,7 @@ const ContractPage: React.FC<{
       lastEditingStateRef.current = editing;
       suppressEditorSyncRef.current = true;
       lastContentHashRef.current = `ai-${Date.now()}`;
+      recheckFeePolicyFromEditor();
       if (pending.beforeText != null && pending.afterText != null) {
         window.setTimeout(() => {
           applyAiChangeHighlights(pending.beforeText || '', pending.afterText || '');
@@ -3350,6 +3437,30 @@ const ContractPage: React.FC<{
     // Only update if content hash changed or editing state changed
     const contentChanged = lastContentHashRef.current !== contentHash;
     const editingChanged = lastEditingStateRef.current !== editing;
+    const sourceContentKey = JSON.stringify(content);
+    const pricingKey = customPricing
+      ? JSON.stringify({
+          applicant_count: customPricing.applicant_count,
+          total_amount: customPricing.total_amount,
+          final_amount: customPricing.final_amount,
+          discount_percentage: customPricing.discount_percentage,
+          discount_amount: customPricing.discount_amount,
+          currency: customPricing.currency,
+          pricing_tiers: customPricing.pricing_tiers,
+          payment_plan: customPricing.payment_plan,
+        })
+      : '';
+
+    // Keep the live draft and undo/redo history while the user is editing.
+    if (editing && lastEditingStateRef.current && !editingChanged) {
+      const sourceChanged = lastEditSourceRef.current !== sourceContentKey;
+      const livePricingChanged = lastEditPricingRef.current !== pricingKey;
+      if (!sourceChanged && !livePricingChanged) {
+        editor.setEditable(true);
+        lastContentHashRef.current = contentHash;
+        return;
+      }
+    }
 
     // If we're in edit mode and content hasn't changed, don't update (preserve user edits)
     // BUT: if customPricing changed, we should update placeholders even in edit mode
@@ -3419,6 +3530,8 @@ const ContractPage: React.FC<{
       try {
         editor.commands.setContent(processedContent);
         lastContentHashRef.current = contentHash;
+        lastEditSourceRef.current = sourceContentKey;
+        lastEditPricingRef.current = pricingKey;
       } catch (error) {
         console.error('❌ Error setting editor content:', error);
         console.error('❌ Content that failed:', processedContent);
@@ -3430,7 +3543,7 @@ const ContractPage: React.FC<{
     // Set editability
     editor.setEditable(editing);
     lastEditingStateRef.current = editing;
-  }, [editing, editor, contract, template, customPricing, client, renderKey, applyAiChangeHighlights]);
+  }, [editing, editor, contract, template, customPricing, client, renderKey, applyAiChangeHighlights, recheckFeePolicyFromEditor]);
 
   // No need to track editor updates - let TipTap handle it naturally
 
@@ -3548,6 +3661,7 @@ const ContractPage: React.FC<{
         editor.setEditable(true);
         suppressEditorSyncRef.current = true;
         lastContentHashRef.current = `ai-${Date.now()}`;
+        recheckFeePolicyFromEditor();
         window.setTimeout(() => {
           applyAiChangeHighlights(currentContractText, improvedContractText);
         }, 80);
@@ -3664,6 +3778,7 @@ const ContractPage: React.FC<{
         ]);
         suppressEditorSyncRef.current = true;
         lastContentHashRef.current = `ai-${Date.now()}`;
+        recheckFeePolicyFromEditor();
         window.setTimeout(() => {
           applyAiChangeHighlights(currentContractText, improvedContractText);
         }, 80);
@@ -5551,15 +5666,24 @@ const ContractPage: React.FC<{
           return acc;
         }, text);
 
-        // Handle line breaks after formatting
-        if (typeof formattedText === 'string' && formattedText.includes('\n')) {
-          const lines = formattedText.split('\n');
-          return lines.map((line: string, index: number) => (
+        // Handle line breaks after formatting, including bold/italic runs.
+        if (typeof text === 'string' && text.includes('\n')) {
+          const lines = text.split('\n');
+          const broken = lines.map((line: string, index: number) => (
             <React.Fragment key={keyPrefix + '-line-' + index}>
               {index > 0 && <br />}
               {line}
             </React.Fragment>
           ));
+          return content.marks && content.marks.length > 0
+            ? content.marks.reduce((acc: any, mark: any) => {
+                if (mark.type === 'bold') return <b key={keyPrefix}>{acc}</b>;
+                if (mark.type === 'italic') return <i key={keyPrefix}>{acc}</i>;
+                if (mark.type === 'underline') return <u key={keyPrefix}>{acc}</u>;
+                if (mark.type === 'strike') return <s key={keyPrefix}>{acc}</s>;
+                return acc;
+              }, broken)
+            : broken;
         }
         return formattedText;
       }
@@ -5587,13 +5711,15 @@ const ContractPage: React.FC<{
           paragraphText,
           savedTextAlign,
         );
-        const hasContent = paragraphContent && (typeof paragraphContent === 'string' ? paragraphContent.trim().length > 0 : true);
+        const hasContent = Array.isArray(paragraphContent)
+          ? paragraphContent.some((node) => node != null && node !== false && node !== '')
+          : Boolean(paragraphContent && (typeof paragraphContent === 'string' ? paragraphContent.length > 0 : true));
 
         return (
           <p
             key={keyPrefix}
             className="mb-3"
-            dir={paragraphDir}
+            dir={paragraphDir || 'auto'}
             style={{ textAlign: paragraphAlign }}
           >
             {hasContent ? paragraphContent : <br />}
@@ -6620,15 +6746,24 @@ const ContractPage: React.FC<{
           return acc;
         }, text);
 
-        // Handle line breaks after formatting
-        if (typeof formattedText === 'string' && formattedText.includes('\n')) {
-          const lines = formattedText.split('\n');
-          return lines.map((line: string, index: number) => (
+        // Handle line breaks after formatting, including bold/italic runs.
+        if (typeof text === 'string' && text.includes('\n')) {
+          const lines = text.split('\n');
+          const broken = lines.map((line: string, index: number) => (
             <React.Fragment key={keyPrefix + '-line-' + index}>
               {index > 0 && <br />}
               {line}
             </React.Fragment>
           ));
+          return content.marks && content.marks.length > 0
+            ? content.marks.reduce((acc: any, mark: any) => {
+                if (mark.type === 'bold') return <b key={keyPrefix}>{acc}</b>;
+                if (mark.type === 'italic') return <i key={keyPrefix}>{acc}</i>;
+                if (mark.type === 'underline') return <u key={keyPrefix}>{acc}</u>;
+                if (mark.type === 'strike') return <s key={keyPrefix}>{acc}</s>;
+                return acc;
+              }, broken)
+            : broken;
         }
         return formattedText;
       }
@@ -6649,30 +6784,30 @@ const ContractPage: React.FC<{
     switch (content.type) {
       case 'paragraph': {
         const paragraphContent = renderSignedContractContent(content.content, keyPrefix + '-p');
-        if (paragraphContent && (typeof paragraphContent === 'string' ? paragraphContent.trim() : true)) {
-          // Check if paragraph contains input fields (React elements)
-          const hasInputFields = React.isValidElement(paragraphContent) ||
-            (Array.isArray(paragraphContent) && paragraphContent.some(item => React.isValidElement(item)));
+        const hasContent = Array.isArray(paragraphContent)
+          ? paragraphContent.some((node) => node != null && node !== false && node !== '')
+          : Boolean(paragraphContent && (typeof paragraphContent === 'string' ? paragraphContent.length > 0 : true));
+        const visibleContent = hasContent ? paragraphContent : <br />;
+        // Check if paragraph contains input fields (React elements)
+        const hasInputFields = React.isValidElement(visibleContent) ||
+          (Array.isArray(visibleContent) && visibleContent.some(item => React.isValidElement(item)));
 
-          const paragraphText = extractTextContent(content.content);
-          const savedSignedAlign = content.attrs?.textAlign as string | undefined;
-          const { dir: signedDir, textAlign: signedAlign } = getBlockDirection(
-            paragraphText,
-            savedSignedAlign,
-          );
-          const styleProps = {
-            dir: signedDir,
-            style: { textAlign: signedAlign } as React.CSSProperties,
-          };
+        const paragraphText = extractTextContent(content.content);
+        const savedSignedAlign = content.attrs?.textAlign as string | undefined;
+        const { dir: signedDir, textAlign: signedAlign } = getBlockDirection(
+          paragraphText,
+          savedSignedAlign,
+        );
+        const styleProps = {
+          dir: signedDir,
+          style: { textAlign: signedAlign } as React.CSSProperties,
+        };
 
-          if (hasInputFields) {
-            // Use div instead of p to avoid DOM nesting issues with input fields
-            return <div key={keyPrefix} className="mb-3" {...styleProps}>{paragraphContent}</div>;
-          } else {
-            return <p key={keyPrefix} className="mb-3" {...styleProps}>{paragraphContent}</p>;
-          }
+        if (hasInputFields) {
+          // Use div instead of p to avoid DOM nesting issues with input fields
+          return <div key={keyPrefix} className="mb-3" {...styleProps}>{visibleContent}</div>;
         }
-        return null;
+        return <p key={keyPrefix} className="mb-3" {...styleProps}>{visibleContent}</p>;
       }
       case 'heading': {
         const level = content.attrs?.level || 1;
@@ -7204,7 +7339,10 @@ const ContractPage: React.FC<{
                     key={`edit-content-${editorContentKey}-${renderKey}`}
                     style={{
                       position: 'relative',
-                      minHeight: '400px'
+                      minHeight: '400px',
+                      width: '100%',
+                      maxWidth: '100%',
+                      minWidth: 0,
                     }}
                   >
                     <EditorContent editor={editor} />
@@ -7215,7 +7353,6 @@ const ContractPage: React.FC<{
                 // Wrap in ProseMirror class to match edit mode styling
                 <div
                   className="ProseMirror contract-page-prosemirror"
-                  contentEditable="false"
                   key={`signed-${renderKey}-${customPricing?.final_amount}-${customPricing?.applicant_count}`}
                   dir={
                     isRTL(
@@ -7247,13 +7384,8 @@ const ContractPage: React.FC<{
                 // Wrap in ProseMirror class to match edit mode styling
                 <div
                   className="ProseMirror contract-page-prosemirror"
-                  contentEditable="false"
                   key={`readonly-${renderKey}-${template?.id || 'no-template'}-${contract?.template_id || contract?.custom_pricing?.legacy_template_id || 'no-id'}-${customPricing?.final_amount || 0}-${customPricing?.applicant_count || 0}-${customPricing?.pricing_tiers ? Object.values(customPricing.pricing_tiers).join('-') : ''}`}
-                  dir={
-                    isRTL(extractTextContent(resolveContractBodyContent(contract, template)))
-                      ? 'rtl'
-                      : 'ltr'
-                  }
+                  dir="auto"
                   style={{ minHeight: '100%' }}
                 >
                   {(() => {
@@ -7261,7 +7393,7 @@ const ContractPage: React.FC<{
                     const debugContractRenderStarted = performance.now();
                     // #endregion
                     // Draft employee contracts follow live template; others prefer saved custom_content
-                    let contentToRender = resolveContractBodyContent(contract, template);
+                    let contentToRender = normalizeTiptapContent(resolveContractBodyContent(contract, template));
                     let readonlyKey = '';
 
                     if (contentToRender) {
@@ -7552,7 +7684,9 @@ const ContractPage: React.FC<{
                     : 'Policy highlight actions'
               }
             >
-              {contractHighlightMode === 'policy' && policyHighlightAnchor.policyId ? (
+              {contractHighlightMode === 'policy' &&
+              policyHighlightAnchor.policyId &&
+              feePolicyProof?.items.find((row) => row.id === policyHighlightAnchor.policyId)?.present !== true ? (
                 <button
                   type="button"
                   className={`contract-policy-fix-btn contract-policy-fix-btn--compact${
@@ -8517,10 +8651,40 @@ const ContractPage: React.FC<{
           min-height: 100% !important;
           padding: 1.5rem;
           outline: none;
+          width: 100%;
+          max-width: 100%;
+          min-width: 0;
+          white-space: pre-wrap;
+          overflow-wrap: break-word;
+          word-wrap: break-word;
         }
         /* Card (#contract-print-area) already has padding — avoid double inset */
         #contract-print-area .ProseMirror {
           padding: 0 !important;
+        }
+        #contract-print-area .ProseMirror p,
+        #contract-print-area .ProseMirror h1,
+        #contract-print-area .ProseMirror h2,
+        #contract-print-area .ProseMirror h3,
+        #contract-print-area .ProseMirror h4,
+        #contract-print-area .ProseMirror h5,
+        #contract-print-area .ProseMirror h6,
+        #contract-print-area .ProseMirror li {
+          white-space: pre-wrap;
+          overflow-wrap: break-word;
+          word-wrap: break-word;
+          max-width: 100%;
+        }
+        #contract-print-area .ProseMirror.contract-page-prosemirror,
+        #contract-print-area .ProseMirror.contract-page-prosemirror p,
+        #contract-print-area .ProseMirror.contract-page-prosemirror h1,
+        #contract-print-area .ProseMirror.contract-page-prosemirror h2,
+        #contract-print-area .ProseMirror.contract-page-prosemirror h3,
+        #contract-print-area .ProseMirror.contract-page-prosemirror h4,
+        #contract-print-area .ProseMirror.contract-page-prosemirror h5,
+        #contract-print-area .ProseMirror.contract-page-prosemirror h6,
+        #contract-print-area .ProseMirror.contract-page-prosemirror li {
+          white-space: normal;
         }
         /* Policy / AI jump highlights (non-destructive decorations) */
         .ProseMirror .rmq-jump-highlight {
@@ -8582,9 +8746,17 @@ const ContractPage: React.FC<{
           unicode-bidi: isolate !important;
         }
         
+        /* Keep list indent identical in edit (dir="auto") and read (dir="ltr"/"rtl"). */
+        .ProseMirror ul,
+        .ProseMirror ol {
+          margin: 0;
+          padding-left: 0;
+          padding-right: 0;
+        }
+
         .ProseMirror ul[dir="rtl"],
         .ProseMirror ol[dir="rtl"] {
-          padding-right: 2rem;
+          padding-right: 0;
           padding-left: 0;
           text-align: right;
           direction: rtl;
@@ -8592,10 +8764,29 @@ const ContractPage: React.FC<{
         
         .ProseMirror ul[dir="ltr"],
         .ProseMirror ol[dir="ltr"] {
-          padding-left: 2rem;
+          padding-left: 0;
           padding-right: 0;
           text-align: left;
           direction: ltr;
+        }
+
+        .ProseMirror ul[dir="auto"],
+        .ProseMirror ol[dir="auto"] {
+          padding-left: 0;
+          padding-right: 0;
+        }
+
+        .ProseMirror li > p,
+        .ProseMirror.contract-page-prosemirror li > p {
+          margin-top: 0 !important;
+          margin-bottom: 0 !important;
+        }
+
+        .ProseMirror.contract-page-prosemirror p:empty,
+        .ProseMirror.contract-page-prosemirror li > p:empty,
+        .ProseMirror.contract-page-prosemirror p:has(> br:only-child),
+        .ProseMirror.contract-page-prosemirror li > p:has(> br:only-child) {
+          min-height: 1.75em;
         }
         
         /* Auto-detect direction for Hebrew/Arabic */
@@ -8610,23 +8801,23 @@ const ContractPage: React.FC<{
         }
         
         /* Ensure read-only mode has identical styling to edit mode */
-        .ProseMirror[contenteditable="false"] {
+        .ProseMirror.contract-page-prosemirror {
           padding: 0 !important;
           margin: 0 !important;
           min-height: 0 !important;
         }
         
-        .ProseMirror[contenteditable="false"] p {
+        .ProseMirror.contract-page-prosemirror p {
           margin-bottom: 0.75rem !important;
           margin-top: 0 !important;
         }
         
-        .ProseMirror[contenteditable="false"] p:last-child {
+        .ProseMirror.contract-page-prosemirror > p:last-child {
           margin-bottom: 0 !important;
         }
         
         /* Style {{text}} and {{signature}} placeholders like legal form blanks */
-        .ProseMirror[contenteditable="false"] .text-field-placeholder {
+        .ProseMirror.contract-page-prosemirror .text-field-placeholder {
           display: inline-block;
           min-width: 140px;
           height: auto;
@@ -8641,7 +8832,7 @@ const ContractPage: React.FC<{
           font-style: italic;
         }
         
-        .ProseMirror[contenteditable="false"] .signature-placeholder {
+        .ProseMirror.contract-page-prosemirror .signature-placeholder {
           display: inline-block;
           min-width: 200px;
           height: 72px;
@@ -8653,7 +8844,7 @@ const ContractPage: React.FC<{
           position: relative;
         }
         
-        .ProseMirror[contenteditable="false"] .signature-placeholder::after {
+        .ProseMirror.contract-page-prosemirror .signature-placeholder::after {
           content: "Sign here";
           position: absolute;
           bottom: 8px;

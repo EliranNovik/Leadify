@@ -1,3 +1,4 @@
+const { refreshBlockedEmailSenders, isDbBlockedEmailSender } = require('../lib/blockedEmailSenders');
 const mailboxTokenService = require('./mailboxTokenService');
 const mailboxStateService = require('./mailboxStateService');
 const graphAuthService = require('./graphAuthService');
@@ -98,7 +99,7 @@ const shouldFilterEmail = (email) => {
   const normalized = normalise(email);
   
   // Check if email is in blocked list
-  if (BLOCKED_SENDER_EMAILS.has(normalized)) {
+  if (BLOCKED_SENDER_EMAILS.has(normalized) || isDbBlockedEmailSender(normalized)) {
     return true;
   }
   
@@ -2160,6 +2161,7 @@ class GraphMailboxSyncService {
 
     const OFFICE_EMAIL = 'office@lawoffice.org.il';
     const LEADS_EMAIL = 'leads@lawoffice.org.il';
+    await refreshBlockedEmailSenders();
     const prepared = [];
     let filteredOut = 0;
 

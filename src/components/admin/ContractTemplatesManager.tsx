@@ -1517,6 +1517,10 @@ const ContractTemplatesManager: React.FC = () => {
           // Detect if paragraph contains RTL text
           const paragraphText = node.content?.map((n: any) => n.text || '').join('') || '';
           const isRTLParagraph = isRTL(paragraphText);
+          const paragraphChildren = node.content?.map((n: any, i: number) => renderNode(n, key + '-' + i));
+          const hasParagraphContent = Array.isArray(paragraphChildren)
+            ? paragraphChildren.some((child: any) => child != null && child !== false && child !== '')
+            : Boolean(paragraphChildren);
           return (
             <p 
               key={key} 
@@ -1526,7 +1530,7 @@ const ContractTemplatesManager: React.FC = () => {
                 direction: isRTLParagraph ? 'rtl' : 'ltr'
               }}
             >
-              {node.content?.map((n: any, i: number) => renderNode(n, key + '-' + i))}
+              {hasParagraphContent ? paragraphChildren : <br />}
             </p>
           );
         case 'heading':
@@ -2284,6 +2288,9 @@ const ContractTemplatesManager: React.FC = () => {
                   height: 100% !important;
                   padding: 1.5rem;
                   outline: none;
+                  white-space: pre-wrap;
+                  overflow-wrap: break-word;
+                  word-wrap: break-word;
                 }
                 .tiptap-editor-container {
                   height: 100%;
@@ -2327,19 +2334,30 @@ const ContractTemplatesManager: React.FC = () => {
                   text-align: left !important;
                   direction: ltr !important;
                 }
+                .ProseMirror ul,
+                .ProseMirror ol {
+                  margin: 0;
+                  padding-left: 0;
+                  padding-right: 0;
+                }
                 .ProseMirror ul[dir="rtl"],
                 .ProseMirror ol[dir="rtl"] {
-                  padding-right: 2rem;
+                  padding-right: 0;
                   padding-left: 0;
                   text-align: right;
                   direction: rtl;
                 }
                 .ProseMirror ul[dir="ltr"],
                 .ProseMirror ol[dir="ltr"] {
-                  padding-left: 2rem;
+                  padding-left: 0;
                   padding-right: 0;
                   text-align: left;
                   direction: ltr;
+                }
+                .ProseMirror ul[dir="auto"],
+                .ProseMirror ol[dir="auto"] {
+                  padding-left: 0;
+                  padding-right: 0;
                 }
                 /* Auto-detect direction for Hebrew/Arabic */
                 .ProseMirror p,

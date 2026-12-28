@@ -6,6 +6,7 @@ import {
 } from './feeAgreementPolicy';
 import { loadContractAiContext, type ContractAiPolicy } from './contractAiDirectives';
 import { loadRmqAiSharedAdminContext } from './rmqAiV1/sharedAdminContext';
+import { sanitizeTiptapDoc } from './sanitizeTiptapDoc';
 
 export type LeadMeetingSummary = {
   id: number;
@@ -260,7 +261,7 @@ function parseBlockLine(line: string): TiptapNode | null {
     const inline = parseMarkedInline(bulletMatch[1]);
     return {
       type: 'listItem',
-      content: inline.length ? inline : [{ type: 'paragraph', content: [] }],
+      content: [{ type: 'paragraph', content: inline.length ? inline : undefined }],
     };
   }
 
@@ -531,7 +532,7 @@ export function aiTextToTiptapDoc(aiText: string, originalDoc?: unknown): Tiptap
         if (!isInlineEditableBlock(block)) return;
         block.content = inlineNodesFromBlockText(aiBlocks[index]);
       });
-      return original;
+      return sanitizeTiptapDoc(original);
     }
   }
 
@@ -542,15 +543,15 @@ export function aiTextToTiptapDoc(aiText: string, originalDoc?: unknown): Tiptap
       tiptapJsonToAiText(originalDoc),
       tiptapJsonToAiText(parsed),
     );
-    return markedAiTextToTiptapDoc(doubleRestored);
+    return sanitizeTiptapDoc(markedAiTextToTiptapDoc(doubleRestored));
   }
 
-  return parsed;
+  return sanitizeTiptapDoc(parsed);
 }
 
 /** @deprecated Use aiTextToTiptapDoc — strips formatting. */
 export function plainTextToTiptapDoc(text: string): TiptapDoc {
-  return markedAiTextToTiptapDoc(text);
+  return sanitizeTiptapDoc(markedAiTextToTiptapDoc(text));
 }
 
 export type ImproveContractInput = {

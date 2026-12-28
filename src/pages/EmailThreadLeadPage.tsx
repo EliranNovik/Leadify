@@ -1,10 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { supabase } from '../lib/supabase';
 import { extractParenthesizedSourceCode } from '../lib/whatsappInboundSourceCode';
 import { fetchAiMessageSuggestion } from '../lib/aiMessageSuggestion';
 import { toast } from 'react-hot-toast';
 import { buildOutgoingHtmlWithSignature } from '../lib/emailSignature';
-import { convertBodyToHtml } from '../lib/emailBodyHtml';
+import { convertBodyToHtml, formatPlainEmailParagraphs, htmlToEmailDraftText } from '../lib/emailBodyHtml';
+import ContractAiReviewPanel, { type ContractAiReviewMessage } from '../components/ContractAiReviewPanel';
+import { resolveLeadIdForComposeAi, runEmailComposeAiChat } from '../lib/emailComposeAiChat';
+import { EMAIL_AI_QUICK_ACTIONS } from '../lib/aiProfessionalWriting';
+import { useComposeAiTypewriter } from '../components/signature/ComposeAiEmptyPrompt';
+import { scopeEmailAiRemarksToSelection } from '../lib/emailWritingQuality';
 import { sendEmailViaBackend, downloadAttachmentFromBackend, fetchEmailBodyFromBackend } from '../lib/mailboxApi';
 import EmailSentSuccessModal from '../components/EmailSentSuccessModal';
 import { ComposeAttachmentPreviews } from '../components/signature/ComposeAttachmentPreviews';
@@ -49,6 +55,14 @@ import {
   SparklesIcon,
   TrashIcon,
   InboxIcon,
+  ArchiveBoxIcon,
+  ArchiveBoxArrowDownIcon,
+  NoSymbolIcon,
+  FolderIcon,
+  FolderPlusIcon,
+  ChevronLeftIcon,
+  EllipsisHorizontalIcon,
+  PencilSquareIcon,
 } from '@heroicons/react/24/outline';
 import {
   EmailContentWithErrorHandling,
@@ -64,6 +78,24 @@ import {
   keepEmailLeadsThreadItem,
   startOfTodayOfficeIso,
 } from '../lib/emailLeadsTestSenders';
+import {
+  archiveEmailLeadSender,
+  fetchArchivedEmailLeadSenders,
+  isMissingEmailLeadsRelation,
+  unarchiveEmailLeadSender,
+} from '../lib/emailLeadsArchive';
+import {
+  blockEmailLeadSender,
+  fetchBlockedEmailSenders,
+} from '../lib/blockedEmailSenders';
+import {
+  createEmailLeadFolder,
+  fetchEmailLeadFolderItems,
+  fetchEmailLeadFolders,
+  moveEmailLeadToFolder,
+  renameEmailLeadFolder,
+  type EmailLeadFolder,
+} from '../lib/emailLeadFolders';
 
 type EmailReadFilter = 'all' | 'unread' | 'read';
 
@@ -186,6 +218,57 @@ function senderEmailLookupValues(email: string | null | undefined): string[] {
   if (!raw) return [];
   const lower = raw.toLowerCase();
   return Array.from(new Set([raw, lower]));
+}
+
+function toNumericEmailIds(values: unknown[]): number[] {
+  return Array.from(
+    new Set(
+      values
+        .map((value) => {
+          if (typeof value === 'number' && Number.isFinite(value)) return value;
+          const text = String(value ?? '').trim();
+          if (!text || text.startsWith('local-') || !/^\d+$/.test(text)) return null;
+          const numeric = Number(text);
+          return Number.isSafeInteger(numeric) ? numeric : null;
+        })
+        .filter((value): value is number => value != null),
+    ),
+  );
+}
+
+function threadEmailIds(lead: EmailLead | null | undefined, openMessages: Array<{ id?: string | number | null; db_id?: string | number | null }>): number[] {
+  return toNumericEmailIds([
+    ...((lead?.recentEmails || []).map((email: { id?: unknown }) => email?.id)),
+    ...openMessages.map((message) => message.db_id ?? message.id),
+  ]);
+}
+
+async function linkSenderEmailsToLead({
+  senderEmail,
+  knownIds,
+  clientId = null,
+  legacyId = null,
+}: {
+  senderEmail: string;
+  knownIds: number[];
+  clientId?: string | null;
+  legacyId?: string | number | null;
+}) {
+  const patch = { client_id: clientId, legacy_id: legacyId };
+  if (knownIds.length > 0) {
+    const { error } = await supabase.from('emails').update(patch).in('id', knownIds);
+    if (error) return error;
+  }
+  const lookupValues = senderEmailLookupValues(senderEmail);
+  if (!lookupValues.length) return null;
+  const { error } = await supabase
+    .from('emails')
+    .update(patch)
+    .in('sender_email', lookupValues)
+    .eq('direction', 'incoming')
+    .is('client_id', null)
+    .is('legacy_id', null);
+  return error;
 }
 
 function normalizeSenderEmail(email: string | null | undefined): string {
@@ -375,24 +458,8 @@ type EntryEmailSnippet = {
   db_id?: string | number | null;
 };
 
-/** The client's first email to the office inbox, subject plus body. */
-async function entryEmailSourceText(lead: EmailLead, openMessages: EntryEmailSnippet[]): Promise<string> {
+function localEntryEmailSourceText(lead: EmailLead, openMessages: EntryEmailSnippet[]): string {
   const sender = lead.sender_email.toLowerCase().trim();
-  const { data } = await supabase
-    .from('emails')
-    .select('id, subject, body_preview, body_html, sent_at, recipient_list, sender_email')
-    .eq('direction', 'incoming')
-    .in('sender_email', senderEmailLookupValues(lead.sender_email))
-    .order('sent_at', { ascending: true })
-    .limit(15);
-  const stored =
-    (data || []).find((row) =>
-      String(row.recipient_list || '').toLowerCase().includes(OFFICE_INBOX_EMAIL),
-    ) || (data || [])[0];
-  if (stored) {
-    return `${stored.subject || ''}\n${plainEmailText(stored.body_html || stored.body_preview)}`;
-  }
-
   const rows: Array<{ sentAt: number; subject: string; body: string }> = [];
   const push = (row: EntryEmailSnippet) => {
     if (String(row.direction || 'incoming').toLowerCase() === 'outgoing') return;
@@ -411,6 +478,26 @@ async function entryEmailSourceText(lead: EmailLead, openMessages: EntryEmailSni
   const first = rows[0];
   if (!first) return '';
   return `${first.subject}\n${first.body}`;
+}
+
+/** The client's first email to the office inbox, subject plus body. */
+async function entryEmailSourceText(lead: EmailLead, openMessages: EntryEmailSnippet[]): Promise<string> {
+  const local = localEntryEmailSourceText(lead, openMessages);
+  if (local.trim()) return local;
+
+  const { data } = await supabase
+    .from('emails')
+    .select('id, subject, body_preview, sent_at, recipient_list, sender_email')
+    .eq('direction', 'incoming')
+    .in('sender_email', senderEmailLookupValues(lead.sender_email))
+    .order('sent_at', { ascending: true })
+    .limit(8);
+  const stored =
+    (data || []).find((row) =>
+      String(row.recipient_list || '').toLowerCase().includes(OFFICE_INBOX_EMAIL),
+    ) || (data || [])[0];
+  if (!stored) return '';
+  return `${stored.subject || ''}\n${plainEmailText(stored.body_preview)}`;
 }
 
 async function resolveActiveLeadSource(code: number): Promise<{ id: number; name: string } | null> {
@@ -921,6 +1008,23 @@ const EmailThreadLeadPage: React.FC = () => {
   const [leadSearchResults, setLeadSearchResults] = useState<any[]>([]);
   const [isSearchingLeads, setIsSearchingLeads] = useState(false);
   const [actionType, setActionType] = useState<'sublead' | 'contact' | null>(null);
+  const [convertingLead, setConvertingLead] = useState(false);
+  const convertingLeadRef = useRef(false);
+  const [showArchivedView, setShowArchivedView] = usePersistedState('email_leads_showArchived', false);
+  const [archivedSenders, setArchivedSenders] = useState<Set<string>>(new Set());
+  const [blockedSenders, setBlockedSenders] = useState<Set<string>>(new Set());
+  const blockedSendersRef = useRef<Set<string>>(new Set());
+  blockedSendersRef.current = blockedSenders;
+  const [folders, setFolders] = useState<EmailLeadFolder[]>([]);
+  const [folderBySender, setFolderBySender] = useState<Map<string, string>>(new Map());
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [showAllFoldersMenu, setShowAllFoldersMenu] = useState(false);
+  const [showCreateFolderModal, setShowCreateFolderModal] = useState(false);
+  const [editingFolder, setEditingFolder] = useState<EmailLeadFolder | null>(null);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [showMoveFolderModal, setShowMoveFolderModal] = useState(false);
+  const [movingToFolder, setMovingToFolder] = useState(false);
 
   // Connected leads and contacts state
   const [connectedLeads, setConnectedLeads] = useState<Array<{ id: string; lead_number: string; name: string; isLegacy: boolean }>>([]);
@@ -944,6 +1048,24 @@ const EmailThreadLeadPage: React.FC = () => {
   const [isLoadingAI, setIsLoadingAI] = useState(false);
   const [aiSuggestions, setAiSuggestions] = useState<string[]>([]);
   const [showAISuggestions, setShowAISuggestions] = useState(false);
+  const [composeAiTypewriting, setComposeAiTypewriting] = useState(false);
+  const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [aiChatMessages, setAiChatMessages] = useState<ContractAiReviewMessage[]>([]);
+  const [aiChatRemarks, setAiChatRemarks] = useState('');
+  const [aiChatApplying, setAiChatApplying] = useState(false);
+  const [aiChatThinking, setAiChatThinking] = useState<string | null>(null);
+  const [emailAiScopeSelection, setEmailAiScopeSelection] = useState<{
+    text: string;
+    from: number;
+    to: number;
+  } | null>(null);
+  const [emailAiSelectionPinOffer, setEmailAiSelectionPinOffer] = useState<{
+    text: string;
+    from: number;
+    to: number;
+    top: number;
+    left: number;
+  } | null>(null);
   const [showSubjectInput, setShowSubjectInput] = useState(false);
   const [downloadingAttachments, setDownloadingAttachments] = useState<Record<string, boolean>>({});
   const [userId, setUserId] = useState<string | null>(null);
@@ -956,6 +1078,24 @@ const EmailThreadLeadPage: React.FC = () => {
   >({});
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const subjectInputRef = useRef<HTMLInputElement>(null);
+  const { typewrite: typewriteComposeAi, cancel: cancelComposeAiTypewrite } = useComposeAiTypewriter(
+    setNewMessage,
+  );
+  const playComposeAiTypewrite = useCallback(
+    (nextBody: string) => {
+      const previous = htmlToEmailDraftText(newMessage) || String(newMessage || '');
+      const nextDraft = formatPlainEmailParagraphs(
+        /<a\s+[^>]*href=/i.test(nextBody) || /data-contract-preview/i.test(nextBody)
+          ? htmlToEmailDraftText(nextBody)
+          : nextBody,
+      );
+      typewriteComposeAi(nextDraft, {
+        from: previous,
+        onActiveChange: setComposeAiTypewriting,
+      });
+    },
+    [newMessage, typewriteComposeAi],
+  );
 
   const dispatchEmailUnreadCount = useCallback(async () => {
     try {
@@ -1238,7 +1378,7 @@ const EmailThreadLeadPage: React.FC = () => {
     if (!normalizedEmail) return true;
 
     // Check if email is in blocked list
-    if (BLOCKED_SENDER_EMAILS.has(normalizedEmail)) {
+    if (BLOCKED_SENDER_EMAILS.has(normalizedEmail) || blockedSendersRef.current.has(normalizedEmail)) {
       return true;
     }
 
@@ -1320,6 +1460,14 @@ const EmailThreadLeadPage: React.FC = () => {
     async (options?: { quiet?: boolean; bypassCache?: boolean }) => {
       const quiet = Boolean(options?.quiet);
       const bypassCache = Boolean(options?.bypassCache);
+
+      try {
+        const blocked = await fetchBlockedEmailSenders();
+        blockedSendersRef.current = blocked;
+        setBlockedSenders(blocked);
+      } catch (error) {
+        console.warn('Could not refresh blocked email senders:', error);
+      }
 
       if (!bypassCache) {
         const cached = readEmailSidepanelCache<OfficeInboxCache>(OFFICE_INBOX_CACHE_KEY);
@@ -1472,8 +1620,75 @@ const EmailThreadLeadPage: React.FC = () => {
     void fetchEmailLeads();
   }, [fetchEmailLeads]);
 
-  // Filter leads based on search + read/unread
+  useEffect(() => {
+    let cancelled = false;
+    const loadArchiveAndBlocks = async () => {
+      try {
+        const [archived, blocked, nextFolders, nextFolderItems] = await Promise.all([
+          fetchArchivedEmailLeadSenders(),
+          fetchBlockedEmailSenders(),
+          fetchEmailLeadFolders(),
+          fetchEmailLeadFolderItems(),
+        ]);
+        if (cancelled) return;
+        setArchivedSenders(archived);
+        setBlockedSenders(blocked);
+        blockedSendersRef.current = blocked;
+        setFolders(nextFolders);
+        setFolderBySender(nextFolderItems);
+        if (blocked.size > 0) {
+          setLeads((prev) => prev.filter((lead) => !blocked.has(String(lead.sender_email || '').toLowerCase().trim())));
+        }
+      } catch (error) {
+        console.error('Failed to load email archive or block list:', error);
+      }
+    };
+    void loadArchiveAndBlocks();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedLead?.sender_email) return;
+    const archived = archivedSenders.has(selectedLead.sender_email.toLowerCase().trim());
+    const folderId = folderBySender.get(selectedLead.sender_email.toLowerCase().trim()) || null;
+    const visibleInList = showArchivedView
+      ? archived
+      : !archived && (selectedFolderId ? folderId === selectedFolderId : !folderId);
+    if (!visibleInList) {
+      setSelectedLead(null);
+      setShowChat(false);
+      setMessages([]);
+    }
+  }, [showArchivedView, archivedSenders, selectedLead?.sender_email, folderBySender, selectedFolderId]);
+
+  const leadIsArchived = (lead: EmailLead) =>
+    archivedSenders.has(String(lead.sender_email || '').toLowerCase().trim());
+  const leadFolderId = (lead: EmailLead) =>
+    folderBySender.get(String(lead.sender_email || '').toLowerCase().trim()) || null;
+  const selectedFolder = folders.find((folder) => folder.id === selectedFolderId) || null;
+  const visibleFolders = folders.slice(0, 6);
+  const folderStats = (folderId: string) => {
+    const folderLeads = leads.filter((lead) => !leadIsArchived(lead) && leadFolderId(lead) === folderId);
+    return {
+      count: folderLeads.length,
+      hasUnread: folderLeads.some((lead) => (lead.unread_count || 0) > 0),
+    };
+  };
+
+  // Filter leads based on search + read/unread + archive + folder
   const filteredLeads = leads.filter((lead) => {
+    const archived = leadIsArchived(lead);
+    if (showArchivedView ? !archived : archived) return false;
+    if (!showArchivedView) {
+      const folderId = leadFolderId(lead);
+      if (selectedFolderId) {
+        if (folderId !== selectedFolderId) return false;
+      } else if (folderId) {
+        return false;
+      }
+    }
     if (!leadMatchesReadFilter(lead, readFilter)) return false;
     if (!searchTerm.trim()) return true;
     const q = searchTerm.toLowerCase();
@@ -1483,6 +1698,11 @@ const EmailThreadLeadPage: React.FC = () => {
       lead.last_subject?.toLowerCase().includes(q)
     );
   });
+  const inboxLeadCount = leads.filter((lead) => !leadIsArchived(lead) && !leadFolderId(lead)).length;
+  const archivedLeadCount = leads.filter((lead) => leadIsArchived(lead)).length;
+  const folderLeadCount = selectedFolderId
+    ? leads.filter((lead) => !leadIsArchived(lead) && leadFolderId(lead) === selectedFolderId).length
+    : 0;
 
   const fetchMessages = useCallback(async (options?: { quiet?: boolean; bypassCache?: boolean }) => {
     const selectedLead = selectedLeadRef.current;
@@ -2400,12 +2620,20 @@ const EmailThreadLeadPage: React.FC = () => {
       setAttachments([]);
       setShowAISuggestions(false);
       setAiSuggestions([]);
+      cancelComposeAiTypewrite();
+      setComposeAiTypewriting(false);
+      setAiChatOpen(false);
+      setAiChatMessages([]);
+      setAiChatRemarks('');
+      setAiChatThinking(null);
+      setEmailAiScopeSelection(null);
+      setEmailAiSelectionPinOffer(null);
       // Message loading is owned by fetchMessages — do NOT setChatLoading(true) here
       // (that races after fetchMessages and leaves the spinner stuck).
       setComposeToRecipients([selectedLead.sender_email].filter(Boolean));
       setComposeCcRecipients([]);
       if (textareaRef.current) {
-        textareaRef.current.style.height = '40px';
+        textareaRef.current.style.height = '64px';
       }
       setShowSubjectInput(false);
     } else {
@@ -2414,15 +2642,24 @@ const EmailThreadLeadPage: React.FC = () => {
       setThreadLoadingMore(false);
       setComposeToRecipients([]);
       setComposeCcRecipients([]);
+      cancelComposeAiTypewrite();
+      setComposeAiTypewriting(false);
+      setAiChatOpen(false);
+      setAiChatMessages([]);
+      setAiChatRemarks('');
+      setAiChatThinking(null);
+      setEmailAiScopeSelection(null);
+      setEmailAiSelectionPinOffer(null);
     }
-  }, [selectedLead]);
+  }, [selectedLead, cancelComposeAiTypewrite]);
 
   const adjustTextareaHeight = useCallback(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
-    textarea.style.height = '40px';
-    const maxHeight = isMobile ? 160 : 200;
-    const next = Math.min(Math.max(textarea.scrollHeight, 40), maxHeight);
+    const minHeight = isMobile ? 56 : 64;
+    const maxHeight = isMobile ? 240 : 320;
+    textarea.style.height = `${minHeight}px`;
+    const next = Math.min(Math.max(textarea.scrollHeight, minHeight), maxHeight);
     textarea.style.height = `${next}px`;
     textarea.style.overflowY = textarea.scrollHeight > maxHeight ? 'auto' : 'hidden';
   }, [isMobile]);
@@ -2575,7 +2812,162 @@ const EmailThreadLeadPage: React.FC = () => {
   };
 
   const handleMessageChange = (value: string) => {
+    cancelComposeAiTypewrite();
     setNewMessage(value);
+  };
+
+  const composeAiLead = connectedLeads[0] || null;
+  const composeAiLeadIds = composeAiLead
+    ? resolveLeadIdForComposeAi({
+        id: composeAiLead.id,
+        lead_type: composeAiLead.isLegacy ? 'legacy' : null,
+      })
+    : null;
+
+  const clearEmailAiSelectionScope = useCallback(() => {
+    setEmailAiScopeSelection(null);
+    setEmailAiSelectionPinOffer(null);
+  }, []);
+
+  const readTextareaSelectionForPin = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return null;
+    const from = el.selectionStart ?? 0;
+    const to = el.selectionEnd ?? 0;
+    if (to - from < 12) return null;
+    const text = String(el.value || '')
+      .slice(from, to)
+      .replace(/\u00a0/g, ' ')
+      .trim();
+    if (text.length < 12) return null;
+    return { from, to, text };
+  }, []);
+
+  const placeEmailAiSelectionPinOffer = useCallback(
+    (selected: { from: number; to: number; text: string }) => {
+      if (
+        emailAiScopeSelection &&
+        emailAiScopeSelection.text === selected.text &&
+        emailAiScopeSelection.from === selected.from &&
+        emailAiScopeSelection.to === selected.to
+      ) {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      const el = textareaRef.current;
+      const width = 148;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const left = Math.min(
+          window.innerWidth - width - 12,
+          Math.max(12, rect.left + Math.min(rect.width / 2, 160) - width / 2),
+        );
+        const top = Math.max(12, rect.top - 40);
+        setEmailAiSelectionPinOffer({ ...selected, top, left });
+        return;
+      }
+      setEmailAiSelectionPinOffer({ ...selected, top: 88, left: 24 });
+    },
+    [emailAiScopeSelection],
+  );
+
+  const pinComposeSelectionForAi = useCallback(
+    (override?: { from: number; to: number; text: string } | null) => {
+      const selected = override || readTextareaSelectionForPin();
+      if (!selected?.text) return;
+      setEmailAiSelectionPinOffer(null);
+      setEmailAiScopeSelection(selected);
+      setAiChatOpen(true);
+    },
+    [readTextareaSelectionForPin],
+  );
+
+  useEffect(() => {
+    if (!selectedLead) return;
+    const el = textareaRef.current;
+    if (!el) return;
+
+    const offerFromSelection = () => {
+      const selected = readTextareaSelectionForPin();
+      if (!selected) {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      placeEmailAiSelectionPinOffer(selected);
+    };
+
+    const onPointerUp = () => {
+      window.setTimeout(offerFromSelection, 0);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setEmailAiSelectionPinOffer(null);
+        return;
+      }
+      if (event.key === 'Shift' || event.shiftKey || event.key.startsWith('Arrow')) {
+        window.setTimeout(offerFromSelection, 0);
+      }
+    };
+
+    el.addEventListener('mouseup', onPointerUp);
+    el.addEventListener('keyup', onKeyUp);
+    return () => {
+      el.removeEventListener('mouseup', onPointerUp);
+      el.removeEventListener('keyup', onKeyUp);
+    };
+  }, [selectedLead, newMessage, readTextareaSelectionForPin, placeEmailAiSelectionPinOffer]);
+
+  const handleApplyEmailAiChat = async (remarksOverride?: string) => {
+    const rawRemarks = (remarksOverride ?? aiChatRemarks).trim();
+    if (!rawRemarks || aiChatApplying) return;
+    const scopedText = emailAiScopeSelection?.text?.trim() || '';
+    const remarks = scopedText
+      ? scopeEmailAiRemarksToSelection(rawRemarks, scopedText)
+      : rawRemarks;
+    setAiChatApplying(true);
+    setAiChatThinking('Reading the case and your request…');
+    setAiChatMessages((prev) => [
+      ...prev,
+      {
+        role: 'user',
+        content: scopedText ? `${rawRemarks}\n\n(Scoped to highlighted section)` : rawRemarks,
+      },
+    ]);
+    setAiChatRemarks('');
+    try {
+      const result = await runEmailComposeAiChat({
+        remarks,
+        subject,
+        body: newMessage,
+        clientName: selectedLead?.sender_name || selectedLead?.sender_email,
+        leadNumber: composeAiLead?.lead_number ?? null,
+        leadId: composeAiLeadIds?.leadId ?? null,
+        isLegacy: composeAiLeadIds?.isLegacy,
+        chatHistory: aiChatMessages,
+        onThinking: setAiChatThinking,
+      });
+      if (result.intent === 'action') {
+        if (result.subject) setSubject(result.subject);
+        if (typeof result.body === 'string') {
+          playComposeAiTypewrite(result.body);
+        }
+        clearEmailAiSelectionScope();
+      }
+      setAiChatMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          kind: result.intent === 'question' ? 'answer' : 'change',
+          content: result.summary,
+        },
+      ]);
+    } catch (err) {
+      console.error(err);
+      toast.error(err instanceof Error ? err.message : 'AI request failed');
+    } finally {
+      setAiChatApplying(false);
+      setAiChatThinking(null);
+    }
   };
 
   const handleAttachmentDownload = async (message: EmailMessage, attachment: any) => {
@@ -2903,14 +3295,224 @@ const EmailThreadLeadPage: React.FC = () => {
     }
   }, [selectedLead, messages]);
 
+  const closeSelectedEmailThread = () => {
+    setSelectedLead(null);
+    setMessages([]);
+    setShowChat(false);
+    setShowActionDropdown(false);
+  };
+
+  const handleArchiveEmailThread = async () => {
+    if (!selectedLead?.sender_email) {
+      toast.error('Select a conversation first');
+      return;
+    }
+    const senderEmail = selectedLead.sender_email.toLowerCase().trim();
+    setShowActionDropdown(false);
+    try {
+      await archiveEmailLeadSender(senderEmail);
+      setArchivedSenders((prev) => new Set(prev).add(senderEmail));
+      closeSelectedEmailThread();
+      toast.success('Conversation archived');
+    } catch (error: any) {
+      toast.error(
+        isMissingEmailLeadsRelation(error)
+          ? 'Run sql/2026-12-28_email_leads_archive_and_block.sql to enable archive'
+          : 'Failed to archive conversation',
+      );
+    }
+  };
+
+  const handleUnarchiveEmailThread = async () => {
+    if (!selectedLead?.sender_email) {
+      toast.error('Select a conversation first');
+      return;
+    }
+    const senderEmail = selectedLead.sender_email.toLowerCase().trim();
+    setShowActionDropdown(false);
+    try {
+      await unarchiveEmailLeadSender(senderEmail);
+      setArchivedSenders((prev) => {
+        const next = new Set(prev);
+        next.delete(senderEmail);
+        return next;
+      });
+      closeSelectedEmailThread();
+      toast.success('Conversation restored to inbox');
+    } catch (error: any) {
+      toast.error(
+        isMissingEmailLeadsRelation(error)
+          ? 'Run sql/2026-12-28_email_leads_archive_and_block.sql to enable archive'
+          : 'Failed to restore conversation',
+      );
+    }
+  };
+
+  const openFolderView = (folderId: string) => {
+    setShowArchivedView(false);
+    setSelectedFolderId(folderId);
+    setShowAllFoldersMenu(false);
+    setSelectedLead(null);
+    setShowChat(false);
+    setMessages([]);
+  };
+
+  const closeFolderView = () => {
+    setSelectedFolderId(null);
+    setShowAllFoldersMenu(false);
+    setSelectedLead(null);
+    setShowChat(false);
+    setMessages([]);
+  };
+
+  const openCreateFolderModal = () => {
+    setEditingFolder(null);
+    setNewFolderName('');
+    setShowCreateFolderModal(true);
+  };
+
+  const openRenameFolderModal = (folder: EmailLeadFolder) => {
+    setEditingFolder(folder);
+    setNewFolderName(folder.name);
+    setShowAllFoldersMenu(false);
+    setShowCreateFolderModal(true);
+  };
+
+  const handleCreateFolder = async () => {
+    const name = newFolderName.trim();
+    if (!name) {
+      toast.error('Enter a folder name');
+      return;
+    }
+    setCreatingFolder(true);
+    try {
+      if (editingFolder) {
+        const folder = await renameEmailLeadFolder(editingFolder.id, name);
+        setFolders((prev) =>
+          prev
+            .map((item) => (item.id === folder.id ? folder : item))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        );
+        setNewFolderName('');
+        setEditingFolder(null);
+        setShowCreateFolderModal(false);
+        toast.success(`Folder renamed to ${folder.name}`);
+        return;
+      }
+      const folder = await createEmailLeadFolder(name);
+      setFolders((prev) => [...prev, folder].sort((a, b) => a.name.localeCompare(b.name)));
+      setNewFolderName('');
+      setShowCreateFolderModal(false);
+      toast.success(`Folder ${folder.name} created`);
+    } catch (error: any) {
+      toast.error(
+        isMissingEmailLeadsRelation(error)
+          ? 'Run sql/2026-12-28_email_lead_folders.sql to enable folders'
+          : error?.code === '23505'
+            ? 'A folder with that name already exists'
+            : editingFolder
+              ? 'Failed to rename folder'
+              : 'Failed to create folder',
+      );
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const handleMoveSelectedLeadToFolder = async (folderId: string | null) => {
+    if (!selectedLead?.sender_email) {
+      toast.error('Select a conversation first');
+      return;
+    }
+    const senderEmail = selectedLead.sender_email.toLowerCase().trim();
+    setMovingToFolder(true);
+    try {
+      await moveEmailLeadToFolder(senderEmail, folderId);
+      setFolderBySender((prev) => {
+        const next = new Map(prev);
+        if (folderId) next.set(senderEmail, folderId);
+        else next.delete(senderEmail);
+        return next;
+      });
+      setShowMoveFolderModal(false);
+      setShowActionDropdown(false);
+      toast.success(folderId ? 'Moved to folder' : 'Moved back to inbox');
+    } catch (error: any) {
+      toast.error(
+        isMissingEmailLeadsRelation(error)
+          ? 'Run sql/2026-12-28_email_lead_folders.sql to enable folders'
+          : 'Failed to move email',
+      );
+    } finally {
+      setMovingToFolder(false);
+    }
+  };
+
+  const handleBlockEmailSender = async () => {
+    if (!selectedLead?.sender_email) {
+      toast.error('Select a conversation first');
+      return;
+    }
+    const senderEmail = selectedLead.sender_email.toLowerCase().trim();
+    if (isAlwaysVisibleEmailLeadsSender(senderEmail)) {
+      toast.error('This test sender cannot be blocked');
+      return;
+    }
+    const confirmed = window.confirm(
+      `Block ${senderEmail}?\n\nThis removes the thread from Email Leads and keeps future emails from this sender out of this page.`,
+    );
+    if (!confirmed) return;
+    setShowActionDropdown(false);
+    try {
+      await blockEmailLeadSender(senderEmail);
+      try {
+        await unarchiveEmailLeadSender(senderEmail);
+      } catch {
+        /* archive table may be empty or missing */
+      }
+      setBlockedSenders((prev) => new Set(prev).add(senderEmail));
+      blockedSendersRef.current = new Set(blockedSendersRef.current).add(senderEmail);
+      setArchivedSenders((prev) => {
+        const next = new Set(prev);
+        next.delete(senderEmail);
+        return next;
+      });
+      setLeads((prev) => {
+        const next = prev.filter((lead) => lead.sender_email.toLowerCase().trim() !== senderEmail);
+        inboxEmailsCacheRef.current = (inboxEmailsCacheRef.current || []).filter((email: any) => {
+          const sender = String(email.sender_email || '').toLowerCase().trim();
+          return sender !== senderEmail;
+        });
+        writeEmailSidepanelCache(OFFICE_INBOX_CACHE_KEY, {
+          leads: next,
+          emails: inboxEmailsCacheRef.current,
+        });
+        return next;
+      });
+      closeSelectedEmailThread();
+      toast.success('Email blocked');
+    } catch (error: any) {
+      toast.error(
+        isMissingEmailLeadsRelation(error)
+          ? 'Run sql/2026-12-28_email_leads_archive_and_block.sql to enable blocking'
+          : 'Failed to block email',
+      );
+    }
+  };
+
   // Handle convert to lead
   const handleConvertToLead = async (lead: EmailLead) => {
+    if (convertingLeadRef.current) return;
+    convertingLeadRef.current = true;
+    setConvertingLead(true);
+    setShowActionDropdown(false);
     try {
-      setLoading(true);
-      console.log('🔄 Converting email lead to new lead:', lead);
-
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user?.email) {
+      let createdBy = userEmail.trim();
+      if (!createdBy) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        createdBy = sessionData.session?.user?.email || '';
+      }
+      if (!createdBy) {
         toast.error('User not authenticated');
         return;
       }
@@ -2930,24 +3532,13 @@ const EmailThreadLeadPage: React.FC = () => {
           p_lead_topic: 'Email Inquiry',
           p_lead_language: 'English',
           p_lead_source: matchedSource.name,
-          p_created_by: user.email,
+          p_created_by: createdBy,
           p_source_code: sourceCode,
           p_balance_currency: 'NIS',
           p_proposal_currency: 'NIS',
         });
         data = created.data;
         error = created.error;
-        if (!error && data?.[0]?.id) {
-          await supabase
-            .from('leads')
-            .update({
-              utm_params: {
-                arrived_via_email: true,
-                email_source_code: sourceCode,
-              },
-            })
-            .eq('id', data[0].id);
-        }
       } else {
         const created = await supabase.rpc('create_new_lead_v3', {
           p_lead_name: leadName,
@@ -2956,7 +3547,7 @@ const EmailThreadLeadPage: React.FC = () => {
           p_lead_topic: 'Email Inquiry',
           p_lead_language: 'English',
           p_lead_source: 'Email',
-          p_created_by: user.email,
+          p_created_by: createdBy,
           p_balance_currency: 'NIS',
           p_proposal_currency: 'NIS'
         });
@@ -2976,17 +3567,25 @@ const EmailThreadLeadPage: React.FC = () => {
         return;
       }
 
-      // Update emails to link them to the new lead
-      const { error: updateError } = await supabase
-        .from('emails')
-        .update({
-          client_id: newLead.id,
-          legacy_id: null
-        })
-        .eq('sender_email', lead.sender_email)
-        .eq('direction', 'incoming')
-        .ilike('recipient_list', '%office@lawoffice.org.il%');
+      const linkPromise = linkSenderEmailsToLead({
+        senderEmail: lead.sender_email,
+        knownIds: threadEmailIds(lead, messages),
+        clientId: newLead.id,
+        legacyId: null,
+      });
+      const sourceSavePromise = matchedSource && sourceCode != null
+        ? supabase
+            .from('leads')
+            .update({
+              utm_params: {
+                arrived_via_email: true,
+                email_source_code: sourceCode,
+              },
+            })
+            .eq('id', newLead.id)
+        : Promise.resolve({ error: null });
 
+      const [updateError] = await Promise.all([linkPromise, sourceSavePromise]);
       if (updateError) {
         console.error('Error linking emails to lead:', updateError);
       }
@@ -3001,7 +3600,8 @@ const EmailThreadLeadPage: React.FC = () => {
       console.error('Error converting lead:', error);
       toast.error('Failed to convert lead');
     } finally {
-      setLoading(false);
+      convertingLeadRef.current = false;
+      setConvertingLead(false);
     }
   };
 
@@ -3174,16 +3774,12 @@ const EmailThreadLeadPage: React.FC = () => {
         }
       }
 
-      // Update emails to link them to the sublead
-      const { error: updateError } = await supabase
-        .from('emails')
-        .update({
-          client_id: insertedSubLead.id,
-          legacy_id: null
-        })
-        .eq('sender_email', selectedLead.sender_email)
-        .eq('direction', 'incoming')
-        .ilike('recipient_list', '%office@lawoffice.org.il%');
+      const updateError = await linkSenderEmailsToLead({
+        senderEmail: selectedLead.sender_email,
+        knownIds: threadEmailIds(selectedLead, messages),
+        clientId: insertedSubLead.id,
+        legacyId: null,
+      });
 
       if (updateError) {
         console.error('Error linking emails to sublead:', updateError);
@@ -3383,16 +3979,12 @@ const EmailThreadLeadPage: React.FC = () => {
         }
       }
 
-      // Update emails to link them to the target lead
-      const { error: updateError } = await supabase
-        .from('emails')
-        .update({
-          client_id: isLegacyLead ? null : targetLeadId,
-          legacy_id: isLegacyLead ? targetLeadId : null
-        })
-        .eq('sender_email', selectedLead.sender_email)
-        .eq('direction', 'incoming')
-        .ilike('recipient_list', '%office@lawoffice.org.il%');
+      const updateError = await linkSenderEmailsToLead({
+        senderEmail: selectedLead.sender_email,
+        knownIds: threadEmailIds(selectedLead, messages),
+        clientId: isLegacyLead ? null : targetLeadId,
+        legacyId: isLegacyLead ? targetLeadId : null,
+      });
 
       if (updateError) {
         console.error('Error linking emails to lead:', updateError);
@@ -3445,11 +4037,11 @@ const EmailThreadLeadPage: React.FC = () => {
           color: #1d4ed8 !important;
         }
       `}</style>
-      <div className="flex h-full min-h-0 overflow-hidden" style={{ height: 'calc(100vh - var(--win-taskbar, 0px))', maxHeight: 'calc(100vh - var(--win-taskbar, 0px))' }}>
+      <div className={`flex h-full min-h-0 overflow-hidden ${aiChatOpen ? 'md:pr-[28rem]' : ''}`} style={{ height: 'calc(100vh - var(--win-taskbar, 0px))', maxHeight: 'calc(100vh - var(--win-taskbar, 0px))' }}>
           {/* Desktop: grey icon rail — All / Unread / Read (WhatsApp Leads style) */}
-          {!isMobile && (
-            <div className="flex h-full min-h-0 w-[4.5rem] flex-shrink-0 flex-col items-center border-r border-gray-200 bg-gray-50">
-              <div className="flex w-full flex-col items-stretch gap-2 px-1 pt-4">
+          {(!isMobile || !showChat) && (
+            <div className={`relative flex h-full min-h-0 flex-shrink-0 flex-col border-r border-gray-200 bg-gray-50 ${isMobile ? 'w-40' : 'w-52'}`}>
+              <div className="flex w-full flex-col items-stretch gap-2 px-2 pt-4">
                 {(
                   [
                     { filter: 'all' as const, label: 'All', Icon: ChatBubbleLeftRightIcon },
@@ -3466,29 +4058,154 @@ const EmailThreadLeadPage: React.FC = () => {
                       aria-label={`${label} conversations`}
                       aria-pressed={isActive}
                       onClick={() => setReadFilter(filter)}
-                      className={`flex w-full flex-col items-center justify-center gap-0.5 rounded-lg border-0 py-1.5 outline-none ring-0 transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded-lg border-0 px-2 py-1.5 text-left outline-none ring-0 transition-colors ${
                         isActive ? 'bg-gray-300 text-gray-900' : 'text-gray-600 hover:bg-gray-300/70'
                       }`}
                     >
-                      <Icon className="h-6 w-6 flex-shrink-0" />
-                      <span className="text-[10px] font-medium leading-none">{label}</span>
+                      <Icon className="h-5 w-5 flex-shrink-0" />
+                      <span className="text-xs font-medium">{label}</span>
                     </button>
                   );
                 })}
+              </div>
+              <div className="mt-3 flex min-h-0 flex-1 flex-col px-2">
+                <button
+                  type="button"
+                  onClick={openCreateFolderModal}
+                  className="btn btn-primary btn-sm h-9 min-h-9 w-full rounded-full"
+                >
+                  <FolderPlusIcon className="h-4 w-4" />
+                  Create folder
+                </button>
+                <div className="mt-2 flex flex-col gap-1">
+                  {visibleFolders.map((folder) => {
+                    const isActive = selectedFolderId === folder.id && !showArchivedView;
+                    const stats = folderStats(folder.id);
+                    return (
+                      <div
+                        key={folder.id}
+                        className={`flex min-w-0 items-center rounded-lg ${
+                          isActive ? 'bg-blue-600 text-white' : 'text-gray-700 hover:bg-gray-200'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openFolderView(folder.id)}
+                          className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-xs font-medium"
+                          title={folder.name}
+                        >
+                          <span className="relative shrink-0">
+                            <FolderIcon className="h-4 w-4" />
+                            {stats.hasUnread && (
+                              <span
+                                className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ${
+                                  isActive ? 'bg-white' : 'bg-blue-500'
+                                }`}
+                                aria-label="Unread emails"
+                              />
+                            )}
+                          </span>
+                          <span className="truncate">{folder.name}</span>
+                          <span className={`ml-auto shrink-0 tabular-nums ${isActive ? 'text-white/90' : 'text-gray-500'}`}>
+                            {stats.count}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openRenameFolderModal(folder)}
+                          className={`mr-1 rounded-md p-1 ${isActive ? 'hover:bg-blue-500' : 'hover:bg-gray-300'}`}
+                          aria-label={`Rename ${folder.name}`}
+                          title="Rename folder"
+                        >
+                          <PencilSquareIcon className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {folders.length > 6 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllFoldersMenu((prev) => !prev)}
+                      className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-gray-700 hover:bg-gray-200"
+                    >
+                      <EllipsisHorizontalIcon className="h-4 w-4" />
+                      More
+                    </button>
+                  )}
+                </div>
+                {showAllFoldersMenu && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setShowAllFoldersMenu(false)} />
+                    <ul className="absolute left-full top-40 z-50 ml-2 max-h-72 w-64 overflow-y-auto rounded-box border border-gray-200 bg-white p-2 shadow-lg">
+                      {folders.map((folder) => {
+                        const stats = folderStats(folder.id);
+                        return (
+                        <li key={folder.id} className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openFolderView(folder.id)}
+                            className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left text-sm hover:bg-gray-50 ${
+                              selectedFolderId === folder.id ? 'bg-blue-50 text-blue-700' : 'text-gray-800'
+                            }`}
+                          >
+                            <span className="relative shrink-0">
+                              <FolderIcon className="h-4 w-4" />
+                              {stats.hasUnread && (
+                                <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-blue-500" aria-label="Unread emails" />
+                              )}
+                            </span>
+                            <span className="truncate">{folder.name}</span>
+                            <span className="ml-auto shrink-0 tabular-nums text-gray-500">{stats.count}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openRenameFolderModal(folder)}
+                            className="rounded-lg p-2 text-gray-500 hover:bg-gray-100 hover:text-gray-800"
+                            aria-label={`Rename ${folder.name}`}
+                            title="Rename folder"
+                          >
+                            <PencilSquareIcon className="h-4 w-4" />
+                          </button>
+                        </li>
+                        );
+                      })}
+                    </ul>
+                  </>
+                )}
+              </div>
+              <div className="w-full px-2 pb-4">
+                <button
+                  type="button"
+                  title="Archived conversations"
+                  aria-label="Archived conversations"
+                  aria-pressed={showArchivedView}
+                  onClick={() => {
+                    setSelectedFolderId(null);
+                    setShowArchivedView((prev) => !prev);
+                  }}
+                  className={`flex w-full items-center gap-2 rounded-lg border-0 px-2 py-1.5 text-left outline-none ring-0 transition-colors ${
+                    showArchivedView ? 'bg-gray-300 text-gray-900' : 'text-gray-600 hover:bg-gray-300/70'
+                  }`}
+                >
+                  <ArchiveBoxIcon className="h-5 w-5 flex-shrink-0" />
+                  <span className="text-xs font-medium">Archive</span>
+                </button>
               </div>
             </div>
           )}
 
           {/* Left Panel - Leads List (full height to top of screen) */}
-          <div className={`${isMobile ? 'w-full' : 'w-96'} border-r border-gray-200 flex h-full min-h-0 shrink-0 flex-col ${isMobile && showChat ? 'hidden' : ''} overflow-hidden bg-white`}>
+          <div className={`${isMobile ? 'min-w-0 flex-1' : 'w-96'} border-r border-gray-200 flex h-full min-h-0 shrink-0 flex-col ${isMobile && showChat ? 'hidden' : ''} overflow-hidden bg-white`}>
             {/* Mobile list header */}
             {isMobile && (
               <div className="flex shrink-0 items-center justify-between border-b border-gray-200 bg-white px-3 py-2.5">
                 <div className="flex min-w-0 items-center gap-2">
                   <EnvelopeIcon className="h-5 w-5 shrink-0 text-blue-600" />
-                  <h2 className="truncate text-base font-bold text-gray-900">Email Leads</h2>
+                  <h2 className="truncate text-base font-bold text-gray-900">
+                    {showArchivedView ? 'Archived' : selectedFolder ? selectedFolder.name : 'Email Leads'}
+                  </h2>
                   <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-800">
-                    {filteredLeads.length}
+                    {showArchivedView ? archivedLeadCount : selectedFolder ? folderLeadCount : inboxLeadCount}
                   </span>
                 </div>
                 <button
@@ -3505,6 +4222,32 @@ const EmailThreadLeadPage: React.FC = () => {
             )}
             {/* Search Bar */}
             <div className="p-3.5 border-b border-gray-200 flex-shrink-0 bg-white">
+              {selectedFolder && !showArchivedView && (
+                <div className="mb-3 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={closeFolderView}
+                    className="btn btn-ghost btn-sm rounded-full px-2"
+                    aria-label="Back to inbox"
+                  >
+                    <ChevronLeftIcon className="h-5 w-5" />
+                    Back
+                  </button>
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <FolderIcon className="h-5 w-5 shrink-0 text-blue-600" />
+                    <span className="truncate text-sm font-semibold text-gray-900">{selectedFolder.name}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openRenameFolderModal(selectedFolder)}
+                    className="btn btn-ghost btn-sm rounded-full px-2"
+                    aria-label="Rename folder"
+                  >
+                    <PencilSquareIcon className="h-4 w-4" />
+                    Rename
+                  </button>
+                </div>
+              )}
               <div className="relative">
                 <MagnifyingGlassIcon className="absolute left-3 top-1/2 transform -translate-y-1/2 w-5 h-5 text-gray-400" />
                 <input
@@ -3537,6 +4280,24 @@ const EmailThreadLeadPage: React.FC = () => {
                   })}
                 </div>
               )}
+              {isMobile && (
+                <button
+                  type="button"
+                  aria-pressed={showArchivedView}
+                  onClick={() => {
+                    setSelectedFolderId(null);
+                    setShowArchivedView((prev) => !prev);
+                  }}
+                  className={`mt-2 flex w-full items-center justify-center gap-2 rounded-lg border-0 px-2 py-2 text-xs font-medium outline-none ring-0 transition-all ${
+                    showArchivedView
+                      ? 'bg-gray-200 font-semibold text-gray-800'
+                      : 'bg-transparent text-gray-500 hover:bg-gray-100 hover:text-gray-700'
+                  }`}
+                >
+                  <ArchiveBoxIcon className="h-4 w-4 flex-shrink-0" />
+                  {showArchivedView ? 'Showing archived' : 'Archive'}
+                </button>
+              )}
             </div>
 
             {/* Leads List */}
@@ -3547,10 +4308,28 @@ const EmailThreadLeadPage: React.FC = () => {
                 </div>
               ) : filteredLeads.length === 0 ? (
                 <div className="p-8 text-center text-gray-500">
-                  <EnvelopeIcon className="w-12 h-12 mx-auto mb-4 text-gray-300" />
-                  <p className="text-lg font-medium">No email leads found</p>
+                  {showArchivedView ? (
+                    <ArchiveBoxIcon className="w-12 h-12 mx-auto mb-4 text-gray-300" />
+                  ) : (
+                    <EnvelopeIcon className="w-12 h-12 mx-auto mb-4 text-gray-300" />
+                  )}
+                  <p className="text-lg font-medium">
+                    {showArchivedView
+                      ? 'No archived conversations'
+                      : selectedFolder
+                        ? 'No emails in this folder'
+                        : 'No email leads found'}
+                  </p>
                   <p className="text-sm">
-                    {searchTerm ? 'No leads match your search criteria' : 'New leads will appear here when emails are received at office@lawoffice.org.il'}
+                    {showArchivedView
+                      ? searchTerm
+                        ? 'No archived conversations match your search'
+                        : 'Archived conversations will appear here'
+                      : selectedFolder
+                        ? 'Move email threads here from Actions'
+                        : searchTerm
+                          ? 'No leads match your search criteria'
+                          : 'New leads will appear here when emails are received at office@lawoffice.org.il'}
                   </p>
                 </div>
               ) : (
@@ -3640,7 +4419,7 @@ const EmailThreadLeadPage: React.FC = () => {
           <div className={`${isMobile ? 'w-full' : 'flex-1'} relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-slate-100 ${isMobile && !showChat ? 'hidden' : ''}`} style={isMobile ? { height: 'calc(100vh - var(--win-taskbar, 0px))', overflow: 'hidden', position: 'fixed', top: 0, left: 0, right: 0, bottom: 'var(--win-taskbar, 0px)', zIndex: 40 } : {}}>
             {/* Page header — list title OR selected chat header (frosted) */}
             {!isMobile && (
-              <div className="absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 border-b border-white/40 bg-white/55 px-4 py-3 shadow-sm backdrop-blur-xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/40 md:px-6 md:py-3">
+              <div className="absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 border-b border-white/40 bg-white/55 px-4 py-3 shadow-sm backdrop-blur-xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/40 md:px-6 md:py-3">
                 {selectedLead ? (
                   <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
                     <div className="flex min-w-0 items-center gap-3">
@@ -3665,6 +4444,16 @@ const EmailThreadLeadPage: React.FC = () => {
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-2 bg-transparent text-black hover:opacity-70 disabled:opacity-50"
+                        onClick={() => setAiChatOpen(true)}
+                        disabled={aiChatApplying}
+                        title="AI email assistant"
+                      >
+                        <SparklesIcon className="h-5 w-5" />
+                        <span className="text-sm font-semibold">AI</span>
+                      </button>
                       {(connectedLeads.length > 0 || connectedContacts.length > 0 || isLoadingConnections) && (
                         <div className="relative">
                           <button
@@ -3823,6 +4612,48 @@ const EmailThreadLeadPage: React.FC = () => {
                                 <button
                                   onClick={() => {
                                     setShowActionDropdown(false);
+                                    setShowMoveFolderModal(true);
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left"
+                                >
+                                  <FolderIcon className="h-4 w-4" />
+                                  <span>Move to folder</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    if (showArchivedView) {
+                                      void handleUnarchiveEmailThread();
+                                    } else {
+                                      void handleArchiveEmailThread();
+                                    }
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left"
+                                >
+                                  {showArchivedView ? (
+                                    <ArchiveBoxArrowDownIcon className="h-4 w-4" />
+                                  ) : (
+                                    <ArchiveBoxIcon className="h-4 w-4" />
+                                  )}
+                                  <span>{showArchivedView ? 'Restore from archive' : 'Archive email'}</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    void handleBlockEmailSender();
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left text-error hover:bg-error/10"
+                                >
+                                  <NoSymbolIcon className="h-4 w-4" />
+                                  <span>Block email</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    setShowActionDropdown(false);
                                     void handleDeleteAllEmailsForSender();
                                   }}
                                   className="flex w-full items-center gap-2 text-left text-error hover:bg-error/10"
@@ -3840,9 +4671,15 @@ const EmailThreadLeadPage: React.FC = () => {
                 ) : (
                   <div className="flex min-w-0 flex-1 items-center gap-2 md:gap-4">
                     <EnvelopeIcon className="h-6 w-6 shrink-0 text-blue-600 md:h-7 md:w-7" />
-                    <h2 className="shrink-0 text-lg font-bold text-gray-900 md:text-2xl">Email Leads</h2>
+                    <h2 className="shrink-0 text-lg font-bold text-gray-900 md:text-2xl">
+                      {showArchivedView ? 'Archived' : selectedFolder ? selectedFolder.name : 'Email Leads'}
+                    </h2>
                     <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-medium text-blue-800">
-                      {leads.length} Leads
+                      {showArchivedView
+                        ? `${archivedLeadCount} Archived`
+                        : selectedFolder
+                          ? `${folderLeadCount} Leads`
+                          : `${inboxLeadCount} Leads`}
                     </span>
                   </div>
                 )}
@@ -3862,7 +4699,7 @@ const EmailThreadLeadPage: React.FC = () => {
               <>
                 {/* Mobile Chat Header (frosted) */}
                 {isMobile && (
-                  <div className="absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-white/40 bg-white/55 p-4 shadow-sm backdrop-blur-xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/40">
+                  <div className="absolute inset-x-0 top-0 z-30 flex items-center gap-2 border-b border-white/40 bg-white/55 p-4 shadow-sm backdrop-blur-xl backdrop-saturate-150 supports-[backdrop-filter]:bg-white/40">
                     <button
                       onClick={() => setShowChat(false)}
                       className="btn btn-ghost btn-circle btn-sm flex-shrink-0"
@@ -3895,6 +4732,16 @@ const EmailThreadLeadPage: React.FC = () => {
                       >
                         {selectedLead.message_count}
                       </span>
+                      <button
+                        type="button"
+                        className="inline-flex shrink-0 items-center gap-1 bg-transparent text-black hover:opacity-70 disabled:opacity-50"
+                        onClick={() => setAiChatOpen(true)}
+                        disabled={aiChatApplying}
+                        title="AI email assistant"
+                      >
+                        <SparklesIcon className="h-5 w-5" />
+                        <span className="text-sm font-semibold">AI</span>
+                      </button>
                       <div className="relative shrink-0">
                         <button
                           type="button"
@@ -3958,6 +4805,48 @@ const EmailThreadLeadPage: React.FC = () => {
                                 >
                                   <LinkIcon className="h-4 w-4" />
                                   <span>Add as Contact to Lead</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    setShowActionDropdown(false);
+                                    setShowMoveFolderModal(true);
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left"
+                                >
+                                  <FolderIcon className="h-4 w-4" />
+                                  <span>Move to folder</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    if (showArchivedView) {
+                                      void handleUnarchiveEmailThread();
+                                    } else {
+                                      void handleArchiveEmailThread();
+                                    }
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left"
+                                >
+                                  {showArchivedView ? (
+                                    <ArchiveBoxArrowDownIcon className="h-4 w-4" />
+                                  ) : (
+                                    <ArchiveBoxIcon className="h-4 w-4" />
+                                  )}
+                                  <span>{showArchivedView ? 'Restore from archive' : 'Archive email'}</span>
+                                </button>
+                              </li>
+                              <li>
+                                <button
+                                  onClick={() => {
+                                    void handleBlockEmailSender();
+                                  }}
+                                  className="flex w-full items-center gap-2 text-left text-error hover:bg-error/10"
+                                >
+                                  <NoSymbolIcon className="h-4 w-4" />
+                                  <span>Block email</span>
                                 </button>
                               </li>
                               <li>
@@ -4398,9 +5287,10 @@ const EmailThreadLeadPage: React.FC = () => {
                         value={newMessage}
                         onChange={(e) => handleMessageChange(e.target.value)}
                         placeholder="Write your reply..."
-                        rows={1}
-                        className="min-h-[40px] max-h-[200px] flex-1 resize-none rounded-full border border-gray-300 bg-slate-50 px-5 py-2.5 text-[15px] leading-5 text-gray-900 outline-none focus:border-[#4218CC] focus:bg-white focus:ring-1 focus:ring-[#4218CC]"
-                        style={{ height: '40px', overflowY: 'hidden' }}
+                        rows={2}
+                        disabled={composeAiTypewriting}
+                        className="email-leads-reply-box min-h-[56px] max-h-[240px] flex-1 resize-none rounded-xl border border-gray-300 bg-slate-50 px-4 py-2.5 text-[15px] leading-5 text-gray-900 outline-none focus:border-[#4218CC] focus:bg-white focus:ring-1 focus:ring-[#4218CC] md:min-h-[64px] md:max-h-[320px]"
+                        style={{ height: '64px', overflowY: 'hidden', borderRadius: '12px' }}
                       />
 
                       <button
@@ -4539,6 +5429,180 @@ const EmailThreadLeadPage: React.FC = () => {
         open={showEmailSentModal}
         onClose={() => setShowEmailSentModal(false)}
         recipient={selectedLead?.sender_email}
+      />
+      {showCreateFolderModal && createPortal(
+        <div className="fixed inset-0 z-[10040] flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl">
+            <h3 className="text-lg font-semibold text-gray-900">
+              {editingFolder ? 'Rename folder' : 'Create folder'}
+            </h3>
+            <input
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleCreateFolder();
+              }}
+              placeholder="Folder name"
+              className="input input-bordered mt-4 w-full"
+              autoFocus
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  setShowCreateFolderModal(false);
+                  setEditingFolder(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={creatingFolder}
+                onClick={() => void handleCreateFolder()}
+              >
+                {creatingFolder
+                  ? editingFolder
+                    ? 'Saving…'
+                    : 'Creating…'
+                  : editingFolder
+                    ? 'Save'
+                    : 'Create'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {showMoveFolderModal && createPortal(
+        <div className="fixed inset-0 z-[10040] flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl">
+            <h3 className="text-lg font-semibold text-gray-900">Move to folder</h3>
+            <div className="mt-4 max-h-72 space-y-1 overflow-y-auto">
+              <button
+                type="button"
+                disabled={movingToFolder}
+                onClick={() => void handleMoveSelectedLeadToFolder(null)}
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-gray-50"
+              >
+                <InboxIcon className="h-4 w-4 text-gray-500" />
+                Inbox
+              </button>
+              {folders.map((folder) => (
+                <button
+                  key={folder.id}
+                  type="button"
+                  disabled={movingToFolder}
+                  onClick={() => void handleMoveSelectedLeadToFolder(folder.id)}
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-gray-50"
+                >
+                  <FolderIcon className="h-4 w-4 text-blue-600" />
+                  <span className="truncate">{folder.name}</span>
+                </button>
+              ))}
+              {folders.length === 0 && (
+                <p className="px-3 py-2 text-sm text-gray-500">Create a folder first.</p>
+              )}
+            </div>
+            <div className="mt-4 flex justify-end">
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowMoveFolderModal(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {convertingLead && createPortal(
+        <div
+          className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="email-convert-lead-title"
+          aria-busy="true"
+        >
+          <div className="w-full max-w-sm rounded-3xl bg-white px-6 py-8 shadow-2xl">
+            <div className="flex flex-col items-center justify-center gap-6">
+              <div className="relative flex h-28 w-28 items-center justify-center">
+                <span className="absolute inset-0 animate-ping rounded-full bg-primary opacity-30" aria-hidden />
+                <span
+                  className="absolute inset-2 animate-spin rounded-full border-[3px] border-transparent border-r-primary/40 border-t-primary"
+                  aria-hidden
+                />
+                <span
+                  className="absolute inset-5 animate-spin rounded-full border-2 border-transparent border-b-primary/70 [animation-direction:reverse] [animation-duration:1.1s]"
+                  aria-hidden
+                />
+                <UserPlusIcon className="relative h-9 w-9 text-primary" aria-hidden />
+              </div>
+              <div className="space-y-1.5 text-center">
+                <p id="email-convert-lead-title" className="text-xl font-semibold tracking-tight text-gray-900">
+                  Creating lead
+                </p>
+                <p className="text-sm text-gray-500">Saving this email thread…</p>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {emailAiSelectionPinOffer && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="pointer-events-auto fixed z-[10070]"
+              style={{ top: emailAiSelectionPinOffer.top, left: emailAiSelectionPinOffer.left }}
+            >
+              <button
+                type="button"
+                className="inline-flex items-center gap-1.5 rounded-full border border-violet-200 bg-white px-3 py-1.5 text-xs font-semibold text-violet-800 shadow-lg transition hover:bg-violet-50"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={() => {
+                  pinComposeSelectionForAi(emailAiSelectionPinOffer);
+                }}
+                title="Highlight this section for AI chat"
+              >
+                <SparklesIcon className="h-4 w-4 text-violet-600" />
+                Highlight for AI
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+      <ContractAiReviewPanel
+        isOpen={aiChatOpen}
+        onClose={() => setAiChatOpen(false)}
+        initialSummary={null}
+        messages={aiChatMessages}
+        remarks={aiChatRemarks}
+        onRemarksChange={setAiChatRemarks}
+        onApplyRemarks={() => void handleApplyEmailAiChat()}
+        isApplying={aiChatApplying}
+        thinkingText={aiChatThinking}
+        zIndex={10050}
+        title={
+          <span className="flex items-center gap-2.5">
+            <ChatBubbleLeftRightIcon className="h-7 w-7 shrink-0 text-violet-600" />
+            <span>AI email assistant</span>
+          </span>
+        }
+        subtitle=""
+        placeholder="Ask to rewrite, shorten, or add a link…"
+        conversationOnly
+        flushPanel
+        linkInsertTarget="email"
+        leadId={composeAiLeadIds?.leadId ?? null}
+        leadNumber={composeAiLead?.lead_number ?? null}
+        isLegacy={composeAiLeadIds?.isLegacy}
+        quickActions={EMAIL_AI_QUICK_ACTIONS}
+        onQuickAction={(prompt) => void handleApplyEmailAiChat(prompt)}
+        selectionScopeText={emailAiScopeSelection?.text || null}
+        onClearSelectionScope={clearEmailAiSelectionScope}
       />
     </div>
   );

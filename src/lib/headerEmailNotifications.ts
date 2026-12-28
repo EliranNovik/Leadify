@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { fetchBlockedEmailSenders, getCachedBlockedEmailSenders } from './blockedEmailSenders';
 
 /** Shared blocked senders for Header email badge / office-inbox polls. */
 export const HEADER_BLOCKED_SENDER_EMAILS = new Set([
@@ -36,7 +37,7 @@ export function isHeaderEmailBlocked(email: string): boolean {
   const normalizedEmail = email.toLowerCase().trim();
   if (!normalizedEmail) return true;
 
-  if (HEADER_BLOCKED_SENDER_EMAILS.has(normalizedEmail)) {
+  if (HEADER_BLOCKED_SENDER_EMAILS.has(normalizedEmail) || getCachedBlockedEmailSenders().has(normalizedEmail)) {
     return true;
   }
 
@@ -171,6 +172,7 @@ export async function fetchHeaderUnreadEmailsForBadge(options?: {
 
   badgeInflight = (async () => {
     try {
+      await fetchBlockedEmailSenders();
       const { data: rpcData, error: rpcError } = await supabase.rpc('header_unread_emails_for_badge', {
         p_days: days,
         p_limit: limit,
@@ -234,6 +236,7 @@ export async function fetchHeaderOfficeInboxUnreadEmails(options?: {
 
   officeInflight = (async () => {
     try {
+      await fetchBlockedEmailSenders();
       const { data: rpcData, error: rpcError } = await supabase.rpc('header_office_inbox_unread_emails', {
         p_days: days,
         p_limit: limit,

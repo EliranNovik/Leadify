@@ -25,6 +25,7 @@ import {
   recruitmentUserDisplayName,
 } from '../lib/recruitmentDigitalContracts';
 import { ensurePerEntityContractContentSnapshot } from '../lib/contractContentSnapshot';
+import { sanitizeTiptapDoc } from '../lib/sanitizeTiptapDoc';
 import { shareOrCopyUrl } from '../lib/webShare';
 import { broadcastPublicContractStage } from '../lib/publicContractStageBroadcast';
 
@@ -2377,15 +2378,24 @@ const PublicContractView: React.FC<{
           return acc;
         }, text);
 
-        // Handle line breaks after formatting
-        if (typeof formattedText === 'string' && formattedText.includes('\n')) {
-          const lines = formattedText.split('\n');
-          return lines.map((line: string, index: number) => (
+        // Handle line breaks after formatting, including bold/italic runs.
+        if (typeof text === 'string' && text.includes('\n')) {
+          const lines = text.split('\n');
+          const broken = lines.map((line: string, index: number) => (
             <React.Fragment key={keyPrefix + '-line-' + index}>
               {index > 0 && <br />}
               {line}
             </React.Fragment>
           ));
+          return content.marks && content.marks.length > 0
+            ? content.marks.reduce((acc: any, mark: any) => {
+                if (mark.type === 'bold') return <b key={keyPrefix}>{acc}</b>;
+                if (mark.type === 'italic') return <i key={keyPrefix}>{acc}</i>;
+                if (mark.type === 'underline') return <u key={keyPrefix}>{acc}</u>;
+                if (mark.type === 'strike') return <s key={keyPrefix}>{acc}</s>;
+                return acc;
+              }, broken)
+            : broken;
         }
         return formattedText;
       }
@@ -2433,10 +2443,13 @@ const PublicContractView: React.FC<{
               dir={direction}
               style={{ textAlign }}
             >
-              {paragraphContent || <br />}
+              {(Array.isArray(paragraphContent) ? paragraphContent.some((node) => node != null && node !== false && node !== '') : Boolean(paragraphContent)) ? paragraphContent : <br />}
             </div>
           );
         } else {
+          const hasParagraphContent = Array.isArray(paragraphContent)
+            ? paragraphContent.some((node) => node != null && node !== false && node !== '')
+            : Boolean(paragraphContent);
           return (
             <p
               key={keyPrefix}
@@ -2444,7 +2457,7 @@ const PublicContractView: React.FC<{
               dir={direction}
               style={{ textAlign }}
             >
-              {paragraphContent || <br />}
+              {hasParagraphContent ? paragraphContent : <br />}
             </p>
           );
         }
@@ -2478,51 +2491,48 @@ const PublicContractView: React.FC<{
         );
       }
       case 'bulletList': {
-        // Remove bullet points - render as plain div without list styling
         const bulletTextContent = extractTextContent(content.content);
         const bulletDirection = isRTL(bulletTextContent) ? 'rtl' : 'ltr';
         const bulletAlign = isRTL(bulletTextContent) ? 'right' : 'left';
         return (
-          <div
+          <ul
             key={keyPrefix}
-            className="text-sm md:text-base mb-2 md:mb-3"
+            className="text-sm md:text-base"
             dir={bulletDirection}
-            style={{ textAlign: bulletAlign }}
+            style={{ textAlign: bulletAlign, listStyle: 'none' }}
           >
             {renderTiptapContent(content.content, keyPrefix + '-ul', signaturePads, applicantPriceIndex, paymentPlanIndex, placeholderIndex)}
-          </div>
+          </ul>
         );
       }
       case 'orderedList': {
-        // Remove numbering - render as plain div without list styling
         const orderedTextContent = extractTextContent(content.content);
         const orderedDirection = isRTL(orderedTextContent) ? 'rtl' : 'ltr';
         const orderedAlign = isRTL(orderedTextContent) ? 'right' : 'left';
         return (
-          <div
+          <ol
             key={keyPrefix}
-            className="text-sm md:text-base mb-2 md:mb-3"
+            className="text-sm md:text-base"
             dir={orderedDirection}
-            style={{ textAlign: orderedAlign }}
+            style={{ textAlign: orderedAlign, listStyle: 'none' }}
           >
             {renderTiptapContent(content.content, keyPrefix + '-ol', signaturePads, applicantPriceIndex, paymentPlanIndex, placeholderIndex)}
-          </div>
+          </ol>
         );
       }
       case 'listItem': {
-        // Remove list item styling - render as plain div
         const listItemTextContent = extractTextContent(content.content);
         const listItemDirection = isRTL(listItemTextContent) ? 'rtl' : 'ltr';
         const listItemAlign = isRTL(listItemTextContent) ? 'right' : 'left';
         return (
-          <div
+          <li
             key={keyPrefix}
             className="text-sm md:text-base"
             dir={listItemDirection}
-            style={{ textAlign: listItemAlign }}
+            style={{ textAlign: listItemAlign, listStyle: 'none' }}
           >
             {renderTiptapContent(content.content, keyPrefix + '-li', signaturePads, applicantPriceIndex, paymentPlanIndex, placeholderIndex)}
-          </div>
+          </li>
         );
       }
       case 'blockquote': {
@@ -2632,7 +2642,7 @@ const PublicContractView: React.FC<{
     <div className="contract-studio min-h-screen print:bg-white">
       <header className="print-hide sticky top-0 z-30 bg-[#f0eee9] sm:bg-transparent" dir={contractIsRTL ? 'rtl' : 'ltr'}>
         <div className="flex w-full justify-center px-0 sm:px-4 sm:pt-4">
-          <div className="flex w-full items-center gap-3 rounded-none border-0 bg-transparent px-3 py-2.5 shadow-none sm:w-[min(210mm,calc(100%-1.5rem))] sm:gap-4 sm:rounded-2xl sm:border sm:border-black/[0.06] sm:bg-white/80 sm:px-4 sm:py-3 sm:shadow-[0_8px_30px_rgba(28,25,23,0.08)] sm:backdrop-blur-xl">
+          <div className="flex w-full items-center gap-3 rounded-none border-0 bg-transparent px-3 py-2.5 shadow-none sm:w-[min(50rem,calc(100%-1.5rem))] sm:gap-4 sm:rounded-2xl sm:border sm:border-black/[0.06] sm:bg-white/80 sm:px-4 sm:py-3 sm:shadow-[0_8px_30px_rgba(28,25,23,0.08)] sm:backdrop-blur-xl">
             <img
               src="/DPL-LOGO1.png"
               alt="Decker Pex & Co. Law Offices"
@@ -2720,8 +2730,9 @@ const PublicContractView: React.FC<{
           )}
 
             {(() => {
-              const contentToRender = resolveContractBodyContent(contract, template);
-              if (!contentToRender) return null;
+              const rawContentToRender = resolveContractBodyContent(contract, template);
+              if (!rawContentToRender) return null;
+              const contentToRender = sanitizeTiptapDoc(rawContentToRender);
               // #region agent log
               const debugPublicRenderStarted = performance.now();
               debugPublicContractSetStateDuringRender = 0;
@@ -2915,6 +2926,9 @@ const PublicContractView: React.FC<{
           
           /* Format contract content for multi-page printing */
           #contract-print-area {
+            white-space: normal;
+            overflow-wrap: break-word;
+            word-wrap: break-word;
             position: relative !important;
             width: 100% !important;
             max-width: 100% !important;
@@ -3070,9 +3084,33 @@ const PublicContractView: React.FC<{
           direction: ltr !important;
         }
         
+        #contract-print-area ul,
+        #contract-print-area ol {
+          margin: 0;
+          padding-left: 0;
+          padding-right: 0;
+          list-style: none;
+        }
+
+        #contract-print-area li {
+          list-style: none;
+        }
+
+        #contract-print-area li > p {
+          margin-top: 0 !important;
+          margin-bottom: 0 !important;
+        }
+
+        #contract-print-area p:empty,
+        #contract-print-area li > p:empty,
+        #contract-print-area p:has(> br:only-child),
+        #contract-print-area li > p:has(> br:only-child) {
+          min-height: 1.75em;
+        }
+
         #contract-print-area ul[dir="rtl"],
         #contract-print-area ol[dir="rtl"] {
-          padding-right: 2rem;
+          padding-right: 0;
           padding-left: 0;
           text-align: right;
           direction: rtl;
@@ -3080,10 +3118,16 @@ const PublicContractView: React.FC<{
         
         #contract-print-area ul[dir="ltr"],
         #contract-print-area ol[dir="ltr"] {
-          padding-left: 2rem;
+          padding-left: 0;
           padding-right: 0;
           text-align: left;
           direction: ltr;
+        }
+
+        #contract-print-area ul[dir="auto"],
+        #contract-print-area ol[dir="auto"] {
+          padding-left: 0;
+          padding-right: 0;
         }
         
         /* Auto-detect direction for Hebrew/Arabic - key for line breaks and text flow */

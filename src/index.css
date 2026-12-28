@@ -3143,6 +3143,7 @@ html.entry-kiosk-active::after {
 }
 
 .contract-a4-page.public-contract-paper {
+  width: min(50rem, calc(100% - 1.5rem));
   box-shadow:
     0 2px 8px rgba(0, 0, 0, 0.08),
     0 12px 28px rgba(0, 0, 0, 0.12),
@@ -3570,5 +3571,10 @@ html.win-taskbar-offset .wa-composer-dock {
   text-align: center;
   font-size: 0.75rem;
   color: #64748b !important;
+}
+
+textarea.email-leads-reply-box,
+textarea.email-leads-reply-box:focus {
+  border-radius: 12px !important;
 }
 

@@ -104,25 +104,46 @@ export function findNormalizedTextRanges(
   return ranges;
 }
 
+export type JumpHighlightMoveOptions = {
+  /** Select the whole highlighted passage. Default true for AI pin/review jumps. */
+  select?: boolean;
+  /** Scroll the highlighted passage into view. Default true. */
+  scroll?: boolean;
+  /** Place a collapsed caret at the start of the passage so typing can continue. */
+  placeCaret?: boolean;
+};
+
 /** Non-destructive decoration highlight — does not change saved contract marks. */
 export function setJumpHighlightsInEditor(
   editor: Editor,
   ranges: JumpHighlightRange[],
+  opts?: JumpHighlightMoveOptions,
 ): JumpHighlightRange[] {
   const valid = ranges.filter((range) => range.from < range.to);
   editor.commands.setJumpHighlights(valid);
   if (valid.length > 0) {
+    const select = opts?.select !== false;
+    const scroll = opts?.scroll !== false;
+    const placeCaret = Boolean(opts?.placeCaret) && !select;
     try {
-      editor.chain().setTextSelection({ from: valid[0].from, to: valid[0].to }).scrollIntoView().run();
-      requestAnimationFrame(() => {
-        try {
-          const dom = editor.view.domAtPos(valid[0].from);
-          const node = dom.node instanceof HTMLElement ? dom.node : dom.node.parentElement;
-          node?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-        } catch {
-          editor.view.dom.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }
-      });
+      if (select) {
+        editor.chain().setTextSelection({ from: valid[0].from, to: valid[0].to }).scrollIntoView().run();
+      } else if (placeCaret) {
+        editor.chain().setTextSelection(valid[0].from).scrollIntoView().run();
+      } else if (scroll) {
+        editor.chain().scrollIntoView().run();
+      }
+      if (scroll) {
+        requestAnimationFrame(() => {
+          try {
+            const dom = editor.view.domAtPos(valid[0].from);
+            const node = dom.node instanceof HTMLElement ? dom.node : dom.node.parentElement;
+            node?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+          } catch {
+            editor.view.dom.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        });
+      }
     } catch {
       /* ignore selection errors */
     }
@@ -135,13 +156,14 @@ export function highlightExcerptInEditor(
   excerpt: string,
   _previous: EditorTextRange | null = null,
   kind: JumpHighlightKind = 'policy',
+  opts?: JumpHighlightMoveOptions,
 ): EditorTextRange | null {
   const found = findNormalizedTextRange(editor.state.doc, excerpt);
   if (!found) {
     editor.commands.clearJumpHighlights();
     return null;
   }
-  setJumpHighlightsInEditor(editor, [{ ...found, kind }]);
+  setJumpHighlightsInEditor(editor, [{ ...found, kind }], opts);
   return found;
 }
 
