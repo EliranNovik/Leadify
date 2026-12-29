@@ -95,6 +95,63 @@ export function latestIncomingOnCompanyLine<T extends {
   return latest;
 }
 
+/** Latest customer reply on a specific Cloud API / WABA line (company or employee). */
+export function latestIncomingOnBusinessLine<T extends {
+  direction?: string | null;
+  business_phone_number_id?: string | null;
+  sent_at?: string | null;
+}>(messages: T[], businessPhoneNumberId: string | null | undefined): T | undefined {
+  const id = String(businessPhoneNumberId || '').trim();
+  if (!id || isCompanyWhatsAppBusinessNumber(id)) {
+    return latestIncomingOnCompanyLine(messages);
+  }
+  let latest: T | undefined;
+  let latestMs = -Infinity;
+  for (const message of messages) {
+    if (message.direction !== 'in') continue;
+    if (String(message.business_phone_number_id || '').trim() !== id) continue;
+    const ms = new Date(message.sent_at || 0).getTime();
+    if (!Number.isFinite(ms) || ms < latestMs) continue;
+    latest = message;
+    latestMs = ms;
+  }
+  return latest;
+}
+
+export function whatsAppCustomerWindowState(
+  lastInboundSentAt: string | null | undefined,
+  now = Date.now(),
+): { locked: boolean; label: string } {
+  if (!lastInboundSentAt) return { locked: true, label: 'Locked' };
+  const last = Date.parse(String(lastInboundSentAt));
+  if (!Number.isFinite(last)) return { locked: true, label: 'Locked' };
+  const hoursLeft = 24 - (now - last) / (1000 * 60 * 60);
+  if (hoursLeft <= 0) return { locked: true, label: 'Locked' };
+  const hours = Math.floor(hoursLeft);
+  const minutes = Math.floor((hoursLeft - hours) * 60);
+  return {
+    locked: false,
+    label: hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`,
+  };
+}
+
+/** CRM-only My WhatsApp: no inbound on this number, or last reply older than 24 hours. */
+export function businessLineWindowLocked(
+  messages: Array<{
+    direction?: string | null;
+    sent_at?: string | null;
+    business_phone_number_id?: string | null;
+  }>,
+  lineId: string | null | undefined,
+  now = Date.now(),
+): boolean {
+  if (!messages.length) return true;
+  return whatsAppCustomerWindowState(
+    latestIncomingOnBusinessLine(messages, lineId)?.sent_at,
+    now,
+  ).locked;
+}
+
 export function formatWhatsAppLineDisplay(display: string | null | undefined, phoneNumberId?: string | null): string {
   const raw = String(display || '').trim();
   const id = String(phoneNumberId || '').trim();

@@ -1,7 +1,7 @@
 import { canonicalWhatsAppPhone } from './whatsappPhone';
 
 export const WHATSAPP_COEXISTENCE_CHAT_SELECT =
-  'id, phone_number, sender_name, direction, message, sent_at, message_type, business_phone_number_id, ingest_source, lead_id, legacy_id, contact_id, whatsapp_message_id, media_url, media_id, media_filename, media_mime_type, caption, voice_note';
+  'id, phone_number, sender_name, direction, message, sent_at, message_type, business_phone_number_id, ingest_source, lead_id, legacy_id, contact_id, whatsapp_message_id, media_url, media_id, media_filename, media_mime_type, caption, voice_note, is_read';
 
 export const WHATSAPP_COEXISTENCE_CHAT_PAGE_SIZE = 1000;
 const WHATSAPP_COEXISTENCE_CHAT_MAX_ROWS = 20000;
@@ -33,10 +33,33 @@ export function wabaAccountMenuLabel(
   return name ? `${name} · ${phone}` : phone;
 }
 
-/** My WhatsApp is the employee's own inbox, so chats with no CRM lead still belong on the list. */
-export function shouldHideCoexistenceThreadAsWhatsAppLead(linkedLeadCount: number, enteredAsWhatsAppLead: boolean): boolean {
-  if (linkedLeadCount <= 0) return false;
-  return enteredAsWhatsAppLead;
+/**
+ * My WhatsApp is the employee's own inbox.
+ * Chats stay here even after they are linked to a CRM lead (including auto-created leads).
+ * Company /whatsapp is company-line only, so hiding them here would orphan the thread.
+ */
+export function shouldHideCoexistenceThreadAsWhatsAppLead(
+  _linkedLeadCount: number,
+  _enteredAsWhatsAppLead: boolean,
+): boolean {
+  return false;
+}
+
+/** CRM-only lines skip Meta history; hide chats that were already on this number before the employee connected. */
+export function crmOnlyInboxCutoff(connectedAt: string | null | undefined): string | null {
+  const at = Date.parse(String(connectedAt || ''));
+  if (!Number.isFinite(at)) return null;
+  return new Date(at - 60_000).toISOString();
+}
+
+export function rowBelongsInCrmOnlyInbox(
+  sentAt: string | null | undefined,
+  cutoffIso: string | null | undefined,
+): boolean {
+  if (!cutoffIso) return true;
+  const sent = Date.parse(String(sentAt || ''));
+  if (!Number.isFinite(sent)) return true;
+  return sent >= Date.parse(cutoffIso);
 }
 
 export async function fetchRowsInChunks<T, Id>(

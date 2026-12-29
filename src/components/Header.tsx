@@ -53,6 +53,8 @@ import {
 import { useMsal } from '@azure/msal-react';
 import { loginRequest } from '../msalConfig';
 import { FaWhatsapp } from 'react-icons/fa';
+import MyWhatsAppUnreadBadge from './whatsapp/MyWhatsAppUnreadBadge';
+import { useMyWhatsAppUnreadCount } from '../hooks/useMyWhatsAppUnreadCount';
 import { RmqAiLogo, RMQ_AI_HEADER_LOGO_SRC } from './RmqAiLogo';
 import { RmqDriveLogo } from './RmqDriveLogo';
 import WhatsAppDoubleCheckIcon from './whatsapp/WhatsAppDoubleCheckIcon';
@@ -391,6 +393,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
   const resolvingStageIdsRef = useRef<Promise<void> | null>(null);
 
   const unreadCount = rmqUnreadCount + (isSuperUser ? whatsappLeadsUnreadCount : 0) + assignmentNotifications.length + (isSuperUser ? emailLeadUnreadCount : 0) + clientUploadNotifications.length + leadShareNotifications.length + documentShareNotifications.length;
+  const myWhatsAppUnreadCount = useMyWhatsAppUnreadCount();
 
   // Reactive theme detection
   useEffect(() => {
@@ -4426,6 +4429,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                   {unreadCount > 9 ? '9+' : unreadCount}
                 </span>
               )}
+              <MyWhatsAppUnreadBadge count={myWhatsAppUnreadCount} overlay />
               <button
                 ref={profileButtonRefMobile}
                 type="button"
@@ -4565,7 +4569,10 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                       }}
                     >
                       <FaWhatsapp className="h-6 w-6 shrink-0 text-green-600" />
-                      <span className="text-base font-medium">My WhatsApp</span>
+                      <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                        <span className="text-base font-medium">My WhatsApp</span>
+                        <MyWhatsAppUnreadBadge count={myWhatsAppUnreadCount} className="ml-0" />
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -4745,6 +4752,8 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
             </Link>
             {/* Desktop only: profile image + name + dropdown next to RMQ */}
             <div className="hidden md:block relative ml-3 flex items-center flex-shrink-0" ref={profileDropdownRefDesktop}>
+              <div className="relative overflow-visible">
+                <MyWhatsAppUnreadBadge count={myWhatsAppUnreadCount} overlay />
               <button
                 type="button"
                 className="btn btn-ghost gap-2 min-h-0 h-9 w-auto min-w-[2.25rem] pl-2 pr-2 rounded-full flex items-center justify-start flex-shrink-0"
@@ -4791,6 +4800,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                 </span>
                 <ChevronDownIcon className={`w-4 h-4 flex-shrink-0 transition-transform ${showProfileDropdown ? 'rotate-180' : ''}`} />
               </button>
+              </div>
               {showProfileDropdown && (
                 <div
                   className="absolute left-0 top-full mt-2 w-52 py-1 rounded-xl shadow-xl border border-base-300 bg-base-100 z-50"
@@ -4849,7 +4859,10 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                     }}
                   >
                     <FaWhatsapp className="w-5 h-5 text-green-600" />
-                    My WhatsApp
+                    <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                      <span>My WhatsApp</span>
+                      <MyWhatsAppUnreadBadge count={myWhatsAppUnreadCount} className="ml-0" />
+                    </span>
                   </button>
                   <button
                     type="button"

@@ -25,26 +25,66 @@ function stripQuotedEmailHtml(value) {
 function stripQuotedEmailText(value) {
   const text = String(value || '');
   const cutAt = text.search(
-    /(?:^|\n|\s)(?:On\s.+wrote:|בתאריך\s.+כתב|-----Original Message-----|-----Ursprüngliche Nachricht-----|From:\s.+\sSent:\s)/i,
+    /(?:^|\n)(?:On\s.+wrote:|בתאריך\s.+כתב|-----Original Message-----|-----Ursprüngliche Nachricht-----|From:\s.+\sSent:\s)/im,
   );
   return (cutAt >= 0 ? text.slice(0, cutAt) : text).trim();
 }
 
-function stripHtml(value) {
+function decodeHtmlEntities(value) {
   return String(value || '')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
-    .replace(/\s+/g, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function stripHtml(value) {
+  return decodeHtmlEntities(
+    String(value || '')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<\/(p|div|h[1-6]|li|tr|table|blockquote)\s*>/gi, '\n')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<li\b[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, ' '),
+  )
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
     .trim();
 }
 
+function quotedHtmlForIntake(html) {
+  const source = String(html || '');
+  const strippedHtml = stripQuotedEmailHtml(source);
+  const strippedText = stripHtml(strippedHtml);
+  const fullText = stripHtml(source);
+  if (strippedText.length >= 20 && strippedText.length < fullText.length) return strippedHtml;
+  if (!strippedText && fullText) return source;
+  return strippedHtml || source;
+}
+
 function emailBodyText(row) {
-  const html = stripQuotedEmailText(stripHtml(stripQuotedEmailHtml(row?.body_html)));
-  if (html.length >= 20) return html;
-  return stripQuotedEmailText(stripHtml(row?.body_preview || row?.message || ''));
+  const html = String(row?.body_html || '');
+  const preview = String(row?.body_preview || row?.message || '');
+  const htmlText = stripHtml(quotedHtmlForIntake(html));
+  const previewText = stripQuotedEmailText(stripHtml(preview));
+  const source = htmlText.length >= Math.max(20, previewText.length) ? htmlText : previewText;
+  const withoutQuote = stripQuotedEmailText(source);
+  if (withoutQuote.length >= 20 && withoutQuote.length < source.length) return withoutQuote;
+  return source || previewText;
+}
+
+function emailHasFullBody(row) {
+  const htmlText = stripHtml(row?.body_html);
+  if (htmlText.length >= 40) return true;
+  const preview = stripHtml(row?.body_preview || row?.message || '');
+  if (preview.length >= 400) return true;
+  if (htmlText.length >= preview.length && htmlText.length >= 20) return true;
+  if (preview.length > 0 && preview.length < 200 && /[.!?؟…]\s*$/.test(preview)) return true;
+  return false;
 }
 
 function isOfficeInboxEmail(row) {
@@ -85,6 +125,7 @@ module.exports = {
   stripHtml,
   stripQuotedEmailText,
   emailBodyText,
+  emailHasFullBody,
   isOfficeInboxEmail,
   isInternalLawOfficeSender,
   heuristicSkipReason,

@@ -1,7 +1,7 @@
 const supabase = require('../config/supabase');
 const whatsappStore = require('./whatsappIntakeStore');
 const { isTerminalLifecycle } = require('../lib/whatsappIntakeLifecycle');
-const { OFFICE_EMAIL, normalizeEmail, emailBodyText, isOfficeInboxEmail } = require('../lib/emailIntakeRelevance');
+const { OFFICE_EMAIL, normalizeEmail, emailBodyText, emailHasFullBody, isOfficeInboxEmail } = require('../lib/emailIntakeRelevance');
 const {
   isAlwaysVisibleEmailLeadsSender,
   startOfTodayOfficeIso,
@@ -23,19 +23,35 @@ function asJsonArray(value) {
 async function attachEmailBodies(rows) {
   const ids = [...new Set((rows || []).map((row) => row?.id).filter((id) => id != null))];
   if (!ids.length) return rows || [];
+  let bodyRows = [];
   const { data, error } = await supabase
-    .from('emails')
-    .select('id, body_html, body_preview')
-    .in('id', ids);
-  if (error) throw error;
-  const byId = new Map((data || []).map((row) => [String(row.id), row]));
+    .from('email_bodies')
+    .select('email_id, body_html')
+    .in('email_id', ids);
+  if (error && !/does not exist|schema cache/i.test(error.message || '')) throw error;
+  bodyRows = data || [];
+  const byId = new Map(
+    bodyRows
+      .filter((row) => row?.body_html)
+      .map((row) => [String(row.email_id), String(row.body_html)]),
+  );
+  const missing = ids.filter((id) => !byId.has(String(id)));
+  if (missing.length) {
+    const { data, error } = await supabase
+      .from('emails')
+      .select('id, body_html, body_preview')
+      .in('id', missing);
+    if (error) throw error;
+    for (const row of data || []) {
+      if (row.body_html) byId.set(String(row.id), String(row.body_html));
+    }
+  }
   return (rows || []).map((row) => {
-    const stored = byId.get(String(row.id));
-    if (!stored) return row;
+    const html = byId.get(String(row.id));
+    if (!html) return row;
     return {
       ...row,
-      body_html: stored.body_html || row.body_html || '',
-      body_preview: stored.body_preview || row.body_preview || '',
+      body_html: html,
     };
   });
 }
@@ -359,6 +375,7 @@ function mapEmailRow(row) {
     message_id: row.message_id || null,
     direction: incoming ? 'in' : 'out',
     message: emailBodyText(row),
+    bodyReady: emailHasFullBody(row) || emailBodyText(row).length >= 400,
     caption: row.subject || '',
     subject: row.subject || '',
     sent_at: row.sent_at,

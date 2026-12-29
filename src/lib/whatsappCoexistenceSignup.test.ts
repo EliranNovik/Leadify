@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  employeeLineCanComposeInCrm,
   historySyncKind,
   isEmbeddedSignupFinished,
   metaConfigIdForConnectionMode,
@@ -26,6 +27,8 @@ test('uses different Meta signup extras for CRM-only vs coexistence', () => {
   assert.equal(metaSignupExtras('cloud_api').featureType, undefined);
   assert.equal(metaConfigIdForConnectionMode('cloud_api', 'coex', 'cloud'), 'cloud');
   assert.equal(metaConfigIdForConnectionMode('cloud_api', 'coex', ''), 'coex');
+  assert.equal(employeeLineCanComposeInCrm('cloud_api'), true);
+  assert.equal(employeeLineCanComposeInCrm('coexistence'), false);
 });
 
 test('stops the sync modal after the max wait, using the connect time', () => {

@@ -4,6 +4,7 @@ const {
   heuristicSkipReason,
   shouldReplyToEmail,
   emailBodyText,
+  emailHasFullBody,
 } = require('./emailIntakeRelevance');
 
 test('skips newsletters, noreply senders, and empty mail', () => {
@@ -63,4 +64,31 @@ test('reads html body text when present', () => {
     body_html: '<p>I need help with a Polish passport.</p>',
     body_preview: 'short',
   }), /Polish passport/);
+});
+
+test('prefers the full html body over a truncated Graph preview', () => {
+  const html = `<p>${'באילו מדינות את שוקלת להקים עסקיות '.repeat(8)}</p><p>מה מסרת הפנייה בנושא ההגירה לארה"ב</p><p>העברת עובדים או צורך אחר</p>`;
+  const preview = 'באילו מדינות את שוקלת להקים עסקיות באילו מדינות את שוקלת להקים';
+  const text = emailBodyText({ body_html: html, body_preview: preview });
+  assert.match(text, /העברת עובדים/);
+  assert.ok(text.length > preview.length);
+});
+
+test('keeps a first email that a client wrapped in a blockquote', () => {
+  const text = emailBodyText({
+    body_html: '<blockquote type="cite"><p>I want help with German citizenship for my grandmother.</p></blockquote>',
+    body_preview: 'I want help with German citizenship',
+  });
+  assert.match(text, /grandmother/);
+});
+
+test('treats a Graph preview-only row as incomplete until the full body is stored', () => {
+  assert.equal(emailHasFullBody({
+    body_html: '',
+    body_preview: 'באילו מדינות את שוקלת להקים עסקיות, מלבד ישראל. מה מסרת הפנייה בנושא ההגירה לארה"ב. ניהול המיזם, העברת עובדים או',
+  }), false);
+  assert.equal(emailHasFullBody({
+    body_html: '<p>I need a notarized translation of my birth certificate from Hebrew to English.</p>',
+    body_preview: 'I need a notarized translation',
+  }), true);
 });

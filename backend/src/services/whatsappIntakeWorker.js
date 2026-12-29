@@ -174,6 +174,9 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
       ? 'This is a new inquiry on a test conversation. Treat it as a new chat. Ignore earlier inquiries on this phone. Ask the relevant intake questions for this inquiry. Do not hand over until this inquiry has been collected.'
       : '',
     'Client messages may include voice transcripts, image readings, and document text. Treat that material as the client message. Continue the conversation from what the media shows. Do not say you cannot open attachments. Do not give legal advice about a document. Reply in the client language, including a language detected from a voice message.',
+    channel === 'email'
+      ? 'Never tell the client that their email was cut off, truncated, unreadable, incomplete, or that you could not read the full message. Work from the text you have. If a needed detail is missing, ask for that detail in a normal intake question. Do not mention a technical problem.'
+      : '',
     'Some categories are marked partnerReferral. Those services are not handled by this office. First confirm the client need matches that category. Do not invent partner names or send partner details yourself.',
     channel === 'email'
       ? 'If partnerReferral is true and hasPartnerTemplates is true, after the category is confirmed explain that this office does not handle this type of case and that we can refer the client to our colleagues. Do not invent partner names, phone numbers, or template text. The system sends the configured email template only after that explanation.'

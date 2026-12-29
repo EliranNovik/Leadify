@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowPathIcon, ChevronDownIcon, ExclamationTriangleIcon, MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ChevronDownIcon, ExclamationTriangleIcon, LockClosedIcon, MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline';
 import { UserIcon } from '@heroicons/react/24/solid';
 import { FaWhatsapp } from 'react-icons/fa';
 import toast from 'react-hot-toast';
@@ -8,6 +8,7 @@ import { useAuthContext } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 import { buildApiUrl } from '../lib/api';
 import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
+import WhatsAppCrmComposer, { WhatsAppCrmWindowChip } from '../components/whatsapp/WhatsAppCrmComposer';
 import WhatsAppConnectedMenu from '../components/whatsapp/WhatsAppConnectedMenu';
 import VoiceMessagePlayer from '../components/whatsapp/VoiceMessagePlayer';
 import DocumentViewerModal, { type DocumentViewerItem } from '../components/DocumentViewerModal';
@@ -20,7 +21,10 @@ import {
   COMPANY_WHATSAPP_LINE,
   isGenericWhatsAppBusinessSender,
   isWabaWhatsAppLine,
+  latestIncomingOnBusinessLine,
   resolveWhatsAppLineIdForMessage,
+  businessLineWindowLocked,
+  whatsAppCustomerWindowState,
   whatsAppLineEmployeeName,
   whatsAppLineForMessage,
 } from '../lib/whatsappBusinessLine';
@@ -49,6 +53,7 @@ import { fetchStageNames } from '../lib/stageUtils';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 import {
   clearStoredConnectionModeChoice,
+  employeeLineCanComposeInCrm,
   historySyncKind,
   metaConfigIdForConnectionMode,
   metaSignupExtras,
@@ -64,12 +69,22 @@ import {
   type WhatsAppEmployeeConnectionMode,
 } from '../lib/whatsappCoexistenceSignup';
 import {
+  crmOnlyInboxCutoff,
   fetchCoexistenceChatRows,
   fetchRowsInChunks,
   isOwnCoexistenceLinePhone,
+  rowBelongsInCrmOnlyInbox,
   shouldHideCoexistenceThreadAsWhatsAppLead,
   wabaAccountMenuLabel,
 } from '../lib/whatsappCoexistenceChats';
+import {
+  cloudApiLineIdsFromNumbers,
+  markLocalMessagesRead,
+  markWhatsAppMessagesRead,
+  notifyMyWhatsAppUnreadChanged,
+  unreadIncomingWhatsAppCount,
+  unreadIncomingWhatsAppIds,
+} from '../lib/whatsappMyUnread';
 
 type ConnectedNumber = {
   id: number;
@@ -109,6 +124,7 @@ type ChatRow = {
   media_mime_type: string | null;
   caption: string | null;
   voice_note: boolean | null;
+  is_read?: boolean | null;
 };
 
 type LeadLabel = {
@@ -645,6 +661,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
   const chatMessagesRef = useRef<HTMLDivElement>(null);
   const stickChatToBottomRef = useRef(true);
   const [numbersOpen, setNumbersOpen] = useState(false);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
   const numbersButtonRef = useRef<HTMLButtonElement>(null);
   const [numbersMenuStyle, setNumbersMenuStyle] = useState<React.CSSProperties>({});
   const [loading, setLoading] = useState(true);
@@ -715,7 +732,17 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
       const displayPhones = list
         .filter((item) => ids.includes(item.phone_number_id))
         .map((item) => item.display_phone_number);
-      const chatRows = loadedRows.filter((row) => !isOwnCoexistenceLinePhone(row.phone_number, displayPhones));
+      const crmOnlyCutoffByLineId: Record<string, string> = {};
+      for (const item of list) {
+        if (!ids.includes(item.phone_number_id) || !employeeLineCanComposeInCrm(item.connection_mode)) continue;
+        const cutoff = crmOnlyInboxCutoff(item.connected_at);
+        if (cutoff) crmOnlyCutoffByLineId[item.phone_number_id] = cutoff;
+      }
+      const chatRows = loadedRows.filter((row) => {
+        if (isOwnCoexistenceLinePhone(row.phone_number, displayPhones)) return false;
+        const cutoff = crmOnlyCutoffByLineId[String(row.business_phone_number_id || '')];
+        return rowBelongsInCrmOnlyInbox(row.sent_at, cutoff);
+      });
       setRows(chatRows);
       const leadIds = [...new Set(chatRows.map((row) => row.lead_id).filter((id): id is string => Boolean(id)))];
       const legacyIds = [...new Set(chatRows.map((row) => row.legacy_id).filter((id): id is number => id != null))];
@@ -821,6 +848,11 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
     };
   }, [viewingAllAccounts]);
 
+  const crmOnlyLineIds = useMemo(
+    () => new Set(cloudApiLineIdsFromNumbers(numbers)),
+    [numbers],
+  );
+
   const threads = useMemo(() => {
     const map = new Map<string, ChatRow[]>();
     for (const row of rows) {
@@ -849,10 +881,15 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
           ?? null;
         const phone = sample?.phone_number || '';
         const title = whatsAppDisplayName(messages, phone);
+        const leadId = sample?.legacy_id != null
+          ? `legacy_${sample.legacy_id}`
+          : (sample?.lead_id || null);
         return {
           key,
           title,
           detail: formatWhatsAppNumber(phone),
+          phone,
+          leadId,
           leadNumber: primaryLead?.number || '',
           leadPath: primaryLead?.path || null,
           contactId,
@@ -861,10 +898,13 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
           lineId: sample?.business_phone_number_id || '',
           latest: messages[0],
           messages: [...messages].reverse(),
+          unreadCount: crmOnlyLineIds.has(sample?.business_phone_number_id || '')
+            ? unreadIncomingWhatsAppCount(messages)
+            : 0,
         };
       })
       .sort((a, b) => String(b.latest?.sent_at || '').localeCompare(String(a.latest?.sent_at || '')));
-  }, [labels, rows]);
+  }, [crmOnlyLineIds, labels, rows]);
 
   useEffect(() => {
     if (!numbers.length) {
@@ -897,6 +937,20 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
       return digits.includes(queryDigits);
     });
   }, [contactQuery, lineThreads]);
+
+  const openThread = useCallback((key: string) => {
+    setSelectedKey(key);
+    const thread = threads.find((item) => item.key === key);
+    if (!thread || !crmOnlyLineIds.has(thread.lineId)) return;
+    const ids = unreadIncomingWhatsAppIds(thread.messages);
+    if (!ids.length) return;
+    setRows((prev) => markLocalMessagesRead(prev, ids));
+    void markWhatsAppMessagesRead(supabase, ids)
+      .then(() => notifyMyWhatsAppUnreadChanged())
+      .catch(() => {
+        void load({ silent: true });
+      });
+  }, [crmOnlyLineIds, load, threads]);
 
   const selected = lineThreads.find((thread) => thread.key === selectedKey) || lineThreads[0] || null;
   const selectedNumber = numbers.find((item) => item.phone_number_id === selectedLineId) || numbers[0] || null;
@@ -1481,6 +1535,16 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
     || '';
   const headerLineIsCompany = !headerLineId || headerLineId === COMPANY_WHATSAPP_LINE.phoneNumberId;
   const headerLineIsTest = Boolean(selectedLine?.test);
+  const canCompose = employeeLineCanComposeInCrm(selectedNumber?.connection_mode);
+  const composeLineId = selectedNumber?.phone_number_id || selected?.lineId || null;
+  const composeWindow = canCompose
+    ? whatsAppCustomerWindowState(
+      latestIncomingOnBusinessLine(selected?.messages || [], composeLineId)?.sent_at,
+    )
+    : null;
+  const composeLocked = Boolean(
+    canCompose && businessLineWindowLocked(selected?.messages || [], composeLineId),
+  );
 
   const openChatMedia = (message: ChatRow) => {
     const docs: DocumentViewerItem[] = [];
@@ -1571,16 +1635,48 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
                 </label>
               )}
               {!viewingAllAccounts && (
+              <div className="relative">
               <button
                 type="button"
                 className="btn btn-circle btn-ghost btn-sm"
-                onClick={() => void (pendingFinish ? finishConnectSaved() : connect('coexistence'))}
+                onClick={() => {
+                  if (pendingFinish) {
+                    void finishConnectSaved();
+                    return;
+                  }
+                  setAddMenuOpen((open) => !open);
+                }}
                 disabled={connecting || awaitingMeta || (!pendingFinish && !isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed)}
                 aria-label={pendingFinish ? 'Finish connection' : 'Add a number'}
                 title={pendingFinish ? 'Finish connection' : awaitingMeta ? 'Finish in the Meta window' : 'Add a number'}
               >
                 {connecting || awaitingMeta ? <span className="loading loading-spinner loading-xs" /> : <PlusIcon className="h-5 w-5" />}
               </button>
+              {addMenuOpen && !pendingFinish && (
+                <div className="absolute right-0 z-50 mt-1 w-64 rounded-xl border border-gray-200 bg-white py-1 shadow-lg">
+                  <button
+                    type="button"
+                    className="block w-full px-3 py-2 text-left text-sm text-gray-800 hover:bg-gray-50"
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      void connect('coexistence');
+                    }}
+                  >
+                    Connect with WhatsApp Business app
+                  </button>
+                  <button
+                    type="button"
+                    className="block w-full px-3 py-2 text-left text-sm text-gray-800 hover:bg-gray-50"
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      void connect('cloud_api');
+                    }}
+                  >
+                    Connect for CRM only (no phone app)
+                  </button>
+                </div>
+              )}
+              </div>
               )}
             </div>
           </div>
@@ -1608,7 +1704,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
                       key={item.phone_number_id}
                       type="button"
                       role="menuitem"
-                      className={`flex w-full items-center px-3 py-2 text-left text-sm ${
+                      className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm ${
                         active ? 'bg-green-50 font-medium text-gray-900' : 'text-gray-700 hover:bg-gray-50'
                       }`}
                       onClick={() => {
@@ -1617,7 +1713,12 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
                         setNumbersOpen(false);
                       }}
                     >
-                      {label}
+                      <span className="min-w-0 flex-1 truncate">{label}</span>
+                      {employeeLineCanComposeInCrm(item.connection_mode) ? (
+                        <span className="shrink-0 rounded-full bg-sky-600 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
+                          CRM
+                        </span>
+                      ) : null}
                     </button>
                   );
                 })}
@@ -1655,40 +1756,57 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
           ) : null}
           {visibleThreads.map((thread) => {
             const active = selected?.key === thread.key;
+            const unreadCount = thread.unreadCount || 0;
+            const windowLocked = crmOnlyLineIds.has(thread.lineId)
+              && businessLineWindowLocked(thread.messages, thread.lineId);
             return (
               <div key={thread.key} className="border-b border-gray-200">
                 <div
                   role="button"
                   tabIndex={0}
-                  onClick={() => setSelectedKey(thread.key)}
+                  onClick={() => openThread(thread.key)}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault();
-                      setSelectedKey(thread.key);
+                      openThread(thread.key);
                     }
                   }}
                   className={`flex w-full cursor-pointer items-center gap-3 border-l-4 px-4 py-3 text-left transition-colors ${
                     active ? 'border-green-500 bg-green-50' : 'border-transparent hover:bg-gray-50'
                   }`}
                 >
-                  <WhatsAppAvatar
-                    name={titleIsPhoneNumber(thread.title, thread.detail) ? '' : thread.title}
-                    icon={titleIsPhoneNumber(thread.title, thread.detail) ? unnamedNumberIcon('md') : undefined}
-                    colorSeed={thread.detail || thread.key}
-                    size="md"
-                  />
+                  <div className="relative flex-shrink-0">
+                    <WhatsAppAvatar
+                      name={titleIsPhoneNumber(thread.title, thread.detail) ? '' : thread.title}
+                      icon={titleIsPhoneNumber(thread.title, thread.detail) ? unnamedNumberIcon('md') : undefined}
+                      colorSeed={thread.detail || thread.key}
+                      size="md"
+                    />
+                    {windowLocked ? (
+                      <div className="absolute -bottom-0.5 -right-0.5 rounded-full bg-red-500 p-1">
+                        <LockClosedIcon className="h-3 w-3 text-white" />
+                      </div>
+                    ) : null}
+                  </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="truncate font-medium text-gray-900">{thread.title}</span>
-                      <span className="ml-auto flex-none whitespace-nowrap rounded-full bg-gray-200 px-2 py-0.5 text-[11px] font-medium leading-none text-gray-600">
-                        {formatWhen(thread.latest?.sent_at || null)}
+                      <span className={`truncate ${unreadCount > 0 ? 'font-semibold text-gray-900' : 'font-medium text-gray-900'}`}>{thread.title}</span>
+                      <span className="ml-auto flex flex-none items-center gap-1.5">
+                        {unreadCount > 0 ? (
+                          <span className="inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-green-100 px-1.5 py-0.5 text-[11px] font-semibold leading-none text-green-700">
+                            {unreadCount > 99 ? '99+' : unreadCount}
+                          </span>
+                        ) : null}
+                        <span className="whitespace-nowrap rounded-full bg-gray-200 px-2 py-0.5 text-[11px] font-medium leading-none text-gray-600">
+                          {formatWhen(thread.latest?.sent_at || null)}
+                        </span>
                       </span>
                     </div>
                     {thread.detail && !titleIsPhoneNumber(thread.title, thread.detail) ? (
                       <div className="truncate text-[11px] leading-4 text-gray-500">{thread.detail}</div>
                     ) : null}
                     <div
-                      className="line-clamp-2 text-xs text-gray-500"
+                      className={`line-clamp-2 text-xs ${unreadCount > 0 ? 'font-medium text-gray-800' : 'text-gray-500'}`}
                       dir={whatsAppComposerDir(chatMessagePreview(thread.latest))}
                       style={{ textAlign: whatsAppComposerDir(chatMessagePreview(thread.latest)) === 'rtl' ? 'right' : 'left' }}
                     >
@@ -1735,12 +1853,22 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
                     <span className="shrink-0 rounded-full bg-amber-500 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
                       Test
                     </span>
+                  ) : canCompose ? (
+                    <span className="shrink-0 rounded-full bg-sky-600 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
+                      CRM
+                    </span>
                   ) : !headerLineIsCompany ? (
                     <span className="shrink-0 rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white">
                       WABA
                     </span>
                   ) : null}
                 </span>
+              ) : null}
+              {canCompose && composeWindow ? (
+                <WhatsAppCrmWindowChip
+                  locked={composeLocked}
+                  label={composeWindow.label}
+                />
               ) : null}
               <WhatsAppThemeToggle
                 isDark={whatsAppTheme.isDark}
@@ -1906,6 +2034,23 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
             })}
             </div>
           </div>
+          {canCompose && selected ? (
+            <WhatsAppCrmComposer
+              phoneNumber={selected.phone}
+              businessPhoneNumberId={selectedNumber?.phone_number_id || selected.lineId}
+              leadId={selected.leadId}
+              contactId={selected.contactId}
+              senderName={String(userFullName || '').trim() || 'You'}
+              clientName={selected.title}
+              leadNumber={selected.leadNumber || null}
+              messages={selected.messages}
+              onSent={() => void load({ silent: true })}
+            />
+          ) : selected ? (
+            <p className="flex-none border-t border-gray-100 px-4 py-2 text-center text-xs text-gray-500">
+              This number is connected with the WhatsApp Business app. Send from the phone.
+            </p>
+          ) : null}
         </div>
       </div>
       <DocumentViewerModal

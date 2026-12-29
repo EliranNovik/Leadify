@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 
 import {
   COMPANY_WHATSAPP_LINE,
+  businessLineWindowLocked,
   isWabaWhatsAppLine,
+  latestIncomingOnBusinessLine,
   mergeWhatsAppBusinessLines,
   receivedWhatsAppLineBadgeText,
   resolveWhatsAppLineIdForMessage,
   threadWhatsAppWabaId,
+  whatsAppCustomerWindowState,
   whatsAppLineEmployeeName,
   whatsAppLineForMessage,
 } from './whatsappBusinessLine';
@@ -69,4 +72,49 @@ test('uses the thread WABA id when a generic WhatsApp Business row has no number
     ),
     '109876543210987',
   );
+});
+
+test('locks CRM-only My WhatsApp until that number gets a customer reply', () => {
+  const employeeId = '109876543210987';
+  const now = Date.parse('2026-12-29T10:00:00.000Z');
+  assert.equal(businessLineWindowLocked([], employeeId, now), true);
+  assert.equal(
+    businessLineWindowLocked(
+      [{ direction: 'out', business_phone_number_id: employeeId, sent_at: '2026-12-29T09:00:00.000Z' }],
+      employeeId,
+      now,
+    ),
+    true,
+  );
+  assert.equal(
+    businessLineWindowLocked(
+      [{ direction: 'in', business_phone_number_id: employeeId, sent_at: '2026-12-29T09:00:00.000Z' }],
+      employeeId,
+      now,
+    ),
+    false,
+  );
+  assert.equal(
+    businessLineWindowLocked(
+      [{ direction: 'in', business_phone_number_id: employeeId, sent_at: '2026-12-28T09:00:00.000Z' }],
+      employeeId,
+      now,
+    ),
+    true,
+  );
+});
+
+test('opens the 24-hour window from a reply on that employee line only', () => {
+  const employeeId = '109876543210987';
+  const inbound = latestIncomingOnBusinessLine(
+    [
+      { direction: 'in', business_phone_number_id: COMPANY_WHATSAPP_LINE.phoneNumberId, sent_at: '2026-12-29T08:00:00.000Z' },
+      { direction: 'in', business_phone_number_id: employeeId, sent_at: '2026-12-29T09:00:00.000Z' },
+    ],
+    employeeId,
+  );
+  assert.equal(inbound?.sent_at, '2026-12-29T09:00:00.000Z');
+  const now = Date.parse('2026-12-29T10:00:00.000Z');
+  assert.equal(whatsAppCustomerWindowState(inbound?.sent_at, now).locked, false);
+  assert.equal(whatsAppCustomerWindowState('2026-12-28T08:00:00.000Z', now).locked, true);
 });

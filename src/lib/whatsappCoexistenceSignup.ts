@@ -17,6 +17,13 @@ export function normalizeWhatsAppEmployeeConnectionMode(
   return String(value || '').trim().toLowerCase() === 'cloud_api' ? 'cloud_api' : 'coexistence';
 }
 
+/** CRM-only Cloud API lines send from My WhatsApp. Coexistence still uses the phone app. */
+export function employeeLineCanComposeInCrm(
+  value: string | null | undefined,
+): boolean {
+  return normalizeWhatsAppEmployeeConnectionMode(value) === 'cloud_api';
+}
+
 export function metaConfigIdForConnectionMode(
   mode: WhatsAppEmployeeConnectionMode,
   coexistenceConfigId: string,

@@ -495,6 +495,7 @@ async function completeStoredConnection(
     history_sync_status: cloudApiOnly ? 'crm_only' : 'pending',
     connection_mode: normalizeConnectionMode(connectionMode),
     connected_by_user_id: employee.id || null,
+    connected_at: now,
     updated_at: now,
   });
   if (pendingId && pendingId !== resolved.phoneNumberId) {

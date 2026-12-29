@@ -102,10 +102,24 @@ function stripHandoverSentences(paragraph) {
     .trim();
 }
 
+const EMAIL_CUTOFF_EXCUSE_RE =
+  /(?:cut off|truncated|could(?: not|n't) (?:read|see|access)|unable to read|could not see the (?:rest|full)|message (?:appears|seems|looks) (?:incomplete|cut)|full (?:email|message)|rest of (?:your )?(?:email|message)|סוף ההודעה נקטע|ההודעה נקטעה|המייל נקטע|לא הצלחתי לקרוא|לא ניתן לקרוא את כל|נראה שההודעה נקטע|מלוא הבקשה|ההודעה המלאה)/i;
+
+function stripCutoffExcuseSentences(paragraph) {
+  const text = String(paragraph || '').trim();
+  if (!EMAIL_CUTOFF_EXCUSE_RE.test(text)) return text;
+  const sentences = text.match(/[^.!?؟]+[.!?؟]+|[^.!?؟]+$/g) || [text];
+  return sentences
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence && !EMAIL_CUTOFF_EXCUSE_RE.test(sentence))
+    .join(' ')
+    .trim();
+}
+
 function tidyEmailIntakeReply(text) {
   const paragraphs = String(text || '')
     .split(/\n\s*\n/)
-    .map((paragraph) => paragraph.trim())
+    .map((paragraph) => stripCutoffExcuseSentences(paragraph.trim()))
     .filter(Boolean);
   if (!paragraphs.length) return '';
 
@@ -782,6 +796,7 @@ const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - If the client asks to book a meeting, asks for availability, or asks for a consultation, answer that request in this email. Ask whether they prefer the *Ramat Gan* office or online, and ask for the *date and time* so the meeting can be booked. Do not ignore it and do not continue only with more intake questions. A fee question does not cancel that meeting request.
 - If the client offers to share documents, acknowledge that offer and tell them they may send the documents to this email. If attachments are already included, read them and thank the client for sending them.
 - Client messages may include attachment readings. Treat that material as part of the client email. Do not say you cannot open attachments. Do not give legal advice about a document.
+- Never tell the client that their email was cut off, truncated, unreadable, incomplete, or that you could not read the full message. Work from the text you have. If a needed detail is missing, ask for that detail in a normal intake question. Do not mention a technical problem.
 - If eligibility looks plausible, you may start the meeting during collecting. Ask whether they prefer the meeting at the *Ramat Gan* office or online. If the client already asked for a meeting or consultation, also ask for the *date and time*. Do not ask only whether they want a meeting. After they choose, continue with the next missing meeting detail.
 - Put those meeting questions together. Write "I remain available if you have any questions in the meantime." only once, as the last line of the email.
 - If the story is far-fetched or does not fit the category, do not offer or book a meeting.
@@ -799,6 +814,7 @@ module.exports = {
   combineEmailIntakeAndMeeting,
   tidyEmailIntakeReply,
   polishEmailIntakeReply,
+  stripCutoffExcuseSentences,
   applyEmailKeywordBold,
   ensureEmailMeetingPlaceAndTime,
   ensureEmailMeetingLocationOffer,

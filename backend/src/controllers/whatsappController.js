@@ -17,6 +17,12 @@ const {
 } = require('../lib/whatsappInboundSourceCode');
 const { scheduleVoiceTranscripts, transcribeVoiceMessagesById } = require('../services/whatsappVoiceTranscriptService');
 const { handleCoexistenceChange, accessTokenForPhoneNumber } = require('../services/whatsappCoexistenceService');
+const {
+  isCompanySendLine,
+  graphMessagesUrl,
+  graphMediaUrl,
+  customerWindowOrFilter,
+} = require('../lib/whatsappSendLine');
 const { maybeAutoCreateLeadForCoexistenceChat } = require('../services/whatsappCoexistenceAutoLeadService');
 const {
   isWabaOwnNumberChat,
@@ -2293,24 +2299,68 @@ function getWhatsAppLanguageVariants(lang) {
   return [...new Set(variants)];
 }
 
-/** Free text goes out on the company line. Only a customer reply to that line opens the 24-hour window. */
-async function companyLineCustomerWindowOpen(customerPhone) {
+async function resolveSendLine(businessPhoneNumberId) {
+  const requested = String(businessPhoneNumberId || '').trim();
+  if (isCompanySendLine(requested, PHONE_NUMBER_ID)) {
+    return { phoneNumberId: PHONE_NUMBER_ID, accessToken: ACCESS_TOKEN, company: true };
+  }
+  const token = await accessTokenForPhoneNumber(requested);
+  const { data } = await supabase
+    .from('whatsapp_coexistence_numbers')
+    .select('phone_number_id, access_token')
+    .eq('phone_number_id', requested)
+    .maybeSingle();
+  if (data?.access_token) {
+    return { phoneNumberId: data.phone_number_id, accessToken: data.access_token, company: false };
+  }
+  const testIds = [process.env.WHATSAPP_TEST_PHONE_NUMBER_ID, process.env.WHATSAPP_TEST_PHONE_NUMBER_ID_2]
+    .filter(Boolean)
+    .map(String);
+  if (token && testIds.includes(requested)) {
+    return { phoneNumberId: requested, accessToken: token, company: false };
+  }
+  const err = new Error('This WhatsApp number is not connected in the CRM.');
+  err.statusCode = 400;
+  throw err;
+}
+
+async function resolveSendLineFlexible(businessPhoneNumberId) {
+  try {
+    return await resolveSendLine(businessPhoneNumberId);
+  } catch (err) {
+    if (!isDevelopmentMode) throw err;
+    const requested = String(businessPhoneNumberId || '').trim();
+    if (requested && !isCompanySendLine(requested, PHONE_NUMBER_ID)) {
+      return { phoneNumberId: requested, accessToken: ACCESS_TOKEN, company: false };
+    }
+    return { phoneNumberId: PHONE_NUMBER_ID, accessToken: ACCESS_TOKEN, company: true };
+  }
+}
+
+/** Free text: only a customer reply to the sending line opens the 24-hour window. */
+async function customerWindowOpen(customerPhone, businessPhoneNumberId) {
   const variants = collectWhatsAppPhoneVariants([customerPhone]);
-  if (!variants.length || !PHONE_NUMBER_ID) return false;
+  const lineId = String(businessPhoneNumberId || '').trim() || PHONE_NUMBER_ID;
+  if (!variants.length || !lineId) return false;
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const { data, error } = await supabase
+  let query = supabase
     .from('whatsapp_messages')
     .select('id')
     .eq('direction', 'in')
     .gte('sent_at', since)
-    .in('phone_number', variants)
-    .or(`business_phone_number_id.is.null,business_phone_number_id.eq.${PHONE_NUMBER_ID}`)
-    .limit(1);
+    .in('phone_number', variants);
+  const orFilter = customerWindowOrFilter(lineId, PHONE_NUMBER_ID);
+  query = orFilter ? query.or(orFilter) : query.eq('business_phone_number_id', lineId);
+  const { data, error } = await query.limit(1);
   if (error) {
-    console.warn('Company-line 24h lookup failed; Meta will decide:', error.message || error);
+    console.warn('24h lookup failed; Meta will decide:', error.message || error);
     return true;
   }
   return Array.isArray(data) && data.length > 0;
+}
+
+async function companyLineCustomerWindowOpen(customerPhone) {
+  return customerWindowOpen(customerPhone, PHONE_NUMBER_ID);
 }
 
 function reengagementRequired(res) {
@@ -2320,10 +2370,12 @@ function reengagementRequired(res) {
   });
 }
 
-async function postWhatsAppMessage(messagePayload) {
-  const url = `${WHATSAPP_API_URL}/${PHONE_NUMBER_ID}/messages`;
+async function postWhatsAppMessage(messagePayload, sendLine = null) {
+  const phoneNumberId = sendLine?.phoneNumberId || PHONE_NUMBER_ID;
+  const accessToken = sendLine?.accessToken || ACCESS_TOKEN;
+  const url = graphMessagesUrl(WHATSAPP_API_URL, phoneNumberId);
   const headers = {
-    Authorization: `Bearer ${ACCESS_TOKEN}`,
+    Authorization: `Bearer ${accessToken}`,
     'Content-Type': 'application/json',
   };
 
@@ -2435,6 +2487,7 @@ const sendMessage = async (req, res) => {
       templateButtonParameters,
       templateId,
       contactId,
+      businessPhoneNumberId,
     } = req.body;
     
     // Log immediately after destructuring
@@ -2523,6 +2576,8 @@ const sendMessage = async (req, res) => {
       return res.status(400).json({ error: 'Phone number is invalid' });
     }
 
+    const sendLine = await resolveSendLineFlexible(businessPhoneNumberId);
+
     const routeViaPex = await pexCrmChatWebhookService.isPexWhatsAppConversation({
       leadId: leadId === null ? null : (isLegacyLead ? null : leadId),
       legacyId: isLegacyLead ? lead.id : null,
@@ -2555,10 +2610,11 @@ const sendMessage = async (req, res) => {
         message: 'Message sent successfully (MOCK MODE)'
       };
     } else {
-      if (!isTemplate && !(await companyLineCustomerWindowOpen(sendTo))) {
+      if (!isTemplate && !(await customerWindowOpen(sendTo, sendLine.phoneNumberId))) {
         return reengagementRequired(res);
       }
       console.log('📱 Sending message via REAL WhatsApp API');
+      console.log('📱 Send line:', sendLine.phoneNumberId, sendLine.company ? '(company)' : '(employee)');
       console.log('📱 Message:', message);
       console.log('📱 Phone:', phoneNumber);
       console.log('📱 Is Template:', isTemplate);
@@ -2712,7 +2768,7 @@ const sendMessage = async (req, res) => {
         };
       }
       
-      const response = await postWhatsAppMessage(messagePayload);
+      const response = await postWhatsAppMessage(messagePayload, sendLine);
 
       whatsappMessageId = response.data.messages[0].id;
       responseData = {
@@ -2747,7 +2803,8 @@ const sendMessage = async (req, res) => {
       whatsapp_message_id: whatsappMessageId,
       whatsapp_status: skipMeta ? 'sent' : 'pending', // PEX-only skip has no Meta status webhook
       message_type: 'text', // Always use 'text' as the database doesn't support 'template' type
-      whatsapp_timestamp: new Date().toISOString()
+      whatsapp_timestamp: new Date().toISOString(),
+      ...(sendLine.company ? {} : { business_phone_number_id: sendLine.phoneNumberId }),
     };
 
     // Log the message data being saved (with special emphasis on template_id)
@@ -2812,7 +2869,10 @@ const sendMessage = async (req, res) => {
 
   } catch (error) {
     console.error('Error sending message:', error);
-    
+    if (error?.statusCode === 400 && error.message) {
+      return res.status(400).json({ error: error.message });
+    }
+
     // Check if it's a WhatsApp API error
     if (error.response && error.response.data && error.response.data.error) {
       const whatsappError = error.response.data.error;
@@ -2852,7 +2912,8 @@ const sendMedia = async (req, res) => {
   try {
 
 
-    const { leadId, mediaUrl, mediaType, caption, phoneNumber, contactId } = req.body;
+    const { mediaUrl, mediaType, caption, phoneNumber, contactId, businessPhoneNumberId } = req.body;
+    const leadId = req.body.leadId == null || req.body.leadId === '' ? null : req.body.leadId;
 
     if (!mediaUrl || !phoneNumber) {
       return res.status(400).json({ error: 'Media URL and phone number are required' });
@@ -2911,6 +2972,8 @@ const sendMedia = async (req, res) => {
       return res.status(400).json({ error: 'Phone number is invalid' });
     }
 
+    const sendLine = await resolveSendLineFlexible(businessPhoneNumberId);
+
     const routeViaPex = await pexCrmChatWebhookService.isPexWhatsAppConversation({
       leadId: leadId === null ? null : (isLegacyLead ? null : leadId),
       legacyId: isLegacyLead ? lead.id : null,
@@ -2939,34 +3002,31 @@ const sendMedia = async (req, res) => {
         message: 'Media message sent successfully (MOCK MODE)'
       };
     } else {
-      if (!(await companyLineCustomerWindowOpen(sendTo))) {
+      if (!(await customerWindowOpen(sendTo, sendLine.phoneNumberId))) {
         return reengagementRequired(res);
       }
-      // Send media message using the mediaUrl (which should be the media ID from upload)
+      const voiceNote = Boolean(req.body.voiceNote);
+      const mediaBody = {
+        id: mediaUrl,
+      };
+      if (caption) mediaBody.caption = caption;
+      if (voiceNote && mediaType === 'audio') mediaBody.voice = true;
       const messagePayload = {
         messaging_product: 'whatsapp',
         to: sendTo,
         type: mediaType,
-        [mediaType]: {
-          id: mediaUrl // Use the media ID from the upload step
-        }
+        [mediaType]: mediaBody,
       };
 
-      if (caption) {
-        messagePayload[mediaType].caption = caption;
-      }
-
-
-
       const response = await axios.post(
-        `${WHATSAPP_API_URL}/${PHONE_NUMBER_ID}/messages`,
+        graphMessagesUrl(WHATSAPP_API_URL, sendLine.phoneNumberId),
         messagePayload,
         {
           headers: {
-            'Authorization': `Bearer ${ACCESS_TOKEN}`,
-            'Content-Type': 'application/json'
-          }
-        }
+            Authorization: `Bearer ${sendLine.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+        },
       );
 
       whatsappMessageId = response.data.messages[0].id;
@@ -2993,7 +3053,8 @@ const sendMedia = async (req, res) => {
       media_url: mediaUrl,
       media_id: mediaUrl, // Also store as media_id for consistency
       caption: caption,
-      voice_note: req.body.voiceNote || false // Store voice note flag
+      voice_note: req.body.voiceNote || false, // Store voice note flag
+      ...(sendLine.company ? {} : { business_phone_number_id: sendLine.phoneNumberId }),
     };
 
     const insertResult = await insertOutgoingWhatsAppMessageBounded(messageData);
@@ -3021,6 +3082,12 @@ const sendMedia = async (req, res) => {
 
   } catch (error) {
     console.error('Error sending media message:', error);
+    if (error?.statusCode === 400 && error.message) {
+      return res.status(400).json({ error: error.message });
+    }
+    if (error.response?.data?.error?.code === 131047) {
+      return reengagementRequired(res);
+    }
     res.status(500).json({ error: 'Failed to send media message' });
   }
 };
@@ -3102,11 +3169,13 @@ const uploadMedia = async (req, res) => {
 
 
     const { file } = req;
-    const { leadId, caption, phoneNumber } = req.body;
+    const { leadId, caption, phoneNumber, businessPhoneNumberId } = req.body;
 
     if (!file) {
       return res.status(400).json({ error: 'No file uploaded' });
     }
+
+    const sendLine = await resolveSendLineFlexible(businessPhoneNumberId);
 
     const sendTo = canonicalWhatsAppPhone(phoneNumber) || digitsOnlyPhone(phoneNumber);
     const routeViaPex = await pexCrmChatWebhookService.isPexWhatsAppConversation({
@@ -3154,14 +3223,14 @@ const uploadMedia = async (req, res) => {
 
 
       const response = await axios.post(
-        `${WHATSAPP_API_URL}/${PHONE_NUMBER_ID}/media`,
+        graphMediaUrl(WHATSAPP_API_URL, sendLine.phoneNumberId),
         formData,
         {
           headers: {
-            'Authorization': `Bearer ${ACCESS_TOKEN}`,
-            ...formData.getHeaders()
-          }
-        }
+            Authorization: `Bearer ${sendLine.accessToken}`,
+            ...formData.getHeaders(),
+          },
+        },
       );
 
       mediaId = response.data.id;
@@ -3178,6 +3247,9 @@ const uploadMedia = async (req, res) => {
 
   } catch (error) {
     console.error('Error uploading media:', error);
+    if (error?.statusCode === 400 && error.message) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({ error: 'Failed to upload media' });
   }
 };

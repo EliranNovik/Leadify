@@ -236,3 +236,18 @@ export const WHATSAPP_COMPOSER_TOOLS_BTN_CLASS =
 
 export const WHATSAPP_COMPOSER_SEND_BTN_CLASS =
   'btn btn-circle text-white shadow-md hover:shadow-lg transition-shadow disabled:opacity-50 flex-shrink-0';
+
+export function whatsAppOutgoingMediaKind(file: { type?: string | null; name?: string | null }): {
+  mediaType: 'image' | 'video' | 'audio' | 'document';
+  voiceNote: boolean;
+} {
+  const type = String(file.type || '').toLowerCase();
+  const name = String(file.name || '').toLowerCase();
+  const voiceNote = type.includes('webm') || type.includes('opus') || type.includes('ogg')
+    || name.endsWith('.ogg')
+    || name.endsWith('.webm');
+  if (type.startsWith('image/')) return { mediaType: 'image', voiceNote: false };
+  if (type.startsWith('video/')) return { mediaType: 'video', voiceNote: false };
+  if (type.startsWith('audio/') || voiceNote) return { mediaType: 'audio', voiceNote };
+  return { mediaType: 'document', voiceNote: false };
+}

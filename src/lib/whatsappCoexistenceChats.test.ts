@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  crmOnlyInboxCutoff,
   fetchCoexistenceChatRows,
   fetchRowsInChunks,
   isOwnCoexistenceLinePhone,
+  rowBelongsInCrmOnlyInbox,
   shouldHideCoexistenceThreadAsWhatsAppLead,
   wabaAccountMenuLabel,
 } from './whatsappCoexistenceChats';
@@ -12,9 +14,16 @@ test('shows a My WhatsApp chat that has no CRM lead yet', () => {
   assert.equal(shouldHideCoexistenceThreadAsWhatsAppLead(0, true), false);
 });
 
-test('still hides a chat that only belongs to a new WhatsApp lead', () => {
-  assert.equal(shouldHideCoexistenceThreadAsWhatsAppLead(1, true), true);
+test('keeps a chat on My WhatsApp after it is linked to a CRM lead', () => {
+  assert.equal(shouldHideCoexistenceThreadAsWhatsAppLead(1, true), false);
   assert.equal(shouldHideCoexistenceThreadAsWhatsAppLead(1, false), false);
+});
+
+test('CRM-only My WhatsApp hides chats that were already on the number before connect', () => {
+  const cutoff = crmOnlyInboxCutoff('2026-12-29T08:00:00.000Z');
+  assert.equal(rowBelongsInCrmOnlyInbox('2026-12-18T21:11:00.000Z', cutoff), false);
+  assert.equal(rowBelongsInCrmOnlyInbox('2026-12-29T08:05:00.000Z', cutoff), true);
+  assert.equal(rowBelongsInCrmOnlyInbox('2026-12-18T21:11:00.000Z', null), true);
 });
 
 test('labels an all-accounts dropdown row with the employee and number', () => {

@@ -121,6 +121,11 @@ async function processInboundJob(job) {
   messages = await prepareEmailIntakeAttachments(messages, { model: config.model });
   const latestInbound = [...messages].reverse().find((row) => row.direction === 'in');
   const inboundText = latestInbound?.message || '';
+  const attempts = Number(job.attempt_count || 0);
+  const retryLimit = Number(job.retry_limit || 5);
+  if (latestInbound && latestInbound.bodyReady === false && attempts < retryLimit) {
+    throw new Error('email_body_not_ready');
+  }
   const latestOutbound = [...messages].reverse().find((row) => row.direction === 'out');
   if (
     latestInbound

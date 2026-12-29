@@ -91,6 +91,23 @@ describe('email intake format', () => {
     assert.match(EMAIL_REPLY_FORMAT_RULES, /ask the useful remaining intake questions together/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /If the client asks to book a meeting, asks for availability, or asks for a consultation/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /start the meeting during collecting/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /Never tell the client that their email was cut off/i);
+  });
+
+  it('removes cutoff excuses from client-facing email replies', () => {
+    const cleaned = tidyEmailIntakeReply([
+      'נראה שסוף ההודעה נקטע. כדי שנוכל להבין את מלוא הבקשה:',
+      '1. באילו מדינות אתם שוקלים להקים פעילות עסקית, מלבד ישראל?',
+      '2. מה מסרת הפנייה בנושא ההגירה לארה"ב?',
+    ].join('\n\n'));
+    assert.doesNotMatch(cleaned, /נקטע/);
+    assert.doesNotMatch(cleaned, /מלוא הבקשה/);
+    assert.match(cleaned, /מדינות/);
+    const english = tidyEmailIntakeReply(
+      'It looks like the end of your email was cut off.\n\nWhich country is this about?',
+    );
+    assert.doesNotMatch(english, /cut off/i);
+    assert.match(english, /Which country is this about/);
   });
 
   it('treats a clear translation email as ready without intake questions', () => {
