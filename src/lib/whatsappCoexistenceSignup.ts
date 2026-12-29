@@ -6,6 +6,63 @@ export type SignupInfo = {
   finished?: boolean;
 };
 
+/** Employee line connect: Business app coexistence vs CRM-only Cloud API. */
+export type WhatsAppEmployeeConnectionMode = 'coexistence' | 'cloud_api';
+
+const CONNECTION_MODE_STORAGE_KEY = 'wa_connection_mode';
+
+export function normalizeWhatsAppEmployeeConnectionMode(
+  value: string | null | undefined,
+): WhatsAppEmployeeConnectionMode {
+  return String(value || '').trim().toLowerCase() === 'cloud_api' ? 'cloud_api' : 'coexistence';
+}
+
+export function metaConfigIdForConnectionMode(
+  mode: WhatsAppEmployeeConnectionMode,
+  coexistenceConfigId: string,
+  cloudApiConfigId: string,
+): string {
+  if (mode === 'cloud_api' && String(cloudApiConfigId || '').trim()) {
+    return String(cloudApiConfigId).trim();
+  }
+  return String(coexistenceConfigId || '').trim();
+}
+
+/** Meta Embedded Signup extras — coexistence vs standard Cloud API onboarding. */
+export function metaSignupExtras(mode: WhatsAppEmployeeConnectionMode): Record<string, string> {
+  if (mode === 'coexistence') {
+    return {
+      featureType: 'whatsapp_business_app_onboarding',
+      sessionInfoVersion: '3',
+    };
+  }
+  return { sessionInfoVersion: '3' };
+}
+
+export function persistConnectionModeChoice(mode: WhatsAppEmployeeConnectionMode) {
+  try {
+    sessionStorage.setItem(CONNECTION_MODE_STORAGE_KEY, mode);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function readStoredConnectionModeChoice(): WhatsAppEmployeeConnectionMode {
+  try {
+    return normalizeWhatsAppEmployeeConnectionMode(sessionStorage.getItem(CONNECTION_MODE_STORAGE_KEY));
+  } catch {
+    return 'coexistence';
+  }
+}
+
+export function clearStoredConnectionModeChoice() {
+  try {
+    sessionStorage.removeItem(CONNECTION_MODE_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 export const WHATSAPP_SYNC_MODAL_MAX_MS = 8 * 60 * 1000;
 export const WHATSAPP_SYNC_MODAL_DISMISS_KEY = 'wa_sync_modal_dismissed';
 
@@ -27,7 +84,7 @@ export function syncModalTimedOut(startedAt: number, now = Date.now(), maxMs = W
 export function historySyncKind(status: string | null | undefined): 'done' | 'failed' | 'syncing' | 'pending' {
   const value = String(status || '').trim().toLowerCase();
   if (!value || value === 'test number') return 'done';
-  if (value === 'complete' || value === 'empty') return 'done';
+  if (value === 'complete' || value === 'empty' || value === 'crm_only') return 'done';
   if (value === 'declined' || value === 'error') return 'failed';
   if (value === 'pending') return 'pending';
   return 'syncing';

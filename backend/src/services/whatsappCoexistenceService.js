@@ -364,6 +364,14 @@ function pendingPhoneId(employeeId) {
   return `pending:${employeeId}`;
 }
 
+function normalizeConnectionMode(value) {
+  return String(value || '').trim().toLowerCase() === 'cloud_api' ? 'cloud_api' : 'coexistence';
+}
+
+function isCloudApiConnectionMode(mode) {
+  return normalizeConnectionMode(mode) === 'cloud_api';
+}
+
 async function storeConnection(row) {
   const next = { ...row };
   if (next.auto_create_leads == null && next.phone_number_id) {
@@ -440,7 +448,16 @@ async function resolveConnectedPhone(accessToken, appId, appSecret, preferredWab
   return { wabaId: wabaId || wabaIds[0] || '', phoneNumberId, displayPhone };
 }
 
-async function completeStoredConnection(employee, accessToken, preferredWaba, preferredPhone, pendingId, businessId) {
+async function completeStoredConnection(
+  employee,
+  accessToken,
+  preferredWaba,
+  preferredPhone,
+  pendingId,
+  businessId,
+  connectionMode = 'coexistence',
+) {
+  const cloudApiOnly = isCloudApiConnectionMode(connectionMode);
   const { appId, appSecret } = appCredentials();
   const resolved = await resolveConnectedPhone(
     accessToken,
@@ -459,7 +476,8 @@ async function completeStoredConnection(employee, accessToken, preferredWaba, pr
       display_phone_number: null,
       access_token: accessToken,
       status: 'pending',
-      history_sync_status: 'pending',
+      history_sync_status: cloudApiOnly ? 'crm_only' : 'pending',
+      connection_mode: normalizeConnectionMode(connectionMode),
       connected_by_user_id: employee.id || null,
       updated_at: now,
     });
@@ -474,7 +492,8 @@ async function completeStoredConnection(employee, accessToken, preferredWaba, pr
     display_phone_number: resolved.displayPhone || null,
     access_token: accessToken,
     status: 'connected',
-    history_sync_status: 'pending',
+    history_sync_status: cloudApiOnly ? 'crm_only' : 'pending',
+    connection_mode: normalizeConnectionMode(connectionMode),
     connected_by_user_id: employee.id || null,
     updated_at: now,
   });
@@ -486,15 +505,19 @@ async function completeStoredConnection(employee, accessToken, preferredWaba, pr
       .eq('phone_number_id', pendingId);
   }
   if (!subscribed.ok) await sleep(1500);
-  const synced = await startCoexistenceSync(resolved.phoneNumberId, accessToken);
+  let synced = { ok: true, warning: null };
+  if (!cloudApiOnly) {
+    synced = await startCoexistenceSync(resolved.phoneNumberId, accessToken);
+  }
   const warning = [subscribed.warning, synced.warning].filter(Boolean).join(' ') || null;
   return {
     pending: false,
     phoneNumberId: resolved.phoneNumberId,
     wabaId: resolved.wabaId,
     displayPhone: resolved.displayPhone || null,
+    connectionMode: normalizeConnectionMode(connectionMode),
     subscribed: subscribed.ok,
-    historySync: synced.ok,
+    historySync: cloudApiOnly ? true : synced.ok,
     warning,
   };
 }
@@ -515,6 +538,7 @@ async function connectNumber(req, res) {
     }
 
     const redirectUri = String(req.body?.redirectUri || '').trim();
+    const connectionMode = normalizeConnectionMode(req.body?.connectionMode);
     const accessToken = await exchangeCodeFlexible(appId, appSecret, code, redirectUri);
     const pendingId = pendingPhoneId(employee.employee_id);
     await storeConnection({
@@ -524,7 +548,8 @@ async function connectNumber(req, res) {
       display_phone_number: null,
       access_token: accessToken,
       status: 'pending',
-      history_sync_status: 'pending',
+      history_sync_status: isCloudApiConnectionMode(connectionMode) ? 'crm_only' : 'pending',
+      connection_mode: connectionMode,
       connected_by_user_id: employee.id || null,
       updated_at: new Date().toISOString(),
     });
@@ -535,6 +560,7 @@ async function connectNumber(req, res) {
       String(req.body?.phoneNumberId || '').trim(),
       pendingId,
       String(req.body?.businessId || '').trim(),
+      connectionMode,
     );
     if (result.pending) {
       return res.status(409).json({
@@ -558,12 +584,22 @@ async function finishNumber(req, res) {
       return res.status(401).json({ error: 'Sign in with an employee account before connecting a WhatsApp number.' });
     }
     const pendingId = pendingPhoneId(employee.employee_id);
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('whatsapp_coexistence_numbers')
-      .select('phone_number_id, waba_id, access_token, status')
+      .select('phone_number_id, waba_id, access_token, status, connection_mode')
       .eq('employee_id', employee.employee_id)
       .eq('phone_number_id', pendingId)
       .maybeSingle();
+    if (error && /connection_mode/i.test(error.message || '')) {
+      const fallback = await supabase
+        .from('whatsapp_coexistence_numbers')
+        .select('phone_number_id, waba_id, access_token, status')
+        .eq('employee_id', employee.employee_id)
+        .eq('phone_number_id', pendingId)
+        .maybeSingle();
+      data = fallback.data;
+      error = fallback.error;
+    }
     if (error) {
       return res.status(500).json({ error: 'Could not load the saved WhatsApp connection.' });
     }
@@ -572,6 +608,7 @@ async function finishNumber(req, res) {
         error: 'There is no saved Meta connection to finish. Connect the number again.',
       });
     }
+    const connectionMode = normalizeConnectionMode(data?.connection_mode);
     const result = await completeStoredConnection(
       employee,
       data.access_token,
@@ -579,6 +616,7 @@ async function finishNumber(req, res) {
       '',
       pendingId,
       '',
+      connectionMode,
     );
     if (result.pending) {
       return res.status(409).json({
@@ -814,12 +852,12 @@ async function listMine(req, res) {
     }
     const listed = await supabase
       .from('whatsapp_coexistence_numbers')
-      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at, auto_create_leads')
+      .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at, auto_create_leads, connection_mode')
       .eq('employee_id', employee.employee_id)
       .order('connected_at', { ascending: false });
     let data = listed.data;
     let error = listed.error;
-    if (error && /auto_create_leads/i.test(error.message || '')) {
+    if (error && /auto_create_leads|connection_mode/i.test(error.message || '')) {
       const fallback = await supabase
         .from('whatsapp_coexistence_numbers')
         .select('id, employee_id, phone_number_id, waba_id, display_phone_number, status, history_sync_status, connected_at')

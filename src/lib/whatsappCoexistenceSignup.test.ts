@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {
   historySyncKind,
   isEmbeddedSignupFinished,
+  metaConfigIdForConnectionMode,
+  metaSignupExtras,
   metaSignupReadyToSave,
   readSignupPayload,
   syncModalStartedAt,
@@ -16,6 +18,14 @@ test('does not treat a pending history status as an active chat sync', () => {
   assert.equal(historySyncKind('pending'), 'pending');
   assert.equal(historySyncKind('syncing 40%'), 'syncing');
   assert.equal(historySyncKind('complete'), 'done');
+  assert.equal(historySyncKind('crm_only'), 'done');
+});
+
+test('uses different Meta signup extras for CRM-only vs coexistence', () => {
+  assert.equal(metaSignupExtras('coexistence').featureType, 'whatsapp_business_app_onboarding');
+  assert.equal(metaSignupExtras('cloud_api').featureType, undefined);
+  assert.equal(metaConfigIdForConnectionMode('cloud_api', 'coex', 'cloud'), 'cloud');
+  assert.equal(metaConfigIdForConnectionMode('cloud_api', 'coex', ''), 'coex');
 });
 
 test('stops the sync modal after the max wait, using the connect time', () => {

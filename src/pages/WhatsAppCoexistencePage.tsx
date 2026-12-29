@@ -48,14 +48,20 @@ import { isPdfFile } from '../lib/pdfPreviewFile';
 import { fetchStageNames } from '../lib/stageUtils';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 import {
+  clearStoredConnectionModeChoice,
   historySyncKind,
+  metaConfigIdForConnectionMode,
+  metaSignupExtras,
   metaSignupReadyToSave,
+  persistConnectionModeChoice,
   readSignupPayload,
+  readStoredConnectionModeChoice,
   syncModalStartedAt,
   syncModalTimedOut,
   WHATSAPP_SYNC_MODAL_DISMISS_KEY,
   WHATSAPP_SYNC_MODAL_MAX_MS,
   type SignupInfo,
+  type WhatsAppEmployeeConnectionMode,
 } from '../lib/whatsappCoexistenceSignup';
 import {
   fetchCoexistenceChatRows,
@@ -74,6 +80,7 @@ type ConnectedNumber = {
   history_sync_status: string | null;
   connected_at?: string | null;
   auto_create_leads?: boolean | null;
+  connection_mode?: string | null;
   employee_id?: number | null;
   employee_name?: string | null;
 };
@@ -266,6 +273,8 @@ function WhatsAppSyncModal({
 
 const META_APP_ID = import.meta.env.VITE_META_APP_ID || '';
 const META_CONFIG_ID = import.meta.env.VITE_META_WHATSAPP_CONFIG_ID || '';
+/** Meta Embedded Signup config for Cloud API only (no Business app). Create in Meta if different from coexistence. */
+const META_CONFIG_ID_CRM_ONLY = import.meta.env.VITE_META_WHATSAPP_CONFIG_ID_CRM_ONLY || '';
 
 function formatWhen(value: string | null) {
   if (!value) return '';
@@ -576,17 +585,14 @@ function isSafariBrowser() {
   return /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|Firefox|FxiOS/i.test(ua);
 }
 
-function openFacebookRedirect(appId: string, configId: string) {
+function openFacebookRedirect(appId: string, configId: string, mode: WhatsAppEmployeeConnectionMode) {
   const url = new URL('https://www.facebook.com/v21.0/dialog/oauth');
   url.searchParams.set('client_id', appId);
   url.searchParams.set('config_id', configId);
   url.searchParams.set('redirect_uri', pageRedirectUri());
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('override_default_response_type', 'true');
-  url.searchParams.set('extras', JSON.stringify({
-    featureType: 'whatsapp_business_app_onboarding',
-    sessionInfoVersion: '3',
-  }));
+  url.searchParams.set('extras', JSON.stringify(metaSignupExtras(mode)));
   window.location.assign(url.toString());
 }
 
@@ -997,7 +1003,12 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
     return 'pending';
   }, [finishConnectSaved]);
 
-  const finishConnect = useCallback(async (code: string, signup: SignupInfo, redirectUri = '') => {
+  const finishConnect = useCallback(async (
+    code: string,
+    signup: SignupInfo,
+    redirectUri = '',
+    connectionMode: WhatsAppEmployeeConnectionMode = readStoredConnectionModeChoice(),
+  ) => {
     setAwaitingMeta(false);
     metaFlowActive.current = false;
     setConnecting(true);
@@ -1030,6 +1041,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
           wabaId: signup.waba_id || '',
           businessId: signup.business_id || '',
           redirectUri,
+          connectionMode,
         }),
       });
       const body = await response.json().catch(() => ({}));
@@ -1053,9 +1065,15 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
         await load();
         return;
       }
+      clearStoredConnectionModeChoice();
       if (body.warning) toast(body.warning);
       else toast.success(body.displayPhone ? `Connected ${body.displayPhone}` : 'WhatsApp number connected');
-      toast('Keep the WhatsApp Business app open while the chats sync.');
+      if (body.connectionMode === 'cloud_api') {
+        toast('This number is CRM-only. Send and receive here — not on the phone app.');
+        setSyncModal('done');
+      } else {
+        toast('Keep the WhatsApp Business app open while the chats sync.');
+      }
       setNotice('');
       await load();
     } catch (err: any) {
@@ -1244,16 +1262,21 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
     }
   };
 
-  const connect = () => {
-    if (!META_APP_ID || !META_CONFIG_ID) {
-      toast.error('Set VITE_META_APP_ID and VITE_META_WHATSAPP_CONFIG_ID, then reload.');
+  const connect = (connectionMode: WhatsAppEmployeeConnectionMode) => {
+    const configId = metaConfigIdForConnectionMode(connectionMode, META_CONFIG_ID, META_CONFIG_ID_CRM_ONLY);
+    if (!META_APP_ID || !configId) {
+      const missing = connectionMode === 'cloud_api' && !META_CONFIG_ID_CRM_ONLY
+        ? 'Set VITE_META_WHATSAPP_CONFIG_ID_CRM_ONLY for CRM-only numbers (or use the same config if Meta allows it).'
+        : 'Set VITE_META_APP_ID and VITE_META_WHATSAPP_CONFIG_ID, then reload.';
+      toast.error(missing);
       return;
     }
     if (metaFlowActive.current || connecting || awaitingMeta) return;
+    persistConnectionModeChoice(connectionMode);
 
     const safari = isSafariBrowser();
     if (safari || (sdkFailed && !window.FB)) {
-      openFacebookRedirect(META_APP_ID, META_CONFIG_ID);
+      openFacebookRedirect(META_APP_ID, configId, connectionMode);
       return;
     }
     if (!window.FB) {
@@ -1323,20 +1346,17 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
             return;
           }
           window.removeEventListener('message', onMessage);
-          await finishConnect(code, signup);
+          await finishConnect(code, signup, '', connectionMode);
         } catch (err: any) {
           if (!settled) settled = true;
           stopWaitingForMeta(err?.message || 'Could not finish the Meta connection.');
         }
       })();
     }, {
-      config_id: META_CONFIG_ID,
+      config_id: configId,
       response_type: 'code',
       override_default_response_type: true,
-      extras: {
-        featureType: 'whatsapp_business_app_onboarding',
-        sessionInfoVersion: '3',
-      },
+      extras: metaSignupExtras(connectionMode),
     });
   };
 
@@ -1368,7 +1388,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
       void finishPendingAutomatically();
       return;
     }
-    connect();
+    connect(readStoredConnectionModeChoice());
   };
 
   const syncModalNode = (
@@ -1425,14 +1445,27 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
               {connecting ? 'Finishing…' : 'Finish connection'}
             </button>
           ) : (
-            <button
-              type="button"
-              className="btn btn-primary mt-6 w-full"
-              onClick={() => void connect()}
-              disabled={connecting || awaitingMeta || (!isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed)}
-            >
-              {awaitingMeta ? 'Finish in the Meta window…' : connecting ? 'Connecting…' : (!isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed) ? 'Loading Meta…' : 'Connect your number'}
-            </button>
+            <div className="mt-6 flex w-full flex-col gap-2">
+              <button
+                type="button"
+                className="btn btn-primary w-full"
+                onClick={() => void connect('coexistence')}
+                disabled={connecting || awaitingMeta || (!isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed)}
+              >
+                {awaitingMeta ? 'Finish in the Meta window…' : connecting ? 'Connecting…' : (!isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed) ? 'Loading Meta…' : 'Connect with WhatsApp Business app'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline w-full"
+                onClick={() => void connect('cloud_api')}
+                disabled={connecting || awaitingMeta || (!isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed)}
+              >
+                Connect for CRM only (no phone app)
+              </button>
+              <p className="text-xs text-base-content/55 leading-snug">
+                CRM only: new or existing WABA numbers used only in this CRM. Messages do not sync with the WhatsApp app on your phone.
+              </p>
+            </div>
           )}
         </div>
       </div>
@@ -1541,7 +1574,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
               <button
                 type="button"
                 className="btn btn-circle btn-ghost btn-sm"
-                onClick={() => void (pendingFinish ? finishConnectSaved() : connect())}
+                onClick={() => void (pendingFinish ? finishConnectSaved() : connect('coexistence'))}
                 disabled={connecting || awaitingMeta || (!pendingFinish && !isSafariBrowser() && Boolean(META_APP_ID) && !sdkReady && !sdkFailed)}
                 aria-label={pendingFinish ? 'Finish connection' : 'Add a number'}
                 title={pendingFinish ? 'Finish connection' : awaitingMeta ? 'Finish in the Meta window' : 'Add a number'}
