@@ -32,6 +32,7 @@ import EmployeeRolesManager from './EmployeeRolesManager';
 import SourcesManager from './SourcesManager';
 import BankAccountsManager from './BankAccountsManager';
 import MeetingLocationsManager from './MeetingLocationsManager';
+import DesktopDocumentAccessManager from './DesktopDocumentAccessManager';
 import MeetingBookingManager from './MeetingBookingManager';
 import FirmTypesManager from './FirmTypesManager';
 import FirmsManager from './FirmsManager';
@@ -170,6 +171,7 @@ const ADMIN_TABS: AdminTab[] = [
       'Firm contacts',
       'Channels',
       'Meeting Locations',
+      'Desktop Document Access',
     ],
     requiresAdmin: true,
   },
@@ -1860,6 +1862,11 @@ const AdminPage: React.FC<AdminPageProps> = ({
                   selectedTab?.subcategories[selected.sub] === 'Meeting Locations' ? (
                   <div className="w-full">
                     <MeetingLocationsManager />
+                  </div>
+                ) : selectedTab?.label === 'Tenants' &&
+                  selectedTab?.subcategories[selected.sub] === 'Desktop Document Access' ? (
+                  <div className="w-full">
+                    <DesktopDocumentAccessManager />
                   </div>
                 ) : selectedTab?.label === 'Meeting Booking' &&
                   selectedTab?.subcategories[selected.sub] === 'Manager' ? (

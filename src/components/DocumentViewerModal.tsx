@@ -39,6 +39,10 @@ import {
   type OfficeEditSession,
 } from '../lib/officeOnlineEdit';
 import {
+  documentEngineLockAcquire,
+  documentEngineLockRelease,
+} from '../lib/documentEngine';
+import {
   fetchStoredObjectBytes,
   fetchStoredObjectSize,
   syncStoredDocumentSize,
@@ -78,6 +82,8 @@ export type DocumentViewerItem = {
   /** Storage object path — enables the shared employee comment thread. */
   storagePath?: string | null;
   storageBucket?: string | null;
+  documentSource?: 'lead' | 'staff_meeting' | 'office' | 'personal' | 'hr';
+  documentRowId?: string | null;
 };
 
 type DocumentFileComment = {
@@ -384,6 +390,7 @@ const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
   const [editSession, setEditSession] = useState<(OfficeEditSession & { docId: string }) | null>(
     null,
   );
+  const officeEditLockRef = useRef<{ source: DocumentViewerItem['documentSource']; rowId: string; token: string } | null>(null);
   const [editStarting, setEditStarting] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
   /** Read by the retry loop, which must not start a second save over the top of the first. */
@@ -1327,6 +1334,15 @@ const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
       // serving the bytes from before the last save, which would stage a stale copy to edit.
       const blob = await fetchStoredObjectBytes(activeEditBucket, activeEditPath);
       if (!blob) throw new Error('Could not read this file from storage');
+      if (activeDoc.documentSource && activeDoc.documentRowId) {
+        const lockToken = crypto.randomUUID();
+        await documentEngineLockAcquire(activeDoc.documentSource, activeDoc.documentRowId, lockToken, 1800);
+        officeEditLockRef.current = {
+          source: activeDoc.documentSource,
+          rowId: activeDoc.documentRowId,
+          token: lockToken,
+        };
+      }
       const session = await startOfficeEditSession(token, { fileName: activeName, blob });
       setEditChanged(false);
       setEditSession({ ...session, docId: activeDoc.id });
@@ -1373,6 +1389,11 @@ const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
 
   /** Everything a finished or abandoned editing session leaves behind. */
   const clearEditSession = () => {
+    const lock = officeEditLockRef.current;
+    officeEditLockRef.current = null;
+    if (lock?.source && lock.rowId) {
+      void documentEngineLockRelease(lock.source, lock.rowId, lock.token).catch(() => undefined);
+    }
     closeEditorTab();
     setAwaitingFlush(false);
     setEditChanged(false);

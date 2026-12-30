@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { documentEngineRename, documentEngineSoftDelete } from './documentEngine';
 
 /**
  * Reads of `public.document_index` (sql/2026-10-21_document_index_view.sql), the one view behind
@@ -506,38 +507,14 @@ export async function renameDocumentIndexRow(
   if (!fileName) throw new Error('A file needs a name');
   if (fileName === row.file_name) return fileName;
 
-  // RLS answers a forbidden update with nought rows rather than with an error, so without
-  // reading back what changed the page would report a rename that never happened.
-  const { data, error } = await supabase
-    .from(table)
-    .update({ file_name: fileName })
-    .eq('id', row.row_id)
-    .select('file_name');
-  if (error) throw error;
-  if (!data || data.length === 0) throw new Error('This document is not yours to rename');
-  return String(data[0]?.file_name ?? fileName);
+  return documentEngineRename(row, fileName);
 }
 
 /**
- * Removes a document for good. The row goes first and the stored file after: a stranded file is
- * invisible and only costs space, while a row left pointing at a deleted file keeps listing and
- * fails to open. Each table's own delete policy still decides whether this is allowed.
+ * Moves a document to trash. The storage object stays so an administrator can restore it.
  */
 export async function deleteDocumentIndexRow(row: DocumentIndexRow): Promise<void> {
   const table = documentIndexSourceTable(row.source);
   if (!table) throw new Error('This document cannot be deleted from here');
-
-  // RLS turns a forbidden delete into nought rows rather than an error, so without reading back
-  // what went the page would report a file as deleted while it is still there.
-  const { data, error } = await supabase.from(table).delete().eq('id', row.row_id).select('id');
-  if (error) throw error;
-  if (!data || data.length === 0) {
-    throw new Error('This document is not yours to delete');
-  }
-
-  const path = (row.storage_path || '').trim();
-  if (path && path !== 'pending' && row.storage_bucket) {
-    const { error: storageError } = await supabase.storage.from(row.storage_bucket).remove([path]);
-    if (storageError) console.warn('documentIndex storage remove:', storageError);
-  }
+  await documentEngineSoftDelete(row);
 }

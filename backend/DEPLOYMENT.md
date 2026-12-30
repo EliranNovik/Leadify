@@ -86,6 +86,8 @@ const BACKEND_URL = "https://your-app-name.onrender.com";
 | `SUPABASE_URL`              | Your Supabase project URL        | Yes      |
 | `SUPABASE_ANON_KEY`         | Supabase anonymous key           | Yes      |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key        | Yes      |
+| `SUPABASE_JWT_SECRET`       | Project JWT secret (Dashboard → API) so the desktop drive can mint user-scoped tokens. Falls back to Auth Admin if unset. | No (needed for Mountain Duck) |
+| `DESKTOP_DRIVE_PUBLIC_URL`  | Public WebDAV origin for Mountain Duck bookmarks and the setup sheet (`https://leadify-crm-backend.onrender.com`). Localhost is never written into staff downloads. | No |
 | `JWT_SECRET`                | Secret for JWT tokens            | Yes      |
 | `ONECOM_API_KEY`            | 1com API key for call recordings | Yes      |
 | `ONECOM_TENANT`             | 1com tenant name                 | Yes      |

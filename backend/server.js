@@ -255,12 +255,36 @@ const corsAllowedHeaders = [
 app.use(cors({
   origin: true,
   credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-  allowedHeaders: corsAllowedHeaders,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'PROPFIND', 'MKCOL', 'COPY', 'MOVE', 'LOCK', 'UNLOCK', 'HEAD'],
+  allowedHeaders: [
+    ...corsAllowedHeaders,
+    'Depth',
+    'Destination',
+    'Overwrite',
+    'Lock-Token',
+    'If',
+    'Timeout',
+    'Brief',
+  ],
+  exposedHeaders: ['Lock-Token', 'DAV', 'MS-Author-Via'],
 }));
 
 app.options('*', cors());
 app.use(morgan('combined'));
+
+const { authenticateDesktopDrive } = require('./src/lib/desktopDriveAuth');
+const { desktopDriveDavHandler } = require('./src/webdav/desktopDriveDav');
+// WebDAV /dav — case lookup is by lead number in the folder name, not a full Clients scan.
+app.use(
+  '/dav',
+  express.raw({ type: '*/*', limit: '100mb' }),
+  (req, res, next) => {
+    if (req.method === 'OPTIONS') return next();
+    return authenticateDesktopDrive(req, res, next);
+  },
+  desktopDriveDavHandler,
+);
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -448,6 +472,7 @@ app.use('/api/kiosk', kioskRoutes);
 app.use('/api/wallet', walletPassRoutes);
 app.use('/api/wizcloud', require('./src/routes/wizcloudAccountRoutes'));
 app.use('/api', adminImpersonationRoutes);
+app.use('/api', require('./src/routes/desktopDriveRoutes'));
 
 // Pelecard hosted checkout theme (must be publicly reachable HTTPS for CssURL)
 app.get('/pelecard-checkout.css', (req, res) => {

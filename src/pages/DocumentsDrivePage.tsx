@@ -1103,6 +1103,8 @@ const DocumentsDrivePage: React.FC<{ onOpenAppNav?: () => void }> = ({ onOpenApp
     lastModified: row.created_at,
     storagePath: row.storage_path,
     storageBucket: row.storage_bucket,
+    documentSource: row.source,
+    documentRowId: row.row_id,
   });
 
   /**
