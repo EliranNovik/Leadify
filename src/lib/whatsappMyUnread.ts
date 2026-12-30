@@ -1,4 +1,4 @@
-import { crmOnlyInboxCutoff } from './whatsappCoexistenceChats';
+import { inboxCutoffForLine, lineUsesFreshInbox } from './whatsappCoexistenceChats';
 import { employeeLineCanComposeInCrm } from './whatsappCoexistenceSignup';
 
 export const MY_WHATSAPP_UNREAD_CHANGED_EVENT = 'my-whatsapp-unread-changed';
@@ -12,6 +12,7 @@ export type WhatsAppUnreadLine = {
   connection_mode?: string | null;
   status?: string | null;
   connected_at?: string | null;
+  display_phone_number?: string | null;
 };
 
 export type WhatsAppUnreadRow = {
@@ -34,8 +35,8 @@ export function cloudApiLineIdsFromNumbers(numbers: WhatsAppUnreadLine[] | null 
 
 export function cloudApiUnreadSinceFromNumbers(numbers: WhatsAppUnreadLine[] | null | undefined): string | null {
   const cutoffs = (numbers || [])
-    .filter((item) => cloudApiLineIdsFromNumbers([item]).length > 0)
-    .map((item) => crmOnlyInboxCutoff(item.connected_at))
+    .filter((item) => lineUsesFreshInbox(item) && String(item.status || '').toLowerCase() !== 'pending')
+    .map((item) => inboxCutoffForLine(item))
     .filter((value): value is string => Boolean(value))
     .sort();
   return cutoffs[0] || null;

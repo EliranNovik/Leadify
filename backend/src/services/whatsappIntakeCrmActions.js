@@ -16,6 +16,7 @@ const {
   meetingUnavailableReply,
   meetingAvailabilityReply,
   ensureMeetingCostAnswer,
+  stripMeetingCostMention,
   ensureMeetingOffer,
   parseMeetingRequest,
   asksTimezone,
@@ -50,7 +51,7 @@ const { bookIntakeMeeting, upcomingOfficeSlots, clientSlotAvailable, offeredSlot
 const { resolveMeetingWhen, normalizeMeetingTime, normalizeMeetingDate, parseMeetingAvailability } = require('../lib/whatsappIntakeMeetingTime');
 const { clientLocalToJerusalem } = require('../lib/bookingTimezone');
 const store = require('./whatsappIntakeStore');
-const { conversationLanguage } = require('../lib/whatsappIntakeFormat');
+const { conversationLanguage, conversationAlreadyMentionedMeetingCost } = require('../lib/whatsappIntakeFormat');
 
 async function loadLeadNumber(leadId) {
   if (!leadId) return null;
@@ -206,9 +207,10 @@ async function runIntakeCrmActions({
     language: session?.language || output?.intake?.language,
   });
   const handedOver = handoverAlreadySaid(session, output);
-  const eligible = categoryLooksEligible({ session, output, categoryConfig, messages, categoryName });
+  const eligible = categoryLooksEligible({ session, output, categoryConfig, messages, categoryName, channel });
   const meetingRequest = parseMeetingRequest(output, inboundText);
   const askedCost = clientAskedMeetingCost(inboundText, session);
+  const alreadyMentionedMeetingCost = conversationAlreadyMentionedMeetingCost(messages);
   const earlierEmailAskedToBook = channel === 'email' && (messages || []).some((row) => {
     if (String(row?.direction || '') !== 'in') return false;
     const text = row.transcript || row.message || row.text || '';
@@ -227,7 +229,12 @@ async function runIntakeCrmActions({
     offeredMeeting: false,
   };
 
-  const withCostAnswer = (text) => (askedCost ? ensureMeetingCostAnswer(text, language) : text);
+  const withCostAnswer = (text) => {
+    if (askedCost) {
+      return ensureMeetingCostAnswer(text, language, { alreadyMentioned: alreadyMentionedMeetingCost });
+    }
+    return alreadyMentionedMeetingCost ? stripMeetingCostMention(text) : text;
+  };
 
   if (clientAskedToCancelMeeting(inboundText)) {
     result.reply = meetingCancelAckReply(language);
@@ -380,6 +387,7 @@ async function runIntakeCrmActions({
     output,
     messages,
     categoryName,
+    channel,
   });
   // ייעוץ / consultation is common on a first message. Keep collecting until
   // eligibility is actually known. Decline only a far-fetched story, or a
@@ -443,7 +451,7 @@ async function runIntakeCrmActions({
   }
 
   if (optionsPrepareOnly) {
-    if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
+    if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover, channel })) {
       result.reply = channel === 'email'
         ? ensureEmailMeetingLocationOffer(reply, language, { askDateTime: askedToBook })
         : ensureMeetingOffer(reply, language);
@@ -467,7 +475,7 @@ async function runIntakeCrmActions({
     }
   }
 
-  if (persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
+  if (persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover, channel })) {
     try {
       result.lead = await createLead({
         conversation,
@@ -481,7 +489,7 @@ async function runIntakeCrmActions({
     } catch (error) {
       console.warn('WhatsApp intake lead create failed:', error.message);
     }
-  } else if (!persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
+  } else if (!persist && shouldCreateIntakeLead({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover, channel })) {
     nextSession.intake_created_lead_id = nextSession.intake_created_lead_id || 'playground';
     result.lead = { created: true, leadId: 'playground', simulated: true };
   }
@@ -663,7 +671,7 @@ async function runIntakeCrmActions({
     result.reply = stripModelBookingConfirm(result.reply || reply);
   }
 
-  if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover })) {
+  if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover, channel })) {
     result.reply = channel === 'email'
       ? ensureEmailMeetingLocationOffer(reply, language, { askDateTime: askedToBook })
       : ensureMeetingOffer(reply, language);

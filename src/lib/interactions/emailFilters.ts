@@ -422,6 +422,48 @@ export function emailContentFingerprint(row: {
   return `${minute}|${subject}|${from}`;
 }
 
+function emailSenderDedupeKey(row: {
+  sender_email?: string | null;
+  from?: string | null;
+}): string {
+  return normalizeEmailForFilter(row.sender_email || row.from);
+}
+
+/**
+ * Mailbox copies of one send share a sender. A client inbound and the office Re: reply
+ * in the same minute must not share this key — subject+minute alone used to drop the inbound.
+ */
+function emailSoftDedupeKey(row: {
+  sent_at?: string | null;
+  date?: string | null;
+  raw_date?: string | null;
+  time?: string | null;
+  kind?: string;
+  id?: unknown;
+  editable?: boolean;
+  message_id?: string | null;
+  subject?: string | null;
+  observation?: string | null;
+  sender_email?: string | null;
+  from?: string | null;
+  content?: string | null;
+  body_html?: string | null;
+  body_preview?: string | null;
+  bodyPreview?: string | null;
+}): string {
+  const minute = emailMinuteBucket(row);
+  const subject = normalizeEmailSubjectForDedupe(row.subject || row.observation);
+  const from = emailSenderDedupeKey(row);
+  const snippet = emailBodySnippet(row).slice(0, 48);
+  if (subject && minute) {
+    return `${minute}|${subject}|${from || `snip:${snippet}`}`;
+  }
+  if (snippet && minute) {
+    return `${minute}|snip:${snippet}|${from || 'anon'}`;
+  }
+  return `${minute || 0}|${subject || ''}|id:${stableEmailRowId(row) || String(row.id ?? '')}`;
+}
+
 function emailRowRichness(row: any): number {
   const bodyLen = String(
     row?.body_html || row?.bodyPreview || row?.body_preview || row?.content || '',
@@ -463,17 +505,11 @@ export function dedupeEmailsForSidepanel<T extends Record<string, any>>(rows: T[
     }
   }
 
-  // Soft pass: subject + minute only (handles missing/mismatched from across sync copies).
-  // Empty subjects stay unique — collapsing them would merge unrelated emails in the same minute.
-  // Unknown timestamps (minute 0) must not merge — that used to wipe inbox replies that share a subject.
+  // Soft pass: same minute + subject, but keep distinct senders (client inbound vs office reply).
+  // Empty subjects stay unique. Unknown timestamps (minute 0) must not merge.
   const bySoft = new Map<string, T>();
   for (const row of byFingerprint.values()) {
-    const minute = emailMinuteBucket(row);
-    const subject = normalizeEmailSubjectForDedupe(row.subject);
-    const softKey =
-      subject && minute
-        ? `${minute}|${subject}`
-        : `${minute || 0}|${subject || ''}|id:${stableEmailRowId(row) || String(row.id ?? '')}`;
+    const softKey = emailSoftDedupeKey(row);
     const existing = bySoft.get(softKey);
     if (!existing || emailRowRichness(row) > emailRowRichness(existing)) {
       bySoft.set(softKey, row);
@@ -516,14 +552,7 @@ export function dedupeTimelineEmailLikeRows<T extends Record<string, any>>(rows:
 
   const bySnippet = new Map<string, T>();
   for (const row of unique) {
-    const minute = emailMinuteBucket(row);
-    const subject = normalizeEmailSubjectForDedupe(row.subject || row.observation);
-    const snippet = emailBodySnippet(row);
-    const key = subject
-      ? `${minute}|${subject}`
-      : snippet
-        ? `${minute}|snip:${snippet}`
-        : `${minute}|id:${String(row.id ?? '')}`;
+    const key = emailSoftDedupeKey(row);
     const existing = bySnippet.get(key);
     if (!existing || emailRowRichness(row) > emailRowRichness(existing)) {
       bySnippet.set(key, row);

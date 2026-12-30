@@ -8,6 +8,7 @@ const {
   combineEmailIntakeAndMeeting,
   emailLooksClearEnough,
   ensureEmailFollowUpQuestions,
+  ensureEmailMeetingInterestAsk,
   selectCurrentEmailIntakeMessages,
   shapeClearEmailIntakeReply,
   replyLanguage,
@@ -280,11 +281,13 @@ async function processInboundJob(job) {
     categoryName,
     inboundText,
     categoryConfig,
+    categories,
     messages,
   });
   if (clearEnough) {
     output.enoughInformation = true;
     output.intakeStatus = 'ready_for_review';
+    if (output.eligibilityPlausible !== false) output.eligibilityPlausible = true;
   }
 
   const nextLifecycle = nextLifecycleAfterModel(session.lifecycle, output);
@@ -412,6 +415,10 @@ async function processInboundJob(job) {
       clearEnough,
       phase: questionState.phase,
     });
+    output.reply = ensureEmailMeetingInterestAsk(
+      output.reply,
+      replyLanguage(updated, inboundText),
+    );
   }
   const modelReply = output.reply;
   if (emailOfficeDeclined) {

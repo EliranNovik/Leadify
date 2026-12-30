@@ -11,6 +11,7 @@ const ClosedDealsWithoutPaymentPlanWidget = lazy(() => import('./ClosedDealsWith
 const NewHandlerCasesWidget = lazy(() => import('./NewHandlerCasesWidget'));
 import { UserGroupIcon, CalendarIcon, ExclamationTriangleIcon, ChatBubbleLeftRightIcon, ArrowTrendingUpIcon, ChartBarIcon, ChevronLeftIcon, ChevronRightIcon, ChevronDownIcon, ChevronUpIcon, XMarkIcon, ClockIcon, MagnifyingGlassIcon, FunnelIcon, CheckCircleIcon, PlusIcon, ArrowPathIcon, VideoCameraIcon, PhoneIcon, EnvelopeIcon, DocumentTextIcon, DocumentCheckIcon, BanknotesIcon, ReceiptPercentIcon, PencilSquareIcon, TrashIcon, Squares2X2Icon, TableCellsIcon, FaceFrownIcon, SunIcon, CalendarDaysIcon, SparklesIcon, ArrowsRightLeftIcon } from '@heroicons/react/24/outline';
 import { supabase, isAuthError, tryRefreshThenExpire, authRetryQueryOnce } from '../lib/supabase';
+import { queryTenantsMeetingLocations, resolveMeetingLocationJoinLink } from '../lib/meetingLocationUtils';
 import { useAuthContext } from '../contexts/AuthContext';
 import { useOptionalClockInGate } from '../hooks/useClockInGate';
 import { resolveSessionUser } from '../lib/resolveSessionUser';
@@ -1018,7 +1019,10 @@ const Dashboard: React.FC = () => {
       const fetchMeetingLocations = async () => {
         try {
           const { data, error } = await authRetryQueryOnce(() =>
-            supabase.from('tenants_meetinglocation').select('name, default_link')
+            queryTenantsMeetingLocations(
+              (select) => supabase.from('tenants_meetinglocation').select(select),
+              'name, default_link, zoom_passcode',
+            )
           );
 
           if (error) {
@@ -1027,8 +1031,9 @@ const Dashboard: React.FC = () => {
 
           const map: Record<string, string> = {};
           (data || []).forEach((loc: any) => {
-            if (loc.name && loc.default_link) {
-              map[loc.name] = loc.default_link;
+            const joinLink = resolveMeetingLocationJoinLink(loc);
+            if (loc.name && joinLink) {
+              map[loc.name] = joinLink;
             }
           });
           setMeetingLocationLinks(map);

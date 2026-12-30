@@ -1,4 +1,5 @@
 const { isOfficeDeclinedCategory, partnerReferralRow } = require('./whatsappIntakePartnerReferral');
+const { isSmallWithoutMeetingCategory } = require('./emailIntakeSmallWithoutMeeting');
 const { continueBackupLine } = require('./emailWhatsAppContinue');
 
 const OFFICE_WHATSAPP_DISPLAY = '+972 55-278-0162';
@@ -405,26 +406,27 @@ function conversationAlreadyOfferedMeeting(messages) {
   });
 }
 
-function inboundHasQualifyingCaseFacts(inboundText, categoryName) {
-  const text = String(inboundText || '');
-  if (inboundRequestsSimpleService(text, categoryName)) return true;
-  if (isSimpleEmailService(categoryName)) return false;
-  const citizenshipLike = /(aliyah|aliya|citizenship|immigra|heritage|ancestry|passport|feasibility|law of return|עלייה|עליה|אזרחות|דרכון)/i.test(
-    `${categoryName || ''} ${text}`,
+function inboundHasCaseDetailFacts(text) {
+  return /(grandmother|grandfather|grandparent|mother|father|parent|born in|left germany|emigrat|document|certificate|naturali[sz]|jewish|convert|spouse|relative|family|from hebrew|to english|birth certificate|marriage|סבא|סבתא|הורה|תעודה|גיור|משפחה|עברית|אנגלית)/i.test(
+    String(text || ''),
   );
-  if (citizenshipLike) {
-    return /(grandmother|grandfather|grandparent|mother|father|parent|born in|left germany|emigrat|document|certificate|passport|naturali[sz]|jewish|convert|spouse|סבא|סבתא|הורה|תעודה|דרכון)/i.test(text);
-  }
-  return text.split(/\s+/).filter(Boolean).length >= 35;
 }
 
-function missingInformationNeedsFollowUp(output) {
-  const missing = Array.isArray(output?.intake?.missingInformation)
-    ? output.intake.missingInformation
-    : Array.isArray(output?.missing_information)
-      ? output.missing_information
-      : [];
-  return missing.some((item) => /(family|ancestor|relative|heritage|ancestry|document|record|born|parent|grand|basis|eligib|משפחה|מסמך|סבא|סבתא)/i.test(String(item || '')));
+function inboundHasSomeCaseInformation(inboundText, categoryName) {
+  const text = String(inboundText || '');
+  if (!text.trim()) return false;
+  if (inboundHasCaseDetailFacts(text)) return true;
+  if (isSimpleEmailService(categoryName) && inboundRequestsSimpleService(text, categoryName) && inboundHasCaseDetailFacts(text)) {
+    return true;
+  }
+  const leftover = text
+    .replace(/\b(hi|hello|hey|dear|thanks|thank you|please|regards|best|שלום|תודה)\b/gi, ' ')
+    .replace(/\b(i want|i need|i am interested in|i['’]d like|i would like|looking for|help with|interested in)\b/gi, ' ')
+    .replace(/\b(german|germany|austrian|austria|polish|poland|citizenship|passport|aliyah|heritage|ancestry|feasibility|translation|notarized|apostille|lawyer|attorney|office|אזרחות|דרכון|עלייה|תרגום)\b/gi, ' ')
+    .replace(/[^\w\u0590-\u05FF\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return leftover.split(/\s+/).filter((word) => word.length > 2).length >= 12;
 }
 
 function emailLooksClearEnough({
@@ -432,20 +434,19 @@ function emailLooksClearEnough({
   categoryName,
   inboundText,
   categoryConfig,
+  categories,
   messages,
 } = {}) {
   if (inboundLooksLikeMeetingDetail(inboundText)) return false;
   if (conversationAlreadyOfferedMeeting(messages)) return false;
   if (String(output?.classification?.status || '') !== 'matched') return false;
-  if (output?.eligibilityPlausible !== true) return false;
+  if (output?.eligibilityPlausible === false) return false;
   const confidence = output?.classification?.confidence;
   if (confidence != null && confidence !== '' && Number(confidence) < 0.75) return false;
   const categoryId = output?.classification?.categoryId;
   if (isOfficeDeclinedCategory(categoryConfig, categoryId) || partnerReferralRow(categoryConfig, categoryId)) return false;
-  if (inboundRequestsSimpleService(inboundText, categoryName)) return true;
-  if (missingInformationNeedsFollowUp(output)) return false;
-  if (!inboundHasQualifyingCaseFacts(inboundText, categoryName)) return false;
-  return output?.enoughInformation === true;
+  if (isSmallWithoutMeetingCategory(categories, categoryId) || isSimpleEmailService(categoryName)) return false;
+  return inboundHasSomeCaseInformation(inboundText, categoryName);
 }
 
 function countReplyQuestions(text) {
@@ -500,6 +501,22 @@ function fallbackEmailFollowUpQuestions({ inboundText, categoryName, missingInfo
       'Have you already started any process for this matter?',
       'Do you have any relevant documents?',
     ];
+}
+
+function emailMeetingInterestQuestion(language) {
+  return isHebrewEmailLanguage(language)
+    ? 'אם תרצו, נוכל גם לקבוע *פגישה*. האם תרצו לקבוע פגישה?'
+    : 'If you wish, we can also book a *meeting*. Would you like to book a meeting?';
+}
+
+function ensureEmailMeetingInterestAsk(reply, language) {
+  const text = String(reply || '').trim();
+  if (!text) return text;
+  if (isGenericEmailMeetingOffer(text)) return text;
+  if (/(ramat gan|רמת גן)/i.test(text) && /(online|אונליין|date and time|תאריך ושעה)/i.test(text)) {
+    return text;
+  }
+  return tidyEmailIntakeReply(`${text}\n\n${emailMeetingInterestQuestion(language)}`);
 }
 
 function ensureEmailFollowUpQuestions(reply, {
@@ -767,7 +784,8 @@ function shapeClearEmailIntakeReply({
   const intro = alreadyIntroduced
     ? ''
     : `${emailClientGreeting(clientName, language)}\n\n${hebrew ? 'אני העוזר הווירטואלי של המשרד.' : 'I am the firm’s virtual intake assistant.'}`;
-  return [intro, acknowledgement, `${procedure} ${explain}`].filter(Boolean).join('\n\n');
+  const body = [intro, acknowledgement, `${procedure} ${explain}`].filter(Boolean).join('\n\n');
+  return ensureEmailMeetingLocationOffer(body, language, { askDateTime: true });
 }
 
 const EMAIL_REPLY_FORMAT_RULES = `Email presentation
@@ -777,14 +795,16 @@ const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - Put meeting questions in one short block. Ask Ramat Gan or online in one sentence, then ask for the date and time.
 - On the first reply, greet the client by name when the email account has a display name, the same name shown on the Email Leads contact panel. A name written in the message may also be used. Do not invent a name from an email address. If no name is available, use Hello or שלום.
 - Separate the greeting, the acknowledgement, the questions, and the meeting step with a blank line.
-- Email must not become a long back-and-forth. In each collecting email, ask the useful remaining intake questions together, usually 3 or 4, and never more than the remaining question allowance.
+- Email must not become a long back-and-forth. If the category is not yet matched, ask the useful remaining intake questions together, usually 3 or 4, and never more than the remaining question allowance.
 - Do not ask one intake question and wait for the next email if other useful questions can already be asked.
 - Do not save obvious follow-up questions for a later email.
-- If the matched category belongs to the parent Small without meeting, the category is already clear. Set enoughInformation true, do not ask follow-up questions, and do not offer or book a meeting. The system creates the lead immediately and transfers that email to a colleague.
-- If the email already contains enough information to match a category and eligibility looks plausible, set enoughInformation true. This includes simpler services such as notarized translation, notarization, apostille, document acquisition, power of attorney, or a background check. A citizenship, Aliyah, passport, or feasibility email is clear only when it already gives the qualifying family or legal basis, such as which relative, the relationship, and any available records.
-- A short email that only names the service, such as "I want German citizenship by heritage", is not enough. Ask the important follow-up questions in that first reply.
-- When enoughInformation is true, do not start with intake questions. Write a short formal email: acknowledge the need in one summarized phrase, add one or two sentences about the usual procedure, offer to explain more, and leave the meeting step to the usual meeting flow.
-- When enoughInformation is false, ask the useful remaining intake questions together in the first reply. Do not skip those questions just because the category is already clear.
+- If the matched category belongs to the parent Small without meeting, including translation, notarization, apostille, power of attorney, document acquisition, or a background check, the category is already clear. Set enoughInformation true, do not ask follow-up questions, and do not offer or book a meeting. The system creates the lead immediately and forwards that email to the colleague who handles these cases. A request such as "I need a translation" is this path, never a meeting and never an intake questionnaire.
+- If a partner-referral category is matched, send the partner referral. Do not ask intake questions and do not book a meeting.
+- If the office does not work this category, send the standard decline. Do not ask intake questions and do not book a meeting.
+- If the email has a request and already gives some case information, set enoughInformation true and eligibilityPlausible true unless the story is far-fetched. Do not ask follow-up intake questions. Write a short formal email that acknowledges the need, mentions the usual procedure, and focuses on booking a meeting: Ramat Gan or online, then the date and time.
+- If the email only asks to get something and gives no case information, such as "I want German citizenship by heritage", set enoughInformation false. Ask the useful remaining follow-up questions together, then also ask below whether they would like to book a meeting.
+- Some information means a real case detail, such as which relative, where they were born, or a document they have. Naming the citizenship or passport service alone is not enough. Do not use this rule for Small without meeting categories such as translation.
+- When enoughInformation is true, do not start with intake questions.
 - Keep intake.summary as a short noun phrase of the request, such as "an initial consultation and a review of the Aliyah paperwork". Do not start the summary with the client's name or with "the client seeks".
 - Keep that clear-case email short. Do not add a questionnaire, a long case analysis, or legal advice.
 - Put each question on its own line. Number the questions when you ask more than one.
@@ -792,12 +812,12 @@ const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - Do not use markdown headings, HTML, slang, emoji, or exclamation marks.
 - Introduce yourself only once per sender, in the first reply. Later replies must not greet again or repeat who you are.
 - While collecting, do not keep saying that the legal team will review the matter.
-- You do not need every fact before moving forward. If the direction already looks correct for the matched category, continue with the remaining useful questions and allow a meeting in the same email.
+- You do not need every fact before moving forward. If the request already includes some case information, skip remaining intake questions and book the meeting in this email.
 - If the client asks to book a meeting, asks for availability, or asks for a consultation, answer that request in this email. Ask whether they prefer the *Ramat Gan* office or online, and ask for the *date and time* so the meeting can be booked. Do not ignore it and do not continue only with more intake questions. A fee question does not cancel that meeting request.
 - If the client offers to share documents, acknowledge that offer and tell them they may send the documents to this email. If attachments are already included, read them and thank the client for sending them.
 - Client messages may include attachment readings. Treat that material as part of the client email. Do not say you cannot open attachments. Do not give legal advice about a document.
 - Never tell the client that their email was cut off, truncated, unreadable, incomplete, or that you could not read the full message. Work from the text you have. If a needed detail is missing, ask for that detail in a normal intake question. Do not mention a technical problem.
-- If eligibility looks plausible, you may start the meeting during collecting. Ask whether they prefer the meeting at the *Ramat Gan* office or online. If the client already asked for a meeting or consultation, also ask for the *date and time*. Do not ask only whether they want a meeting. After they choose, continue with the next missing meeting detail.
+- If the request already includes some case information and this office handles the category, start the meeting in this email. Ask whether they prefer the meeting at the *Ramat Gan* office or online, and ask for the *date and time*. If they only asked for a service with no details, ask the intake questions first, then ask whether they want a meeting. After they choose, continue with the next missing meeting detail.
 - Put those meeting questions together. Write "I remain available if you have any questions in the meantime." only once, as the last line of the email.
 - If the story is far-fetched or does not fit the category, do not offer or book a meeting.
 - After 2 collecting emails, stop asking new intake questions. If a meeting is already in progress, continue only the meeting step. Otherwise say once that you are moving the inquiry to the team and that they will get back to the client.
@@ -823,6 +843,7 @@ module.exports = {
   isSimpleEmailService,
   emailLooksClearEnough,
   ensureEmailFollowUpQuestions,
+  ensureEmailMeetingInterestAsk,
   selectCurrentEmailIntakeMessages,
   shapeClearEmailIntakeReply,
   resolveEmailClientName,

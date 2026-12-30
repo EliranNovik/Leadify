@@ -15,6 +15,12 @@ const {
 const {
   createCrmLeadFromWhatsAppSourceCode,
 } = require('../lib/whatsappInboundSourceCode');
+const {
+  formatInboundButtonMessage,
+  formatInboundInteractiveMessage,
+  formatInboundReactionMessage,
+  uniqueReactionWhatsAppId,
+} = require('../lib/whatsappInboundFeedback');
 const { scheduleVoiceTranscripts, transcribeVoiceMessagesById } = require('../services/whatsappVoiceTranscriptService');
 const { handleCoexistenceChange, accessTokenForPhoneNumber } = require('../services/whatsappCoexistenceService');
 const {
@@ -841,7 +847,7 @@ const handleWebhook = async (req, res) => {
           const businessPhoneNumberId = value.metadata?.phone_number_id || null;
           const wabaId = entry.id || null;
 
-          if (field === 'smb_message_echoes' || field === 'history' || field === 'smb_app_state_sync') {
+          if (field === 'smb_message_echoes' || field === 'message_echoes' || field === 'history' || field === 'smb_app_state_sync') {
             const ok = await handleCoexistenceChange(change, wabaId, processIncomingMessage);
             if (ok === false) persistFailed = true;
             continue;
@@ -960,7 +966,7 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
   try {
     const {
       timestamp,
-      id: whatsappMessageId,
+      id: incomingWhatsAppMessageId,
       location,
       contacts,
       button,
@@ -971,6 +977,7 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
       system: systemNotice,
       edit,
     } = message;
+    let whatsappMessageId = incomingWhatsAppMessageId;
     const originalType = message.type;
     const text = edit?.message?.text || message.text;
     const image = edit?.message?.image || message.image;
@@ -986,6 +993,20 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
     else if ((type === 'media_placeholder' || type === 'errors') && video?.id) type = 'video';
     else if ((type === 'media_placeholder' || type === 'errors') && document?.id) type = 'document';
 
+    let reactionParentRows = [];
+    if (type === 'reaction') {
+      whatsappMessageId = uniqueReactionWhatsAppId(incomingWhatsAppMessageId, reaction);
+      const parentWamid = String(reaction?.message_id || '').trim();
+      if (parentWamid) {
+        const { data: parentRows, error: parentError } = await supabase
+          .from('whatsapp_messages')
+          .select('id, lead_id, legacy_id, contact_id, phone_number, whatsapp_message_id')
+          .eq('whatsapp_message_id', parentWamid)
+          .limit(40);
+        if (!parentError && parentRows?.length) reactionParentRows = parentRows;
+      }
+    }
+
     const systemRecord = systemNotice && typeof systemNotice === 'object' ? systemNotice : null;
     const isSystemNotice = type === 'system' || Boolean(systemRecord);
     // Customer chats always include `from`. System notices omit it when WhatsApp
@@ -1000,6 +1021,12 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
         .map((value) => (typeof value === 'string' ? value.trim() : ''))
         .find(Boolean);
       if (fallback) phoneNumber = fallback;
+    }
+    if (!phoneNumber && reactionParentRows.length) {
+      const parentPhone = reactionParentRows
+        .map((row) => (typeof row.phone_number === 'string' ? row.phone_number.trim() : ''))
+        .find(Boolean);
+      if (parentPhone) phoneNumber = parentPhone;
     }
     const staffPhoneCache = await loadStaffWhatsAppPhoneCache();
     const coexistenceLineId = String(options.businessPhoneNumberId || '').trim();
@@ -1286,6 +1313,38 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
       );
     }
 
+    if (type === 'reaction' && matchingLeads.length === 0 && reactionParentRows.length) {
+      const seenParentLeads = new Set();
+      for (const parent of reactionParentRows) {
+        if (parent.lead_id) {
+          const key = `new:${parent.lead_id}`;
+          if (seenParentLeads.has(key)) continue;
+          seenParentLeads.add(key);
+          matchingLeads.push({
+            type: 'new',
+            data: { id: parent.lead_id, phone: phoneNumber },
+          });
+        } else if (parent.legacy_id) {
+          const key = `legacy:${parent.legacy_id}`;
+          if (seenParentLeads.has(key)) continue;
+          seenParentLeads.add(key);
+          matchingLeads.push({
+            type: 'legacy',
+            data: { id: parent.legacy_id, phone: phoneNumber },
+          });
+        }
+        if (parent.contact_id && !matchingContacts.includes(parent.contact_id)) {
+          matchingContacts.push(parent.contact_id);
+        }
+      }
+      if (matchingLeads.length) {
+        console.log('✅ Reaction inherited lead match from original message', {
+          parentWamid: reaction?.message_id || null,
+          leadIds: matchingLeads.map((ml) => `${ml.type}:${ml.data.id}`).join(', '),
+        });
+      }
+    }
+
     // Keep the WhatsApp profile name from the webhook. A matched lead name is only a fallback.
     let senderName;
     if (profileName) {
@@ -1456,59 +1515,53 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
         baseMessageData.message_type = 'contact';
         break;
       
-      case 'button':
-        // Handle button response from template message
-        baseMessageData.message = `Button clicked: ${button.payload}`;
-        baseMessageData.message_type = 'button_response';
+      case 'button': {
+        // Template quick-reply (👍 / 👎, Yes/No). Prefer the visible label over payload.
+        const buttonReply = formatInboundButtonMessage(button);
+        baseMessageData.message = buttonReply.message;
+        baseMessageData.message_type = buttonReply.messageType;
         console.log('🔘 Button response received:', {
-          buttonId: button.id,
-          payload: button.payload,
+          buttonId: button?.id,
+          text: button?.text,
+          payload: button?.payload,
+          stored: buttonReply.message,
           phoneNumber,
           matchingLeadsCount: matchingLeads.length
         });
-        
-        // Handle specific button actions based on payload
-        if (button.payload === 'RESCHEDULE' || button.payload === 'reschedule') {
-          baseMessageData.message = '📅 Client clicked "Reschedule" button';
-          console.log('📅 Reschedule request from:', senderName || phoneNumber);
-        }
         await maybeApplyOvertimeButtonReply(
           phoneNumber,
           message.context?.id,
           button?.text || button?.payload,
         );
         break;
+      }
       
-      case 'interactive':
-        // Handle interactive messages (buttons, lists)
+      case 'interactive': {
+        const interactiveReply = formatInboundInteractiveMessage(interactive);
+        baseMessageData.message = interactiveReply.message;
+        baseMessageData.message_type = interactiveReply.messageType;
         if (interactive?.type === 'button_reply') {
-          baseMessageData.message = `Button clicked: ${interactive.button_reply.title}`;
-          baseMessageData.message_type = 'button_response';
           console.log('🔘 Interactive button clicked:', {
-            buttonText: interactive.button_reply.title,
-            buttonId: interactive.button_reply.id,
+            buttonText: interactive.button_reply?.title,
+            buttonId: interactive.button_reply?.id,
+            stored: interactiveReply.message,
             phoneNumber
           });
           await maybeApplyOvertimeButtonReply(
             phoneNumber,
             message.context?.id,
-            interactive.button_reply.title || interactive.button_reply.id,
+            interactive.button_reply?.title || interactive.button_reply?.id,
           );
         } else if (interactive?.type === 'list_reply') {
-          baseMessageData.message = `List option selected: ${interactive.list_reply.title}`;
-          baseMessageData.message_type = 'list_response';
           console.log('📋 List option selected:', {
-            optionText: interactive.list_reply.title,
-            optionId: interactive.list_reply.id,
+            optionText: interactive.list_reply?.title,
+            optionId: interactive.list_reply?.id,
+            stored: interactiveReply.message,
             phoneNumber
           });
-        } else {
-          baseMessageData.message =
-            baseMessageData.message ||
-            `[Interactive WhatsApp message: ${interactive?.type || 'unknown'}]`;
-          baseMessageData.message_type = 'text';
         }
         break;
+      }
 
       case 'sticker': {
         // Stickers aren't a first-class DB type — store as image when media id exists.
@@ -1528,12 +1581,15 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
         break;
       }
 
-      case 'reaction':
-        baseMessageData.message = reaction?.emoji
-          ? `Reacted ${reaction.emoji}`
-          : 'Reaction';
-        baseMessageData.message_type = 'text';
+      case 'reaction': {
+        const reactionReply = formatInboundReactionMessage(reaction);
+        baseMessageData.message = reactionReply.message;
+        baseMessageData.message_type = reactionReply.messageType;
+        if (reaction?.message_id) {
+          baseMessageData.caption = String(reaction.message_id).trim();
+        }
         break;
+      }
 
       case 'system':
         baseMessageData.message = whatsAppSystemNoticeText(systemRecord);

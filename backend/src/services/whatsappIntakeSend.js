@@ -5,7 +5,7 @@ const { canonicalWhatsAppPhone, collectWhatsAppPhoneVariants, toWhatsAppApiLangu
 const store = require('./whatsappIntakeStore');
 const { canSendAutomatedReply } = require('../lib/whatsappIntakeLifecycle');
 const { automationModeForPhone } = require('../lib/whatsappIntakeTestMode');
-const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, formatIntakeWhatsAppReply, intakeQuestionState, normalizeWhatsAppMarkup } = require('../lib/whatsappIntakeFormat');
+const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, conversationAlreadyMentionedMeetingCost, formatIntakeWhatsAppReply, intakeQuestionState, normalizeWhatsAppMarkup } = require('../lib/whatsappIntakeFormat');
 const { selectCurrentIntakeMessages } = require('../lib/whatsappIntakeHistory');
 const { TYPING_GRAPH_VERSION, typingIndicatorPayload } = require('../lib/whatsappIntakeTyping');
 const { resolveIntakeCrmLink } = require('../lib/whatsappIntakeCrmLink');
@@ -102,6 +102,7 @@ async function sendIntakeText({ conversation, session, suggestion, phone, reply,
     : formatIntakeWhatsAppReply(reply, {
       alreadyIntroduced: conversationAlreadyIntroduced(currentMessages, session),
       alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(currentMessages),
+      alreadyMentionedMeetingCost: conversationAlreadyMentionedMeetingCost(currentMessages),
       phase: questionState.phase,
       remainingQuestions: questionState.remainingQuestions,
       language: questionState.language,

@@ -14,6 +14,9 @@ import {
   normalizeMeetingLocationRow,
   pickTenantMeetingLocationAddress,
   preferEnglishMeetingTemplateLanguage,
+  isZoomMeetingUrl,
+  queryTenantsMeetingLocations,
+  resolveMeetingLocationJoinLink,
   shouldIncludeMeetingJoinLink,
   isTeamsMeetingLocationName,
 } from '../../lib/meetingLocationUtils';
@@ -125,6 +128,7 @@ import MeetingBriefAiPanel from '../meeting/MeetingBriefAiPanel';
 import MeetingSummariesDrawer from './MeetingSummariesDrawer';
 import { hasHebrewText } from '../../lib/meetingSummaryNotesApi';
 import { replaceEmailTemplateParams, replaceEmailTemplateParamsSync } from '../../lib/emailTemplateParams';
+import { getMeetingLink } from '../../lib/whatsappTemplateParams';
 import { saveOutgoingEmailRecord } from '../../lib/saveOutgoingEmailRecord';
 import { convertBodyToHtml } from '../../lib/emailBodyHtml';
 import {
@@ -1619,10 +1623,14 @@ const MeetingTab: React.FC<ClientTabProps> = ({
     };
 
     const fetchMeetingLocations = async () => {
-      const { data, error } = await supabase
-        .from('tenants_meetinglocation')
-        .select('id, name, default_link, address, address_en, order, is_active, is_physical_location')
-        .order('order', { ascending: true });
+      const { data, error } = await queryTenantsMeetingLocations(
+        (select) =>
+          supabase
+            .from('tenants_meetinglocation')
+            .select(select)
+            .order('order', { ascending: true }),
+        'id, name, default_link, zoom_passcode, address, address_en, order, is_active, is_physical_location',
+      );
 
       console.log('MeetingTab: Fetched meeting locations:', { data, error });
 
@@ -3041,8 +3049,13 @@ const MeetingTab: React.FC<ClientTabProps> = ({
                 ),
                 meetingLocationRaw: String(meeting.location ?? '').trim(),
                 manualAddress: meeting.manual_address?.trim() ?? '',
-                meetingId: meeting.id,
-                joinLinkForTemplate: meeting.link?.trim() ?? '',
+                meetingId: getMeetingDbId(meeting) ?? meeting.id,
+                joinLinkForTemplate: shouldIncludeMeetingJoinLink(
+                  resolveMeetingLocationRecord(meeting.location),
+                  locationName,
+                )
+                  ? getMeetingJoinLink(meeting)
+                  : '',
                 templateLanguage: selectedLanguage,
               },
               { leadlessStaff: false },
@@ -3335,9 +3348,12 @@ const MeetingTab: React.FC<ClientTabProps> = ({
       const currentEmailType = explicitEmailType || emailType;
 
       const locationName = getMeetingLocationName(meeting.location);
-      const joinLinkRaw = getMeetingJoinLink(meeting);
       const locationRecord = resolveMeetingLocationRecord(meeting.location);
       const includeJoinLink = shouldIncludeMeetingJoinLink(locationRecord, locationName);
+      const isLegacyLeadForLink = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
+      const joinLinkRaw = includeJoinLink
+        ? (await getMeetingLink(String(client.id), isLegacyLeadForLink, getMeetingDbId(meeting))) || getMeetingJoinLink(meeting)
+        : '';
       const joinLink = includeJoinLink ? joinLinkRaw : '';
       const teamsJoinUrlForCalendar =
         includeJoinLink && joinLink && getLinkType(joinLink) === 'teams' ? joinLink : undefined;
@@ -3638,18 +3654,14 @@ const MeetingTab: React.FC<ClientTabProps> = ({
 
   /** Resolve a direct join URL; never return an Outlook calendar-item webLink. */
   const getMeetingJoinLink = (meeting: Meeting): string => {
-    // Unique Teams/Graph URL first. meeting.link remains for legacy rows.
-    const teams = getValidTeamsLink(meeting.teams_meeting_url || meeting.link);
-    if (teams) return teams;
-
+    const location = resolveMeetingLocationRecord(meeting.location);
     const custom = getValidTeamsLink((meeting as any).custom_link);
     if (custom) return custom;
 
-    const locRaw = meeting.location;
-    if (locRaw === null || locRaw === undefined || locRaw === '') return '';
+    const stored = getValidTeamsLink(meeting.teams_meeting_url || meeting.link);
+    if (stored && !isZoomMeetingUrl(stored)) return stored;
 
-    const location = resolveMeetingLocationRecord(locRaw);
-    return getValidTeamsLink(location?.default_link);
+    return resolveMeetingLocationJoinLink(location, stored);
   };
 
   const copyTextToClipboard = async (text: string) => {
@@ -4314,7 +4326,7 @@ const MeetingTab: React.FC<ClientTabProps> = ({
       } else if (selectedLocationId === CUSTOM_LINK_LOCATION_ID) {
         teamsMeetingUrl = customLinkValue;
       } else if (selectedLocation?.default_link) {
-        teamsMeetingUrl = selectedLocation.default_link;
+        teamsMeetingUrl = resolveMeetingLocationJoinLink(selectedLocation);
       }
 
       // Check if this is a legacy lead
@@ -5082,7 +5094,7 @@ const MeetingTab: React.FC<ClientTabProps> = ({
       } else if (selectedLocationId === CUSTOM_LINK_LOCATION_ID) {
         teamsMeetingUrl = customLinkValue;
       } else if (selectedLocation?.default_link) {
-        teamsMeetingUrl = selectedLocation.default_link;
+        teamsMeetingUrl = resolveMeetingLocationJoinLink(selectedLocation);
       }
 
       // Use the isLegacyLead and legacyId already declared at the start of the function (line 2605-2606)

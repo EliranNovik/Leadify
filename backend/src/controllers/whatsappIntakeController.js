@@ -5,7 +5,7 @@ const { sendIntakeText, sendIntakeTemplate, loadActiveTemplates } = require('../
 const { expandAddedEmailTemplateFamilies } = require('../lib/emailTemplateFamilies');
 const { validateStructuredOutput } = require('../lib/whatsappIntakeValidate');
 const { canonicalWhatsAppPhone } = require('../lib/whatsappPhone');
-const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
+const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, conversationAlreadyMentionedMeetingCost, intakeQuestionState } = require('../lib/whatsappIntakeFormat');
 const {
   shouldSendPartnerReferral,
   shouldDeclineOfficeCategory,
@@ -568,6 +568,7 @@ exports.playground = async (req, res) => {
       conversationMessageIds: messages.map((row) => row.id).filter(Boolean),
       alreadyIntroduced: conversationAlreadyIntroduced(messages),
       alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
+      alreadyMentionedMeetingCost: conversationAlreadyMentionedMeetingCost(messages),
       phase: questionState.phase,
       remainingQuestions: sessionSmallWithoutMeeting
         ? remainingWhatsAppSmallWithoutMeetingQuestions(questionState.questionsAsked)

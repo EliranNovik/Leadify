@@ -29,6 +29,7 @@ function validateStructuredOutput(raw, {
   conversationMessageIds = [],
   alreadyIntroduced = false,
   alreadyMentionedLegalReview = false,
+  alreadyMentionedMeetingCost = false,
   phase = 'collecting',
   remainingQuestions = 2,
   language = 'en',
@@ -46,6 +47,7 @@ function validateStructuredOutput(raw, {
       : formatIntakeWhatsAppReply(raw.reply, {
         alreadyIntroduced,
         alreadyMentionedLegalReview,
+        alreadyMentionedMeetingCost,
         phase,
         remainingQuestions,
         language,

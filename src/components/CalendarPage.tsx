@@ -14,6 +14,7 @@ import {
   extractTeamsJoinUrlFromGraphPayload,
   getValidTeamsLink as normalizeMeetingJoinLink,
 } from '../lib/meetingJoinLink';
+import { queryTenantsMeetingLocations, resolveMeetingLocationJoinLink } from '../lib/meetingLocationUtils';
 import DocumentModal from './DocumentModal';
 import {
   resolveStaffMeetingDocumentsContext,
@@ -5038,9 +5039,10 @@ const CalendarPage: React.FC = () => {
       // Column name differs across environments: is_physical_location vs is_phisical_location
       let locationsData: any[] | null = null;
       {
-        const res = await supabase
-          .from('tenants_meetinglocation')
-          .select('id, name, default_link, is_physical_location');
+        const res = await queryTenantsMeetingLocations(
+          (select) => supabase.from('tenants_meetinglocation').select(select),
+          'id, name, default_link, zoom_passcode, is_physical_location',
+        );
         if (!res.error) {
           locationsData = res.data as any[];
         } else {
@@ -5048,9 +5050,10 @@ const CalendarPage: React.FC = () => {
           const msg = String(err?.message || '');
           // fallback: older env column typo or missing address column
           if (err?.code === '42703' && msg.includes('is_physical_location')) {
-            const fallback = await supabase
-              .from('tenants_meetinglocation')
-              .select('id, name, default_link, is_phisical_location');
+            const fallback = await queryTenantsMeetingLocations(
+              (select) => supabase.from('tenants_meetinglocation').select(select),
+              'id, name, default_link, zoom_passcode, is_phisical_location',
+            );
             if (!fallback.error) {
               locationsData = fallback.data as any[];
             } else {
@@ -5072,8 +5075,9 @@ const CalendarPage: React.FC = () => {
           (location as any).is_physical_location === true || (location as any).is_phisical_location === true;
         if (location.name) {
           nameToIdMap[location.name] = location.id;
-          if (location.default_link) {
-            linksMap[location.name] = location.default_link;
+          const joinLink = resolveMeetingLocationJoinLink(location);
+          if (joinLink) {
+            linksMap[location.name] = joinLink;
           }
         }
       });

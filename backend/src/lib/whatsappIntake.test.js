@@ -10,7 +10,7 @@ const { validateStructuredOutput, validateFactRefs, messageLooksLikeOptOut, comp
 const { isAuthorizedTestPhone, datasetForPhone, automationModeForPhone } = require('./whatsappIntakeTestMode');
 const { evaluateIntakeEligibility, shouldShowOnWhatsAppLeads } = require('./whatsappIntakeEligibility');
 const { replyHash } = require('../services/whatsappIntakeSend');
-const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, formatIntakeWhatsAppReply, countIntakeQuestionsAsked, intakeQuestionState } = require('./whatsappIntakeFormat');
+const { conversationAlreadyIntroduced, conversationAlreadyMentionedLegalReview, conversationAlreadyMentionedMeetingCost, formatIntakeWhatsAppReply, countIntakeQuestionsAsked, intakeQuestionState } = require('./whatsappIntakeFormat');
 const { selectCurrentIntakeMessages } = require('./whatsappIntakeHistory');
 const { shouldRestartTestInquiry } = require('./whatsappIntakeNewInquiry');
 const {
@@ -60,6 +60,7 @@ const {
   clientAskedMeetingCost,
   ensureMeetingCostAnswer,
   meetingCostReply,
+  meetingCostFollowUpReply,
   stripTimezoneAsk,
   ensureMeetingCountryQuestion,
   meetingCountryQuestion,
@@ -1337,6 +1338,33 @@ describe('whatsapp intake partner referral', () => {
       `Thank you.\n\n${meetingCostReply('en')}`,
     );
     assert.equal(ensureMeetingCostAnswer(meetingCostReply('en'), 'en'), meetingCostReply('en'));
+  });
+
+  it('says the meeting is mostly free only once, then that the team will follow up', () => {
+    const history = [{
+      direction: 'out',
+      sender_name: 'Intake Assistant',
+      message: meetingCostReply('en'),
+    }];
+    assert.equal(conversationAlreadyMentionedMeetingCost(history), true);
+    assert.equal(conversationAlreadyMentionedMeetingCost([]), false);
+    const repeated = 'Would you like to book a meeting?\n\nThe meeting is *mostly free*. The office will contact you before the meeting and let you know.';
+    const formatted = formatIntakeWhatsAppReply(repeated, {
+      alreadyIntroduced: true,
+      alreadyMentionedMeetingCost: true,
+    });
+    assert.equal(/mostly free/i.test(formatted), false);
+    assert.match(formatted, /Would you like to book a meeting\?/);
+    assert.equal(
+      ensureMeetingCostAnswer('Is it still free?', 'en', { alreadyMentioned: true }),
+      `Is it still free?\n\n${meetingCostFollowUpReply('en')}`,
+    );
+    assert.equal(
+      ensureMeetingCostAnswer(meetingCostReply('en'), 'he', { alreadyMentioned: true }),
+      meetingCostFollowUpReply('he'),
+    );
+    assert.match(meetingCostFollowUpReply('en'), /team will reply to you and let you know/i);
+    assert.match(meetingCostFollowUpReply('he'), /צוות המשרד ישיב לכם ויעדכן/);
   });
 
   it('picks the client language and falls back to English', () => {

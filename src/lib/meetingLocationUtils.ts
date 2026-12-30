@@ -133,6 +133,129 @@ export function shouldIncludeMeetingJoinLink(
   return locationName?.trim().toLowerCase() === 'teams';
 }
 
+export type MeetingLocationJoinFields = {
+  default_link?: string | null;
+  zoom_passcode?: string | null;
+};
+
+/** True for Zoom join URLs (zoom.us / zoom.com meeting links). */
+export function isZoomMeetingUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const lower = String(url).trim().toLowerCase();
+  return (
+    lower.includes('zoom.us') ||
+    lower.includes('zoom.com') ||
+    (lower.includes('zoom.') && lower.includes('/j/'))
+  );
+}
+
+/**
+ * Zoom's join URL already has an encrypted `pwd=`. Keep that value and append
+ * the office passcode as a second `?pwd=` so clients do not type it:
+ * https://us06web.zoom.us/j/6157144110?pwd=ENCRYPTED?pwd=FKgn9U
+ */
+function zoomUrlWithoutAppendedPasscode(url: string): string {
+  const first = url.indexOf('?pwd=');
+  if (first < 0) return url;
+  const second = url.indexOf('?pwd=', first + 1);
+  if (second < 0) return url;
+  return url.slice(0, second);
+}
+
+function firstZoomPwdValue(url: string): string {
+  const match = url.match(/[?&]pwd=([^&?]*)/i);
+  if (!match) return '';
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+export function applyZoomPasscodeToUrl(
+  url: string | null | undefined,
+  passcode: string | null | undefined,
+): string {
+  const raw = url != null ? String(url).trim() : '';
+  const pwd = passcode != null ? String(passcode).trim() : '';
+  if (!raw || !pwd || !isZoomMeetingUrl(raw)) return raw;
+
+  const base = zoomUrlWithoutAppendedPasscode(raw);
+  const existingPwd = firstZoomPwdValue(base);
+  if (existingPwd === pwd) return base;
+
+  return `${base}?pwd=${encodeURIComponent(pwd)}`;
+}
+
+/**
+ * Prefer the catalog Zoom URL (keeps Zoom's encrypted pwd) over a stored short
+ * join URL such as https://zoom.us/j/6157144110.
+ */
+export function pickZoomJoinBaseUrl(
+  catalogLink: string | null | undefined,
+  storedLink: string | null | undefined,
+  officePasscode: string | null | undefined,
+): string {
+  const catalog = zoomUrlWithoutAppendedPasscode((catalogLink || '').trim());
+  const stored = zoomUrlWithoutAppendedPasscode((storedLink || '').trim());
+  const pwd = (officePasscode || '').trim();
+  const catalogPwd = firstZoomPwdValue(catalog);
+  const storedPwd = firstZoomPwdValue(stored);
+  const catalogHasZoomPwd = Boolean(catalogPwd && catalogPwd !== pwd);
+  const storedHasZoomPwd = Boolean(storedPwd && storedPwd !== pwd);
+
+  if (isZoomMeetingUrl(catalog) && catalogHasZoomPwd) return catalog;
+  if (isZoomMeetingUrl(stored) && storedHasZoomPwd) return stored;
+  if (isZoomMeetingUrl(catalog)) return catalog;
+  if (isZoomMeetingUrl(stored)) return stored;
+  return catalog || stored;
+}
+
+/** Catalog join URL with Zoom passcode applied when the location has one. */
+export function resolveMeetingLocationJoinLink(
+  loc: MeetingLocationJoinFields | null | undefined,
+  fallbackUrl?: string | null,
+): string {
+  const catalog = (loc?.default_link ?? '').toString().trim();
+  const fallback = (fallbackUrl ?? '').toString().trim();
+  const passcode = loc?.zoom_passcode ?? '';
+
+  if (isZoomMeetingUrl(catalog) || isZoomMeetingUrl(fallback)) {
+    return applyZoomPasscodeToUrl(
+      pickZoomJoinBaseUrl(catalog, fallback, passcode),
+      passcode,
+    );
+  }
+
+  return fallback || catalog;
+}
+
+export function stripZoomPasscodeFromSelect(select: string): string {
+  return select
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.replace(/"/g, '') !== 'zoom_passcode')
+    .join(', ');
+}
+
+export function isMissingZoomPasscodeColumn(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const msg = String((error as { message?: string }).message || '').toLowerCase();
+  return msg.includes('zoom_passcode');
+}
+
+/** Retry the catalog query without zoom_passcode when the migration has not been applied yet. */
+export async function queryTenantsMeetingLocations<T>(
+  run: (select: string) => PromiseLike<{ data: T[] | null; error: unknown }>,
+  select: string,
+): Promise<{ data: T[] | null; error: unknown }> {
+  const first = await run(select);
+  if (!first.error || !select.includes('zoom_passcode') || !isMissingZoomPasscodeColumn(first.error)) {
+    return first;
+  }
+  return run(stripZoomPasscodeFromSelect(select));
+}
+
 /** DB may return boolean, or strings like TRUE/FALSE/t/f (any case). */
 export function normalizeMeetingLocationIsActive(value: unknown): boolean {
   if (value === null || value === undefined) return true;

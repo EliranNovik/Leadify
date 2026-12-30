@@ -20,11 +20,13 @@ import {
 } from './emailTemplatesAutomation';
 import { sendEmail } from './graph';
 import { resolveMeetingJoinLink } from './meetingJoinLink';
+import { getMeetingLink } from './whatsappTemplateParams';
 import {
   isPhysicalMeetingLocation,
   normalizeMeetingLocationRow,
   pickTenantMeetingLocationAddress,
   preferEnglishMeetingTemplateLanguage,
+  queryTenantsMeetingLocations,
   shouldIncludeMeetingJoinLink,
 } from './meetingLocationUtils';
 import { fetchLeadContacts } from './contactHelpers';
@@ -124,6 +126,7 @@ type MeetingLocationRow = {
   id: number | string;
   name?: string | null;
   default_link?: string | null;
+  zoom_passcode?: string | null;
   address?: string | null;
   address_en?: string | null;
   is_physical_location?: unknown;
@@ -315,10 +318,14 @@ export async function loadBulkReminderContext(
   const wantsWhatsApp = channels.includes('whatsapp');
 
   const [locationsRes, templatesRes, emailCache, identity] = await Promise.all([
-    supabase
-      .from('tenants_meetinglocation')
-      .select('id, name, default_link, address, address_en, order, is_active, is_physical_location')
-      .order('order', { ascending: true }),
+    queryTenantsMeetingLocations(
+      (select) =>
+        supabase
+          .from('tenants_meetinglocation')
+          .select(select)
+          .order('order', { ascending: true }),
+      'id, name, default_link, zoom_passcode, address, address_en, order, is_active, is_physical_location',
+    ),
     wantsWhatsApp
       ? supabase
           .from('whatsapp_templates_v2')
@@ -489,7 +496,12 @@ async function sendTargetEmailReminder(
   const formattedDate = formatMeetingDateForMessage(target.date);
   const locationName = getLocationName(context.locations, target.location);
   const locationRow = findLocationRow(context.locations, target.location);
-  const joinLinkRaw = resolveMeetingJoinLink(
+  const catalogJoinLink = await getMeetingLink(
+    String(target.lead.id),
+    isLegacyNotifyLead(target.lead),
+    target.dbMeetingId,
+  );
+  const joinLinkRaw = catalogJoinLink || resolveMeetingJoinLink(
     {
       link: target.teamsLink,
       custom_link: target.customLink,
@@ -576,7 +588,12 @@ async function sendTargetWhatsAppReminder(
 
   const locationName = getLocationName(context.locations, target.location);
   const locationRow = findLocationRow(context.locations, target.location);
-  const joinLinkRaw = resolveMeetingJoinLink(
+  const catalogJoinLink = await getMeetingLink(
+    String(target.lead.id),
+    isLegacyNotifyLead(target.lead),
+    target.dbMeetingId,
+  );
+  const joinLinkRaw = catalogJoinLink || resolveMeetingJoinLink(
     {
       link: target.teamsLink,
       custom_link: target.customLink,

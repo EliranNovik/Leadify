@@ -46,7 +46,7 @@ function decisionFromReply(text) {
   const value = String(text || '')
     .trim()
     .toLowerCase()
-    .replace(/^button clicked:\s*/, '')
+    .replace(/^(button clicked|whatsapp button):\s*/i, '')
     .trim();
   if (!value) return null;
   if (['yes', 'y', 'approve', 'approved', 'confirm', 'confirmed', 'כן', 'אישור', 'overtime_yes'].includes(value)) {

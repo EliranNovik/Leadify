@@ -2,9 +2,12 @@ import { supabase } from './supabase';
 import { fetchLeadContacts } from './contactHelpers';
 import type { ContactInfo } from './contactHelpers';
 import {
+  isMissingZoomPasscodeColumn,
   pickTenantMeetingLocationAddress,
   preferEnglishMeetingTemplateLanguage,
   resolveCatalogMeetingLocationText,
+  resolveMeetingLocationJoinLink,
+  stripZoomPasscodeFromSelect,
   type MeetingLocationAddressFields,
 } from './meetingLocationUtils';
 import { resolveProformaPaymentLinkUrl } from './proformaPaymentLink';
@@ -32,6 +35,7 @@ function escapeIlikeLiteral(value: string): string {
 type TenantMeetingLocationRow = MeetingLocationAddressFields & {
   id?: number | string | null;
   default_link?: string | null;
+  zoom_passcode?: string | null;
   firm_id?: number | string | null;
 };
 
@@ -219,16 +223,26 @@ async function fetchTenantMeetingLocationRow(
   const trimmed = rawStr.trim();
   if (!trimmed) return null;
 
-  const selectCols = 'id, address, address_en, name, default_link, is_physical_location, firm_id';
+  let selectCols = 'id, address, address_en, name, default_link, zoom_passcode, is_physical_location, firm_id';
+
+  const selectLocationRows = async (
+    build: (select: string) => PromiseLike<{ data: TenantMeetingLocationRow[] | null; error: unknown }>,
+  ) => {
+    const first = await build(selectCols);
+    if (first.error && isMissingZoomPasscodeColumn(first.error)) {
+      selectCols = stripZoomPasscodeFromSelect(selectCols);
+      return build(selectCols);
+    }
+    return first;
+  };
 
   dbgMeetingLocation('fetch row: lookup key', JSON.stringify(trimmed), 'firmId', firmId);
 
   // PK id is bigint: compare as string (avoids JS precision + allows "012" style if ever stored)
   if (/^\d+$/.test(trimmed)) {
-    const { data, error } = await supabase
-      .from('tenants_meetinglocation')
-      .select(selectCols)
-      .eq('id', trimmed);
+    const { data, error } = await selectLocationRows((select) =>
+      supabase.from('tenants_meetinglocation').select(select).eq('id', trimmed),
+    );
     dbgMeetingLocation('by id query', { trimmed, error: error?.message, rowCount: data?.length ?? 0 });
     if (!error && data?.length) {
       const picked = pickBestTenantMeetingLocationRow(data, firmId, trimmed, preferEnglish);
@@ -236,10 +250,9 @@ async function fetchTenantMeetingLocationRow(
     }
   }
 
-  const { data: byName, error: nameErr } = await supabase
-    .from('tenants_meetinglocation')
-    .select(selectCols)
-    .eq('name', trimmed);
+  const { data: byName, error: nameErr } = await selectLocationRows((select) =>
+    supabase.from('tenants_meetinglocation').select(select).eq('name', trimmed),
+  );
 
   dbgMeetingLocation('by exact name query', {
     name: trimmed,
@@ -255,11 +268,9 @@ async function fetchTenantMeetingLocationRow(
   }
 
   const pattern = escapeIlikeLiteral(trimmed);
-  const { data: byLike, error: likeErr } = await supabase
-    .from('tenants_meetinglocation')
-    .select(selectCols)
-    .ilike('name', pattern)
-    .limit(40);
+  const { data: byLike, error: likeErr } = await selectLocationRows((select) =>
+    supabase.from('tenants_meetinglocation').select(select).ilike('name', pattern).limit(40),
+  );
 
   dbgMeetingLocation('by ilike name query', {
     pattern,
@@ -707,15 +718,58 @@ export function resolvePreferEnglishFromClient(client: {
   return preferEnglishMeetingTemplateLanguage(client.templateLanguage);
 }
 
+type MeetingLinkSourceRow = {
+  teams_meeting_url?: string | null;
+  meeting_location?: unknown;
+  custom_link?: string | null;
+};
+
+async function joinLinkFromMeetingRow(meeting: MeetingLinkSourceRow | null | undefined): Promise<string> {
+  if (!meeting) return '';
+
+  const custom = meeting.custom_link != null ? String(meeting.custom_link).trim() : '';
+  if (custom && /^https?:\/\//i.test(custom)) {
+    return custom;
+  }
+
+  const rawLoc = meeting.meeting_location;
+  const rawStr = rawLoc === null || rawLoc === undefined ? '' : String(rawLoc).trim();
+
+  if (rawStr) {
+    const firmId = await getCurrentUserFirmId();
+    const locRow = await fetchTenantMeetingLocationRow(rawStr, firmId);
+    const dl = resolveMeetingLocationJoinLink(locRow);
+    if (dl) return dl;
+  }
+
+  const teams = meeting.teams_meeting_url != null ? String(meeting.teams_meeting_url).trim() : '';
+  return teams || '';
+}
+
 /**
- * Get meeting link (Teams/Zoom / maps) from the last meeting.
- * Uses the same tenants_meetinglocation row resolution as getMeetingLocation (no loose parseInt / .single()).
+ * Meeting join URL from the catalog location (Zoom default_link + passcode).
+ * When meetingId is set, uses that row so reminders match the meeting being sent.
  */
 export async function getMeetingLink(
   clientId: string,
-  isLegacyLead: boolean
+  isLegacyLead: boolean,
+  meetingId?: number | string | null,
 ): Promise<string> {
   try {
+    const id = Number(meetingId);
+    if (Number.isFinite(id) && id > 0) {
+      const { data, error } = await supabase
+        .from('meetings')
+        .select('teams_meeting_url, meeting_location, custom_link')
+        .eq('id', id)
+        .maybeSingle();
+      if (error) {
+        console.error('Error fetching meeting link:', error);
+      } else if (data) {
+        return joinLinkFromMeetingRow(data);
+      }
+    }
+
     let queryId: string | number;
     let columnName: string;
 
@@ -746,26 +800,7 @@ export async function getMeetingLink(
       return '';
     }
 
-    const meeting = meetings[0];
-
-    const custom = meeting.custom_link != null ? String(meeting.custom_link).trim() : '';
-    if (custom && /^https?:\/\//i.test(custom)) {
-      return custom;
-    }
-
-    const rawLoc = meeting.meeting_location;
-    const rawStr =
-      rawLoc === null || rawLoc === undefined ? '' : String(rawLoc).trim();
-
-    if (rawStr) {
-      const firmId = await getCurrentUserFirmId();
-      const locRow = await fetchTenantMeetingLocationRow(rawStr, firmId);
-      const dl = locRow?.default_link != null ? String(locRow.default_link).trim() : '';
-      if (dl) return dl;
-    }
-
-    const teams = meeting.teams_meeting_url != null ? String(meeting.teams_meeting_url).trim() : '';
-    return teams || '';
+    return joinLinkFromMeetingRow(meetings[0]);
   } catch (error) {
     console.error('Error getting meeting link:', error);
     return '';
@@ -1242,7 +1277,7 @@ export async function generateTemplateParameters(
         const isLegacyLead = client?.lead_type === 'legacy' || client?.id?.toString().startsWith('legacy_');
         const clientIdForMeeting = client?.isContact && client?.lead_id ? client.lead_id : client?.id;
         if (clientIdForMeeting) {
-          paramValue = await getMeetingLink(clientIdForMeeting, isLegacyLead);
+          paramValue = await getMeetingLink(clientIdForMeeting, isLegacyLead, client?.currentMeetingId);
         }
       }
     }

@@ -4,7 +4,9 @@ import {
   crmOnlyInboxCutoff,
   fetchCoexistenceChatRows,
   fetchRowsInChunks,
+  inboxCutoffForLine,
   isOwnCoexistenceLinePhone,
+  looksLikeCompanyWhatsAppLandingInquiry,
   rowBelongsInCrmOnlyInbox,
   shouldHideCoexistenceThreadAsWhatsAppLead,
   wabaAccountMenuLabel,
@@ -24,6 +26,39 @@ test('CRM-only My WhatsApp hides chats that were already on the number before co
   assert.equal(rowBelongsInCrmOnlyInbox('2026-12-18T21:11:00.000Z', cutoff), false);
   assert.equal(rowBelongsInCrmOnlyInbox('2026-12-29T08:05:00.000Z', cutoff), true);
   assert.equal(rowBelongsInCrmOnlyInbox('2026-12-18T21:11:00.000Z', null), true);
+});
+
+test('test numbers do not inherit shared company-test chats, even without Cloud API mode', () => {
+  const now = Date.parse('2026-12-30T09:00:00.000Z');
+  const cutoff = inboxCutoffForLine({
+    phone_number_id: '601141436409556',
+    display_phone_number: '+1 555-172-4236',
+    connection_mode: 'coexistence',
+    connected_at: '2026-01-01T00:00:00.000Z',
+  }, now);
+  assert.equal(cutoff, '2026-12-29T09:00:00.000Z');
+  assert.equal(rowBelongsInCrmOnlyInbox('2026-12-18T21:11:00.000Z', cutoff), false);
+  assert.equal(rowBelongsInCrmOnlyInbox('2026-12-29T10:00:00.000Z', cutoff), true);
+});
+
+test('hides company landing-page inquiries on a test number, including chats with no lead', () => {
+  assert.equal(looksLikeCompanyWhatsAppLandingInquiry('Hello! I filled out your form and would like to know more about your business.'), true);
+  assert.equal(looksLikeCompanyWhatsAppLandingInquiry('Email: naela.am.25@icloud.com\nFull name: Naela\nPhone number: +9720548734030'), true);
+  assert.equal(looksLikeCompanyWhatsAppLandingInquiry('Hi, this is a test message'), false);
+  assert.equal(
+    shouldHideCoexistenceThreadAsWhatsAppLead(0, false, {
+      testLine: true,
+      messages: [{ message: 'Hello! I filled out your form and would like to know more about your business.' }],
+    }),
+    true,
+  );
+  assert.equal(
+    shouldHideCoexistenceThreadAsWhatsAppLead(0, false, {
+      testLine: true,
+      messages: [{ message: 'Hi, this is a test' }],
+    }),
+    false,
+  );
 });
 
 test('labels an all-accounts dropdown row with the employee and number', () => {

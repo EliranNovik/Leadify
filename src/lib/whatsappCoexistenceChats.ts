@@ -1,3 +1,5 @@
+import { isWhatsAppTestLine } from './whatsappBusinessLine';
+import { employeeLineCanComposeInCrm } from './whatsappCoexistenceSignup';
 import { canonicalWhatsAppPhone } from './whatsappPhone';
 
 export const WHATSAPP_COEXISTENCE_CHAT_SELECT =
@@ -33,16 +35,46 @@ export function wabaAccountMenuLabel(
   return name ? `${name} · ${phone}` : phone;
 }
 
+export function looksLikeCompanyWhatsAppLandingInquiry(text: string | null | undefined): boolean {
+  const value = String(text || '');
+  if (!value.trim()) return false;
+  if (/filled out your form|would like to know more about your business/i.test(value)) return true;
+  if (/מילאתי את הטופס|לדעת עוד על העסק|עוד על העסק שלכם/i.test(value)) return true;
+  if (/ملء النموذج/.test(value)) return true;
+  const hasEmail = /Email:\s*\S+@\S+/i.test(value);
+  const hasPhone = /Phone number:|מספר טלפון:/i.test(value);
+  const hasName = /Full name:|שם מלא:/i.test(value);
+  return hasEmail && hasPhone && hasName;
+}
+
 /**
  * My WhatsApp is the employee's own inbox.
- * Chats stay here even after they are linked to a CRM lead (including auto-created leads).
- * Company /whatsapp is company-line only, so hiding them here would orphan the thread.
+ * Regular connected numbers keep chats after they are linked to a CRM lead.
+ * Test numbers must not list company landing-page / shared-test-line clients.
  */
 export function shouldHideCoexistenceThreadAsWhatsAppLead(
   _linkedLeadCount: number,
   _enteredAsWhatsAppLead: boolean,
+  options?: {
+    testLine?: boolean;
+    messages?: Array<{ message?: string | null }>;
+  },
 ): boolean {
-  return false;
+  if (!options?.testLine) return false;
+  return (options.messages || []).some((row) => looksLikeCompanyWhatsAppLandingInquiry(row.message));
+}
+
+export function lineUsesFreshInbox(item: {
+  connection_mode?: string | null;
+  phone_number_id?: string | null;
+  phoneNumberId?: string | null;
+  display_phone_number?: string | null;
+  display?: string | null;
+  status?: string | null;
+  test?: boolean | null;
+} | null | undefined): boolean {
+  if (!item) return false;
+  return employeeLineCanComposeInCrm(item.connection_mode) || isWhatsAppTestLine(item);
 }
 
 /** CRM-only lines skip Meta history; hide chats that were already on this number before the employee connected. */
@@ -50,6 +82,28 @@ export function crmOnlyInboxCutoff(connectedAt: string | null | undefined): stri
   const at = Date.parse(String(connectedAt || ''));
   if (!Number.isFinite(at)) return null;
   return new Date(at - 60_000).toISOString();
+}
+
+/** Test numbers with no connected_at still must not inherit the shared company-test inbox. */
+export function inboxCutoffForLine(
+  item: {
+    connection_mode?: string | null;
+    connected_at?: string | null;
+    phone_number_id?: string | null;
+    phoneNumberId?: string | null;
+    display_phone_number?: string | null;
+    display?: string | null;
+    status?: string | null;
+    test?: boolean | null;
+  } | null | undefined,
+  now = Date.now(),
+): string | null {
+  if (!lineUsesFreshInbox(item)) return null;
+  const cutoff = crmOnlyInboxCutoff(item?.connected_at);
+  if (!isWhatsAppTestLine(item)) return cutoff;
+  const floor = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+  if (!cutoff || cutoff < floor) return floor;
+  return cutoff;
 }
 
 export function rowBelongsInCrmOnlyInbox(

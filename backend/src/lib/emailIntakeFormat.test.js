@@ -17,6 +17,7 @@ const {
   OFFICE_WHATSAPP_ICON,
   emailLooksClearEnough,
   ensureEmailFollowUpQuestions,
+  ensureEmailMeetingInterestAsk,
   shapeClearEmailIntakeReply,
 } = require('./emailIntakeFormat');
 
@@ -90,7 +91,7 @@ describe('email intake format', () => {
   it('tells email intake to batch questions and allow a meeting early', () => {
     assert.match(EMAIL_REPLY_FORMAT_RULES, /ask the useful remaining intake questions together/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /If the client asks to book a meeting, asks for availability, or asks for a consultation/i);
-    assert.match(EMAIL_REPLY_FORMAT_RULES, /start the meeting during collecting/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /start the meeting in this email/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /Never tell the client that their email was cut off/i);
   });
 
@@ -110,7 +111,7 @@ describe('email intake format', () => {
     assert.match(english, /Which country is this about/);
   });
 
-  it('treats a clear translation email as ready without intake questions', () => {
+  it('does not treat translation emails as meeting cases', () => {
     const output = {
       classification: { status: 'matched', categoryId: 105, confidence: 0.92 },
       eligibilityPlausible: true,
@@ -122,21 +123,16 @@ describe('email intake format', () => {
       categoryName: 'Notarized translat',
       inboundText: 'Hello, I need a notarized translation of my birth certificate from Hebrew to English.',
       categoryConfig: [],
+      categories: [{ id: 105, name: 'Notarized translat', misc_maincategory: { name: 'Small without meetin' } }],
       messages: [],
-    }), true);
-    const reply = shapeClearEmailIntakeReply({
+    }), false);
+    assert.equal(emailLooksClearEnough({
       output,
-      language: 'en',
-      alreadyIntroduced: false,
       categoryName: 'Notarized translat',
-      clientName: 'Jane Cohen',
-    });
-    assert.match(reply, /^Dear Jane Cohen,/);
-    assert.match(reply, /I understand that you need a notarized translation of your birth certificate/i);
-    assert.match(reply, /usual next steps/i);
-    assert.match(reply, /explain more/i);
-    assert.doesNotMatch(reply, /\?/);
-    assert.ok(reply.length < 520);
+      inboundText: 'I need a translation.',
+      categoryConfig: [],
+      messages: [],
+    }), false);
   });
 
   it('does not treat the client name as the requested service', () => {
@@ -175,14 +171,15 @@ describe('email intake format', () => {
     }), false);
   });
 
-  it('still asks questions when a citizenship email is not yet clear', () => {
+  it('asks follow-up questions when the email only names the service', () => {
+    const requestOnly = {
+      classification: { status: 'matched', categoryId: 121, confidence: 0.9 },
+      eligibilityPlausible: true,
+      enoughInformation: false,
+      intake: { summary: 'Wants a German passport' },
+    };
     assert.equal(emailLooksClearEnough({
-      output: {
-        classification: { status: 'matched', categoryId: 121, confidence: 0.9 },
-        eligibilityPlausible: true,
-        enoughInformation: false,
-        intake: { summary: 'Wants a German passport' },
-      },
+      output: requestOnly,
       categoryName: 'Lived bef 1933,le af',
       inboundText: 'Hi, I am interested in a German passport.',
       categoryConfig: [],
@@ -190,20 +187,15 @@ describe('email intake format', () => {
     }), false);
     assert.equal(emailLooksClearEnough({
       output: {
+        ...requestOnly,
         classification: { status: 'matched', categoryId: 129, confidence: 0.99 },
-        eligibilityPlausible: true,
-        enoughInformation: true,
-        intake: {
-          summary: 'German citizenship through ancestry',
-          missingInformation: ['Details of the family connection to Germany and availability of supporting records.'],
-        },
       },
       categoryName: 'Feasibility',
       inboundText: 'Hi there. my name is Frank and i want to get the german citizenship by heritage. Thanks.',
       categoryConfig: [],
       messages: [],
     }), false);
-    const reply = ensureEmailFollowUpQuestions(
+    const questions = ensureEmailFollowUpQuestions(
       'Thank you for writing, Frank. I understand you are interested in German citizenship through ancestry.',
       {
         inboundText: 'Hi there. my name is Frank and i want to get the german citizenship by heritage. Thanks.',
@@ -214,9 +206,91 @@ describe('email intake format', () => {
         phase: 'collecting',
       },
     );
+    const reply = ensureEmailMeetingInterestAsk(questions, 'en');
     assert.match(reply, /Which family member was a German citizen/);
-    assert.match(reply, /birth or marriage certificates/);
-    assert.match(reply, /already started a citizenship application/);
+    assert.match(reply, /Would you like to book a meeting/);
+  });
+
+  it('skips follow-up questions when the request already includes case details', () => {
+    assert.equal(emailLooksClearEnough({
+      output: {
+        classification: { status: 'matched', categoryId: 129, confidence: 0.95 },
+        eligibilityPlausible: true,
+        enoughInformation: true,
+      },
+      categoryName: 'Feasibility',
+      inboundText: 'I want German citizenship. My grandmother was born in Berlin and we have her birth certificate.',
+      categoryConfig: [],
+      messages: [],
+    }), true);
+    const reply = shapeClearEmailIntakeReply({
+      output: {
+        intake: { summary: 'German citizenship through a grandmother born in Berlin' },
+      },
+      language: 'en',
+      alreadyIntroduced: false,
+      categoryName: 'Feasibility',
+      clientName: 'Frank',
+    });
+    assert.match(reply, /Ramat Gan/);
+    assert.match(reply, /date and time/i);
+    assert.doesNotMatch(reply, /Which family member was a German citizen/);
+  });
+
+  it('asks follow-up questions and a meeting interest when the category is not matched', () => {
+    assert.equal(emailLooksClearEnough({
+      output: {
+        classification: { status: 'identifying', categoryId: null, confidence: 0.4 },
+        eligibilityPlausible: false,
+        enoughInformation: false,
+      },
+      inboundText: 'Hello, I need some legal help.',
+      categoryConfig: [],
+      messages: [],
+    }), false);
+    const questions = ensureEmailFollowUpQuestions(
+      'Thank you for writing. I would like to understand how we can help.',
+      {
+        inboundText: 'Hello, I need some legal help.',
+        categoryName: '',
+        language: 'en',
+        clearEnough: false,
+        phase: 'collecting',
+      },
+    );
+    const reply = ensureEmailMeetingInterestAsk(questions, 'en');
+    assert.match(reply, /What exactly would you like the office to review/);
+    assert.match(reply, /Would you like to book a meeting/);
+  });
+
+  it('does not treat partner-referral or declined categories as clear meeting cases', () => {
+    const partnerConfig = [{
+      category_id: 50,
+      partner_referral: true,
+      partner_referral_email_template_id: 12,
+    }];
+    assert.equal(emailLooksClearEnough({
+      output: {
+        classification: { status: 'matched', categoryId: 50, confidence: 0.95 },
+        eligibilityPlausible: true,
+      },
+      inboundText: 'I need help with a US visa.',
+      categoryConfig: partnerConfig,
+      messages: [],
+    }), false);
+    const declinedConfig = [{
+      category_id: 51,
+      partner_referral: true,
+    }];
+    assert.equal(emailLooksClearEnough({
+      output: {
+        classification: { status: 'matched', categoryId: 51, confidence: 0.95 },
+        eligibilityPlausible: true,
+      },
+      inboundText: 'Can you handle this type of case?',
+      categoryConfig: declinedConfig,
+      messages: [],
+    }), false);
   });
 
   it('greets the client by a name taken from the email', () => {
@@ -298,6 +372,12 @@ describe('email intake format', () => {
     assert.match(EMAIL_REPLY_FORMAT_RULES, /enoughInformation true/);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /do not start with intake questions/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /german citizenship by heritage/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /Naming the citizenship or passport service alone is not enough/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /already gives some case information/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /I need a translation/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /forwards that email to the colleague/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /partner-referral category/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /office does not work this category/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /Small without meeting/);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /do not offer or book a meeting/);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /creates the lead immediately/);

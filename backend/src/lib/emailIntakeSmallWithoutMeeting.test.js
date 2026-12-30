@@ -60,6 +60,8 @@ describe('email intake small without meeting', () => {
   });
 
   it('sends to the colleague and copies the client and Michael', () => {
+    assert.equal(SMALL_WITHOUT_MEETING_TO, 'netalib@lawoffice.org.il');
+    assert.equal(SMALL_WITHOUT_MEETING_CC, 'mdecker@lawoffice.org.il');
     assert.deepEqual(smallWithoutMeetingRecipients('jane@example.com'), {
       to: [SMALL_WITHOUT_MEETING_TO],
       cc: ['jane@example.com', SMALL_WITHOUT_MEETING_CC],

@@ -302,7 +302,7 @@ export async function generateParamsFromDefinitions(
         } else {
           const isLegacyLead = client?.lead_type === 'legacy' || client?.id?.toString().startsWith('legacy_');
           const clientIdForMeeting = client?.isContact && client?.lead_id ? client.lead_id : client?.id;
-          value = await getMeetingLink(clientIdForMeeting, isLegacyLead);
+          value = await getMeetingLink(clientIdForMeeting, isLegacyLead, client?.currentMeetingId);
         }
         break;
       }

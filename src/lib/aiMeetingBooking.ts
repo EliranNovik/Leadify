@@ -13,7 +13,11 @@ import {
 } from './meetingRescheduleCancel';
 import { createClientCalendarEventViaServer, createStaffCalendarEventViaServer } from './graph';
 import { getValidTeamsLink } from './meetingJoinLink';
-import { isTeamsMeetingLocationName } from './meetingLocationUtils';
+import {
+  isTeamsMeetingLocationName,
+  queryTenantsMeetingLocations,
+  resolveMeetingLocationJoinLink,
+} from './meetingLocationUtils';
 import { ensureLeadCategories, resolveLeadCategoryName } from './leadMetaDisplay';
 
 /**
@@ -474,6 +478,7 @@ export type AiMeetingLocation = {
   id: number | null;
   name: string;
   default_link?: string | null;
+  zoom_passcode?: string | null;
   is_active?: boolean | null;
 };
 
@@ -624,15 +629,20 @@ export async function loadLeadForMeeting(args: {
 }
 
 export async function loadMeetingLocations(): Promise<AiMeetingLocation[]> {
-  const { data, error } = await supabase
-    .from('tenants_meetinglocation')
-    .select('id, name, default_link, is_active, order')
-    .order('order', { ascending: true });
+  const { data, error } = await queryTenantsMeetingLocations(
+    (select) =>
+      supabase
+        .from('tenants_meetinglocation')
+        .select(select)
+        .order('order', { ascending: true }),
+    'id, name, default_link, zoom_passcode, is_active, order',
+  );
   if (error || !data) return [];
   return (data as Array<Record<string, unknown>>).map((row) => ({
     id: row.id == null ? null : Number(row.id),
     name: String(row.name || '').trim(),
     default_link: (row.default_link as string | null) ?? null,
+    zoom_passcode: (row.zoom_passcode as string | null) ?? null,
     is_active: (row.is_active as boolean | null) ?? null,
   })).filter((row) => row.name);
 }
@@ -969,7 +979,7 @@ export async function bookLeadMeeting(request: AiMeetingBookingRequest): Promise
    * link, exactly as the Meeting tab does it. A meeting in a room is not put on a client calendar
    * at all there, so it is not here either.
    */
-  let teamsUrl = String(location.default_link || '').trim();
+  let teamsUrl = resolveMeetingLocationJoinLink(location);
   let outlookCalendarEmail: string | null = null;
   let invitedGuests = 0;
   const guestAttendees = meetingGuestAttendees(request.participants);

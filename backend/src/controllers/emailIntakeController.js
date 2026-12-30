@@ -36,6 +36,7 @@ const {
   replyLanguage,
   emailLooksClearEnough,
   ensureEmailFollowUpQuestions,
+  ensureEmailMeetingInterestAsk,
   shapeClearEmailIntakeReply,
   resolveEmailClientName,
   ensureEmailClientGreeting,
@@ -580,11 +581,13 @@ exports.playground = async (req, res) => {
         categoryName,
         inboundText: inbound?.message || '',
         categoryConfig,
+        categories,
         messages,
       });
       if (clearEnough) {
         output.enoughInformation = true;
         output.intakeStatus = 'ready_for_review';
+        if (output.eligibilityPlausible !== false) output.eligibilityPlausible = true;
         nextSession.lifecycle = 'ready_for_review';
         reply = shapeClearEmailIntakeReply({
           output,
@@ -610,6 +613,10 @@ exports.playground = async (req, res) => {
           clearEnough,
           phase: questionState.phase,
         });
+        reply = ensureEmailMeetingInterestAsk(
+          reply,
+          replyLanguage(nextSession, inbound?.message || reply),
+        );
       }
       const modelReply = reply;
       const crm = await runIntakeCrmActions({

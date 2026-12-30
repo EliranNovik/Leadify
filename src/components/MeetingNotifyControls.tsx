@@ -18,6 +18,7 @@ import {
   type MeetingEmailNotifyType,
 } from '../lib/emailTemplatesAutomation';
 import { replaceEmailTemplateParams } from '../lib/emailTemplateParams';
+import { getMeetingLink } from '../lib/whatsappTemplateParams';
 import { sendEmail } from '../lib/graph';
 import { convertBodyToHtml } from '../lib/emailBodyHtml';
 import { generateICSFromDateTime, stripHtmlForIcs } from '../lib/icsGenerator';
@@ -47,6 +48,7 @@ import {
   normalizeMeetingLocationRow,
   pickTenantMeetingLocationAddress,
   preferEnglishMeetingTemplateLanguage,
+  queryTenantsMeetingLocations,
   shouldIncludeMeetingJoinLink,
 } from '../lib/meetingLocationUtils';
 import { recordMeetingReminderSend } from '../lib/meetingReminderSends';
@@ -95,6 +97,7 @@ type MeetingLocationRow = {
   id: number | string;
   name?: string | null;
   default_link?: string | null;
+  zoom_passcode?: string | null;
   address?: string | null;
   address_en?: string | null;
   is_physical_location?: unknown;
@@ -253,10 +256,14 @@ export const MeetingNotifyControls: React.FC<MeetingNotifyControlsProps> = ({
     let cancelled = false;
 
     const fetchMeetingLocations = async () => {
-      const { data, error } = await supabase
-        .from('tenants_meetinglocation')
-        .select('id, name, default_link, address, address_en, order, is_active, is_physical_location')
-        .order('order', { ascending: true });
+      const { data, error } = await queryTenantsMeetingLocations(
+        (select) =>
+          supabase
+            .from('tenants_meetinglocation')
+            .select(select)
+            .order('order', { ascending: true }),
+        'id, name, default_link, zoom_passcode, address, address_en, order, is_active, is_physical_location',
+      );
 
       if (!cancelled && !error && data) {
         setAllMeetingLocations(data.map((loc: any) => normalizeMeetingLocationRow(loc)));
@@ -597,9 +604,12 @@ export const MeetingNotifyControls: React.FC<MeetingNotifyControlsProps> = ({
       const currentEmailType = explicitEmailType || emailType;
 
       const locationName = getMeetingLocationName(meeting.location);
-      const joinLinkRaw = meetingJoinLink(meeting);
       const locationRecord = resolveMeetingLocationRecord(meeting.location);
       const includeJoinLink = shouldIncludeMeetingJoinLink(locationRecord, locationName);
+      const catalogJoinLink = includeJoinLink && hasValidLeadId(client)
+        ? await getMeetingLink(String(client.id), isLegacyNotifyLead(client), dbMeetingId ?? meeting.id)
+        : '';
+      const joinLinkRaw = catalogJoinLink || meetingJoinLink(meeting);
       const joinLink = includeJoinLink ? joinLinkRaw : '';
       const teamsJoinUrlForCalendar = includeJoinLink && joinLink && getLinkType(joinLink) === 'teams' ? joinLink : undefined;
       const calendarLocationDisplay = includeJoinLink && locationName === 'Teams' ? 'Microsoft Teams Meeting' : locationName;

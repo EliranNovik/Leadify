@@ -13,10 +13,30 @@ export const COMPANY_WHATSAPP_LINE: WhatsAppBusinessLine = {
   test: false,
 };
 
-const TEST_WHATSAPP_LINES: WhatsAppBusinessLine[] = [
+export const TEST_WHATSAPP_LINES: WhatsAppBusinessLine[] = [
   { phoneNumberId: '601141436409556', display: '+1 555-172-4236', test: true },
   { phoneNumberId: '305733782628447', display: '+1 555-606-1500', test: true },
 ];
+
+const TEST_WHATSAPP_LINE_IDS = new Set(TEST_WHATSAPP_LINES.map((line) => line.phoneNumberId));
+
+/** Company Meta test numbers. Their stored chats are shared history, not this employee's inbox. */
+export function isWhatsAppTestLine(input: {
+  phoneNumberId?: string | null;
+  phone_number_id?: string | null;
+  display?: string | null;
+  display_phone_number?: string | null;
+  status?: string | null;
+  test?: boolean | null;
+} | null | undefined): boolean {
+  if (!input) return false;
+  if (input.test === true) return true;
+  const id = String(input.phoneNumberId || input.phone_number_id || '').trim();
+  if (id && TEST_WHATSAPP_LINE_IDS.has(id)) return true;
+  if (String(input.status || '').trim().toLowerCase() === 'test') return true;
+  const digits = String(input.display || input.display_phone_number || '').replace(/\D/g, '');
+  return digits.length === 11 && digits.startsWith('1555');
+}
 
 export function mergeWhatsAppBusinessLines(
   rows: Array<{

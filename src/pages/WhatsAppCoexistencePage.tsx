@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowPathIcon, ChevronDownIcon, ExclamationTriangleIcon, LockClosedIcon, MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ChevronDownIcon, ExclamationTriangleIcon, LockClosedIcon, MagnifyingGlassIcon, PlusIcon, SparklesIcon } from '@heroicons/react/24/outline';
 import { UserIcon } from '@heroicons/react/24/solid';
 import { FaWhatsapp } from 'react-icons/fa';
 import toast from 'react-hot-toast';
@@ -9,6 +9,7 @@ import { supabase } from '../lib/supabase';
 import { buildApiUrl } from '../lib/api';
 import WhatsAppAvatar from '../components/whatsapp/WhatsAppAvatar';
 import WhatsAppCrmComposer, { WhatsAppCrmWindowChip } from '../components/whatsapp/WhatsAppCrmComposer';
+import WhatsAppCrmBroadcastPanel from '../components/whatsapp/WhatsAppCrmBroadcastPanel';
 import WhatsAppConnectedMenu from '../components/whatsapp/WhatsAppConnectedMenu';
 import VoiceMessagePlayer from '../components/whatsapp/VoiceMessagePlayer';
 import DocumentViewerModal, { type DocumentViewerItem } from '../components/DocumentViewerModal';
@@ -20,6 +21,7 @@ import { useWhatsAppBusinessLines } from '../components/whatsapp/WhatsAppBusines
 import {
   COMPANY_WHATSAPP_LINE,
   isGenericWhatsAppBusinessSender,
+  isWhatsAppTestLine,
   isWabaWhatsAppLine,
   latestIncomingOnBusinessLine,
   resolveWhatsAppLineIdForMessage,
@@ -69,9 +71,9 @@ import {
   type WhatsAppEmployeeConnectionMode,
 } from '../lib/whatsappCoexistenceSignup';
 import {
-  crmOnlyInboxCutoff,
   fetchCoexistenceChatRows,
   fetchRowsInChunks,
+  inboxCutoffForLine,
   isOwnCoexistenceLinePhone,
   rowBelongsInCrmOnlyInbox,
   shouldHideCoexistenceThreadAsWhatsAppLead,
@@ -685,6 +687,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
     }
   })());
   const [mediaViewer, setMediaViewer] = useState<{ docs: DocumentViewerItem[]; index: number } | null>(null);
+  const [broadcastOpen, setBroadcastOpen] = useState(false);
 
   const numbersRef = useRef<string[]>([]);
   numbersRef.current = numbers.map((item) => item.phone_number_id);
@@ -734,8 +737,8 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
         .map((item) => item.display_phone_number);
       const crmOnlyCutoffByLineId: Record<string, string> = {};
       for (const item of list) {
-        if (!ids.includes(item.phone_number_id) || !employeeLineCanComposeInCrm(item.connection_mode)) continue;
-        const cutoff = crmOnlyInboxCutoff(item.connected_at);
+        if (!ids.includes(item.phone_number_id)) continue;
+        const cutoff = inboxCutoffForLine(item);
         if (cutoff) crmOnlyCutoffByLineId[item.phone_number_id] = cutoff;
       }
       const chatRows = loadedRows.filter((row) => {
@@ -864,9 +867,19 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
     return Array.from(map.entries())
       .filter(([, bundled]) => {
         const linkedLeadCount = bundled.filter((row) => row.lead_id || row.legacy_id != null).length;
+        const lineId = bundled[0]?.business_phone_number_id || '';
+        const number = numbers.find((item) => item.phone_number_id === lineId);
         return !shouldHideCoexistenceThreadAsWhatsAppLead(
           linkedLeadCount,
           threadEnteredAsWhatsAppLead(bundled, labels),
+          {
+            testLine: isWhatsAppTestLine({
+              phone_number_id: lineId,
+              display_phone_number: number?.display_phone_number,
+              status: number?.status,
+            }),
+            messages: bundled,
+          },
         );
       })
       .map(([key, bundled]) => {
@@ -904,7 +917,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
         };
       })
       .sort((a, b) => String(b.latest?.sent_at || '').localeCompare(String(a.latest?.sent_at || '')));
-  }, [crmOnlyLineIds, labels, rows]);
+  }, [crmOnlyLineIds, labels, numbers, rows]);
 
   useEffect(() => {
     if (!numbers.length) {
@@ -939,6 +952,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
   }, [contactQuery, lineThreads]);
 
   const openThread = useCallback((key: string) => {
+    setBroadcastOpen(false);
     setSelectedKey(key);
     const thread = threads.find((item) => item.key === key);
     if (!thread || !crmOnlyLineIds.has(thread.lineId)) return;
@@ -989,7 +1003,12 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
 
   useEffect(() => {
     setNumbersOpen(false);
-  }, [selected?.key, selectedLineId]);
+    setBroadcastOpen(false);
+  }, [selectedLineId]);
+
+  useEffect(() => {
+    setNumbersOpen(false);
+  }, [selected?.key]);
   const returnHandled = useRef(false);
   const pendingAutoFinishStarted = useRef(false);
   const returnedFromMeta = useRef(false);
@@ -1616,6 +1635,22 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
                   <ChevronDownIcon className="h-3.5 w-3.5 flex-shrink-0" />
                 </button>
               )}
+              {canCompose && (
+                <button
+                  type="button"
+                  className={`inline-flex h-8 items-center gap-1 rounded-full px-3 text-xs font-medium ${
+                    broadcastOpen
+                      ? 'bg-sky-600 text-white'
+                      : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                  }`}
+                  onClick={() => setBroadcastOpen((open) => !open)}
+                  aria-pressed={broadcastOpen}
+                  title="Send a template or 24-hour message to several contacts"
+                >
+                  <SparklesIcon className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Automations</span>
+                </button>
+              )}
               {selectedNumber && (
                 <label
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-gray-100 px-2 py-1"
@@ -1820,6 +1855,15 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
         </div>
       </div>
       <div className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${WHATSAPP_CHAT_THREAD_BG_CLASS} p-3 xl:p-4`}>
+        {broadcastOpen && canCompose ? (
+          <WhatsAppCrmBroadcastPanel
+            threads={lineThreads}
+            businessPhoneNumberId={selectedNumber?.phone_number_id || composeLineId || ''}
+            senderName={String(userFullName || '').trim() || 'You'}
+            onClose={() => setBroadcastOpen(false)}
+            onSent={() => void load({ silent: true })}
+          />
+        ) : (
         <div className="wa-chat-sheet relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
           <div className={`absolute inset-x-0 top-0 z-40 flex items-center justify-between overflow-visible rounded-t-2xl px-3 py-1.5 ${WHATSAPP_CHAT_HEADER_GLASS_CLASS}`}>
             <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -2052,6 +2096,7 @@ const WhatsAppCoexistencePage: React.FC<WhatsAppCoexistencePageProps> = ({ scope
             </p>
           ) : null}
         </div>
+        )}
       </div>
       <DocumentViewerModal
         isOpen={mediaViewer != null}

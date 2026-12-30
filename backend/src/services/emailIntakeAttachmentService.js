@@ -162,7 +162,7 @@ async function linkEmailThreadToLead(senderEmail, leadId) {
   await supabase
     .from('emails')
     .update({ client_id: leadId })
-    .eq('sender_email', sender)
+    .ilike('sender_email', sender)
     .eq('direction', 'incoming')
     .is('client_id', null);
   await supabase

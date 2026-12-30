@@ -8,6 +8,32 @@ const MAX_INTAKE_QUESTIONS = 5;
 const { intakeMessageText } = require('./whatsappIntakeMedia');
 const { resolveIntakeLanguage } = require('./intakeReplyLanguage');
 
+const MEETING_COST_SENTENCE_RE = /(mostly free|usually free|meeting is \*?free\b|consultation is \*?mostly free|לרוב ללא עלות|הפגישה.{0,40}(חינם|ללא עלות)|office will contact you before the meeting|המשרד ייצור איתכם קשר לפני הפגישה)/i;
+
+function looksLikeMeetingCostMention(text) {
+  return MEETING_COST_SENTENCE_RE.test(String(text || ''));
+}
+
+function stripMeetingCostMention(text) {
+  const paragraphs = String(text || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  const kept = [];
+  for (const paragraph of paragraphs) {
+    if (!looksLikeMeetingCostMention(paragraph)) {
+      kept.push(paragraph);
+      continue;
+    }
+    const sentences = paragraph.match(/[^.!?؟]+[.!?؟]+|[^.!?؟]+$/g) || [paragraph];
+    const remaining = sentences
+      .map((sentence) => sentence.trim())
+      .filter((sentence) => sentence && !MEETING_COST_SENTENCE_RE.test(sentence));
+    if (remaining.length) kept.push(remaining.join(' '));
+  }
+  return kept.join('\n\n').trim();
+}
+
 function messageText(row) {
   return intakeMessageText(row) || String(row?.message || row?.text || row?.caption || '');
 }
@@ -34,6 +60,13 @@ function conversationAlreadyMentionedLegalReview(messages) {
   return (messages || []).some((row) => {
     if (String(row?.direction || '') !== 'out') return false;
     return LEGAL_REVIEW_RE.test(messageText(row));
+  });
+}
+
+function conversationAlreadyMentionedMeetingCost(messages) {
+  return (messages || []).some((row) => {
+    if (String(row?.direction || '') !== 'out') return false;
+    return looksLikeMeetingCostMention(messageText(row));
   });
 }
 
@@ -95,6 +128,7 @@ function intakeQuestionState(messages, session, { channel = 'whatsapp' } = {}) {
     language: conversationLanguage(messages, session),
     alreadyIntroduced: conversationAlreadyIntroduced(messages),
     alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
+    alreadyMentionedMeetingCost: conversationAlreadyMentionedMeetingCost(messages),
   };
 }
 
@@ -256,6 +290,7 @@ function insertProfessionalBreaks(text) {
 function formatIntakeWhatsAppReply(text, {
   alreadyIntroduced = false,
   alreadyMentionedLegalReview = false,
+  alreadyMentionedMeetingCost = false,
   phase = 'collecting',
   remainingQuestions = 2,
   language = 'en',
@@ -266,6 +301,7 @@ function formatIntakeWhatsAppReply(text, {
     ? normalized
     : insertProfessionalBreaks(normalized);
   if (alreadyIntroduced) formatted = stripRepeatedIntroduction(formatted);
+  if (alreadyMentionedMeetingCost) formatted = stripMeetingCostMention(formatted);
 
   if (phase === 'answering') {
     formatted = limitFollowUpQuestions(formatted, 1);
@@ -291,6 +327,7 @@ module.exports = {
   MAX_INTAKE_QUESTIONS,
   conversationAlreadyIntroduced,
   conversationAlreadyMentionedLegalReview,
+  conversationAlreadyMentionedMeetingCost,
   conversationAlreadyHandedOver,
   countIntakeQuestionsAsked,
   countEmailCollectingReplies,
@@ -302,4 +339,6 @@ module.exports = {
   normalizeWhatsAppMarkup,
   stripRepeatedIntroduction,
   stripRepeatedLegalReview,
+  stripMeetingCostMention,
+  looksLikeMeetingCostMention,
 };

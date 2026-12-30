@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   COMPANY_WHATSAPP_LINE,
   businessLineWindowLocked,
+  isWhatsAppTestLine,
   isWabaWhatsAppLine,
   latestIncomingOnBusinessLine,
   mergeWhatsAppBusinessLines,
@@ -24,6 +25,13 @@ const lines = mergeWhatsAppBusinessLines([
     employee_name: 'Dana Levi',
   },
 ]);
+
+test('recognizes the company Meta test numbers', () => {
+  assert.equal(isWhatsAppTestLine({ phone_number_id: '601141436409556' }), true);
+  assert.equal(isWhatsAppTestLine({ display_phone_number: '+1 555-606-1500' }), true);
+  assert.equal(isWhatsAppTestLine({ status: 'test', phone_number_id: '999' }), true);
+  assert.equal(isWhatsAppTestLine({ phone_number_id: '109876543210987', display_phone_number: '+972 50-111-2233' }), false);
+});
 
 test('maps a coexistence echo to the employee connected to that WABA number', () => {
   const line = whatsAppLineForMessage('109876543210987', lines);

@@ -5,6 +5,7 @@ const {
   jerusalemToClientLocal,
   formatTimezonePlaceName,
 } = require('./bookingTimezone');
+const { looksLikeMeetingCostMention, stripMeetingCostMention } = require('./whatsappIntakeFormat');
 
 const ELIGIBILITY_MIN_CONFIDENCE = 0.75;
 
@@ -48,9 +49,10 @@ function intakeStillCollecting({ session, output } = {}) {
   return true;
 }
 
-function factsLookFarFetched({ session, output, messages, categoryName }) {
+function factsLookFarFetched({ session, output, messages, categoryName, channel } = {}) {
   const text = intakeFactsText({ session, output, messages });
-  const aliyahWithoutBasis = categoryLooksLikeAliyahOrCitizenship(categoryName || session?.category_name)
+  const aliyahWithoutBasis = channel !== 'email'
+    && categoryLooksLikeAliyahOrCitizenship(categoryName || session?.category_name)
     && !factsShowQualifyingAliyahBasis(text)
     && /(live in israel|move to israel|aliyah|aliya|citizenship|just want to live|רוצה לגור|לעלות לישראל|אזרחות)/i.test(text);
   if (aliyahWithoutBasis) return true;
@@ -60,7 +62,7 @@ function factsLookFarFetched({ session, output, messages, categoryName }) {
   return true;
 }
 
-function categoryLooksEligible({ session, output, categoryConfig, messages, categoryName }) {
+function categoryLooksEligible({ session, output, categoryConfig, messages, categoryName, channel } = {}) {
   const categoryId = session?.category_override_id || output?.classification?.categoryId || session?.category_id;
   if (!categoryId) return false;
   if (isOfficeDeclinedCategory(categoryConfig, categoryId)) return false;
@@ -70,7 +72,7 @@ function categoryLooksEligible({ session, output, categoryConfig, messages, cate
   const confidence = output?.classification?.confidence ?? session?.confidence;
   if (confidence != null && confidence !== '' && Number(confidence) < ELIGIBILITY_MIN_CONFIDENCE) return false;
   if (output?.eligibilityPlausible !== true) return false;
-  if (factsLookFarFetched({ session, output, messages, categoryName })) return false;
+  if (factsLookFarFetched({ session, output, messages, categoryName, channel })) return false;
   return true;
 }
 
@@ -82,10 +84,11 @@ function shouldCreateIntakeLead({
   messages,
   categoryName,
   allowBeforeHandover = false,
+  channel,
 }) {
   if (session?.intake_created_lead_id) return false;
   if (!handedOver && !allowBeforeHandover) return false;
-  return categoryLooksEligible({ session, output, categoryConfig, messages, categoryName });
+  return categoryLooksEligible({ session, output, categoryConfig, messages, categoryName, channel });
 }
 
 function shouldOfferIntakeMeeting({
@@ -96,11 +99,12 @@ function shouldOfferIntakeMeeting({
   messages,
   categoryName,
   allowBeforeHandover = false,
+  channel,
 }) {
   if (!handedOver && !allowBeforeHandover) return false;
   if (session?.intake_meeting_id) return false;
   if (session?.meeting_offer_asked_at) return false;
-  return categoryLooksEligible({ session, output, categoryConfig, messages, categoryName });
+  return categoryLooksEligible({ session, output, categoryConfig, messages, categoryName, channel });
 }
 
 function isHebrewLanguage(language) {
@@ -275,15 +279,31 @@ function meetingCostReply(language) {
   return 'The meeting is *mostly free*. The office will contact you before the meeting and let you know.';
 }
 
+function meetingCostFollowUpReply(language) {
+  if (isHebrewLanguage(language)) {
+    return 'צוות המשרד ישיב לכם ויעדכן אתכם לגבי הפגישה.';
+  }
+  return 'Our team will reply to you and let you know about the meeting.';
+}
+
 function looksLikeMeetingCostAnswer(text) {
   const value = String(text || '');
   return /(mostly free|usually free|לרוב ללא עלות)/i.test(value)
     && /(before the meeting|לפני הפגישה)/i.test(value);
 }
 
-function ensureMeetingCostAnswer(reply, language) {
+function looksLikeMeetingCostFollowUp(text) {
+  return /(team will reply to you and let you know|צוות המשרד ישיב לכם ויעדכן)/i.test(String(text || ''));
+}
+
+function ensureMeetingCostAnswer(reply, language, { alreadyMentioned = false } = {}) {
   const text = String(reply || '').trim();
-  if (looksLikeMeetingCostAnswer(text)) return text;
+  if (alreadyMentioned) {
+    const withoutCost = stripMeetingCostMention(text);
+    if (looksLikeMeetingCostFollowUp(withoutCost)) return withoutCost;
+    return [withoutCost, meetingCostFollowUpReply(language)].filter(Boolean).join('\n\n');
+  }
+  if (looksLikeMeetingCostAnswer(text) || looksLikeMeetingCostMention(text)) return text;
   return [text, meetingCostReply(language)].filter(Boolean).join('\n\n');
 }
 
@@ -689,6 +709,9 @@ module.exports = {
   stripModelBookingConfirm,
   looksLikeBookingConflictText,
   meetingCostReply,
+  meetingCostFollowUpReply,
+  looksLikeMeetingCostMention,
+  stripMeetingCostMention,
   ensureMeetingCostAnswer,
   ensureMeetingOffer,
   meetingCountryQuestion,

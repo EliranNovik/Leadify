@@ -128,7 +128,11 @@ async function getMeetingLocationRaw(
 /**
  * Fetch meeting link from the database
  */
-async function getMeetingLink(clientId: string | null, isLegacyLead: boolean): Promise<string> {
+async function getMeetingLink(
+  clientId: string | null,
+  isLegacyLead: boolean,
+  meetingId?: number | string | null,
+): Promise<string> {
   if (!clientId) return '';
   
   try {
@@ -136,7 +140,7 @@ async function getMeetingLink(clientId: string | null, isLegacyLead: boolean): P
       getMeetingLink
     } = await import('./whatsappTemplateParams');
     
-    return await getMeetingLink(clientId, isLegacyLead);
+    return await getMeetingLink(clientId, isLegacyLead, meetingId);
   } catch (error) {
     console.error('Error fetching meeting link:', error);
     return '';
@@ -327,7 +331,7 @@ export async function replaceEmailTemplateParams(
       result = applyMeetingTimeReplacements(result, meetingTime || '');
     }
     if (hasLink && context.meetingLink === undefined && clientIdForFetch) {
-      const meetingLink = await getMeetingLink(clientIdForFetch, isLegacyLead);
+      const meetingLink = await getMeetingLink(clientIdForFetch, isLegacyLead, meetingId);
       result = applyMeetingLinkReplacements(result, meetingLink || '');
     }
     if (hasLocation && locationRaw === undefined) {

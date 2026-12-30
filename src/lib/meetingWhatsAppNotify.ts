@@ -292,8 +292,8 @@ export async function generateMeetingWhatsAppTemplateParameters(
           break;
         case 'meeting_link':
           paramValue = options.leadlessStaff
-            ? ctx.joinLinkForTemplate
-            : templateParameters[index].text || '';
+            ? ctx.joinLinkForTemplate?.trim() || templateParameters[index].text || ''
+            : templateParameters[index].text || ctx.joinLinkForTemplate || '';
           break;
         default:
           paramValue = templateParameters[index].text || '';

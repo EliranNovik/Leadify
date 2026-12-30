@@ -347,7 +347,7 @@ async function handleCoexistenceChange(change, wabaId, processIncomingMessage) {
       console.log('WhatsApp coexistence app state', phoneNumberId || 'unknown number');
       return true;
     }
-    if (field === 'smb_message_echoes') {
+    if (field === 'smb_message_echoes' || field === 'message_echoes') {
       return ingestEchoes(value, wabaId, processIncomingMessage);
     }
     if (field === 'history') {

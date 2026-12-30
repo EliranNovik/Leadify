@@ -99,6 +99,8 @@ import {
   resolveWhatsAppOutgoingSenderUi,
 } from '../lib/pexWhatsAppChat';
 import { playWhatsAppMessageSentSound } from '../lib/whatsappSendSound';
+import { parseWhatsAppClientFeedback } from '../lib/whatsappClientFeedback';
+import { WhatsAppFeedbackBadgeCluster } from './whatsapp/WhatsAppClientFeedbackBanner';
 
 interface WhatsAppMessage {
   id: number;
@@ -2308,23 +2310,33 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
                             : {}),
                         }}
                       >
-                        {message.message_type === 'text' && (
-                          <p
-                            className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-[17px] leading-snug`}
-                            dir={whatsAppComposerDir(message.message || '')}
-                            style={{
-                              wordBreak: 'break-word',
-                              overflowWrap: 'anywhere',
-                              overflow: 'visible',
-                              maxWidth: '100%',
-                              minWidth: 0,
-                              height: 'auto',
-                              color: message.direction === 'out' ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined
-                            }}
-                          >
-                            {renderTextWithLinks(message.message, 'outgoing')}
-                          </p>
-                        )}
+                        {(() => {
+                          const clientFeedback = parseWhatsAppClientFeedback({
+                            message_type: message.message_type,
+                            message: message.message,
+                          });
+                          if (clientFeedback) {
+                            return <WhatsAppFeedbackBadgeCluster items={[clientFeedback]} />;
+                          }
+                          if (message.message_type !== 'text') return null;
+                          return (
+                            <p
+                              className={`${WHATSAPP_BUBBLE_TEXT_CLASS} text-[17px] leading-snug`}
+                              dir={whatsAppComposerDir(message.message || '')}
+                              style={{
+                                wordBreak: 'break-word',
+                                overflowWrap: 'anywhere',
+                                overflow: 'visible',
+                                maxWidth: '100%',
+                                minWidth: 0,
+                                height: 'auto',
+                                color: message.direction === 'out' ? WHATSAPP_OUTGOING_TEXT_COLOR : undefined
+                              }}
+                            >
+                              {renderTextWithLinks(message.message, 'outgoing')}
+                            </p>
+                          );
+                        })()}
 
                         {message.message_type === 'document' && (
                           <div className="flex items-center gap-2 mb-2">

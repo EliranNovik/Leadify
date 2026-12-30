@@ -167,6 +167,8 @@ import {
   markPendingMeetingRescheduleDrawer,
   markPendingMeetingScheduleDrawer,
   normalizeMeetingLocationRow,
+  queryTenantsMeetingLocations,
+  resolveMeetingLocationJoinLink,
 } from '../lib/meetingLocationUtils';
 import {
   InteractionRequiredAuthError,
@@ -1462,7 +1464,7 @@ const Clients: React.FC<ClientsProps> = ({
   const [customLocationTarget, setCustomLocationTarget] = useState<'schedule' | 'reschedule'>('schedule');
   const [customLocationDraft, setCustomLocationDraft] = useState('');
   const [meetingLocations, setMeetingLocations] = useState<
-    Array<{ id: string | number; name: string; default_link?: string | null }>
+    Array<{ id: string | number; name: string; default_link?: string | null; zoom_passcode?: string | null }>
   >([]);
   const [meetingCountsByTime, setMeetingCountsByTime] = useState<Record<string, number>>({});
   const [showManagerDropdown, setShowManagerDropdown] = useState(false);
@@ -4956,6 +4958,7 @@ const Clients: React.FC<ClientsProps> = ({
                   id: loc.id,
                   name: loc.name,
                   default_link: loc.default_link ?? null,
+                  zoom_passcode: loc.zoom_passcode ?? null,
                   is_active: loc.is_active,
                 }))
             );
@@ -4988,10 +4991,14 @@ const Clients: React.FC<ClientsProps> = ({
             supabase.from('accounting_currencies').select('id, name, iso_code, order').order('order', { ascending: true, nullsFirst: false })
           ]).then(([newCurrencies, legacyCurrencies]) => ({ newCurrencies, legacyCurrencies })),
           // Fetch meeting locations from tenants_meetinglocation table (all locations for the firm)
-          supabase
-            .from('tenants_meetinglocation')
-            .select('id, name, default_link, "order", is_active')
-            .order('order', { ascending: true }),
+          queryTenantsMeetingLocations(
+            (select) =>
+              supabase
+                .from('tenants_meetinglocation')
+                .select(select)
+                .order('order', { ascending: true }),
+            'id, name, default_link, zoom_passcode, "order", is_active',
+          ),
           // Fetch tags
           supabase.from('misc_leadtag').select('id, name, order').eq('active', true).order('order', { ascending: true })
         ]);
@@ -5055,6 +5062,7 @@ const Clients: React.FC<ClientsProps> = ({
               id: loc.id,
               name: loc.name,
               default_link: loc.default_link ?? null,
+              zoom_passcode: loc.zoom_passcode ?? null,
               is_active: loc.is_active,
             }));
           setMeetingLocations(processedLocations);
@@ -5093,6 +5101,7 @@ const Clients: React.FC<ClientsProps> = ({
             id: loc.id,
             name: loc.name,
             default_link: loc.default_link ?? null,
+            zoom_passcode: loc.zoom_passcode ?? null,
             is_active: loc.is_active,
           })) : []),
           tags: allTags.length > 0 ? allTags : (tagsResult.data || []),
@@ -6309,7 +6318,7 @@ const Clients: React.FC<ClientsProps> = ({
         teamsMeetingUrl = customLinkValue;
       } else if (selectedLocation?.default_link) {
         // For non-Teams online locations, use the default_link from tenants_meetinglocation
-        teamsMeetingUrl = selectedLocation.default_link;
+        teamsMeetingUrl = resolveMeetingLocationJoinLink(selectedLocation);
       }
 
       // Check if this is a legacy lead
@@ -9045,7 +9054,7 @@ const Clients: React.FC<ClientsProps> = ({
       if (selectedLocationId === CUSTOM_LINK_LOCATION_ID) {
         teamsMeetingUrl = customLinkValue;
       } else if (selectedLocation?.default_link && rescheduleFormData.location !== 'Teams') {
-        teamsMeetingUrl = selectedLocation.default_link;
+        teamsMeetingUrl = resolveMeetingLocationJoinLink(selectedLocation);
       }
       // For Teams meetings, create the Teams URL BEFORE inserting the meeting
       // This ensures the URL is available for all Teams meetings, not just Microsoft email addresses

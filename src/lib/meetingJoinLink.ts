@@ -1,3 +1,5 @@
+import { isZoomMeetingUrl, resolveMeetingLocationJoinLink } from './meetingLocationUtils';
+
 export type MeetingJoinLinkMeeting = {
   link?: string | null;
   location?: string | number | null;
@@ -8,6 +10,7 @@ export type MeetingJoinLinkLocation = {
   id?: string | number | null;
   name?: string | null;
   default_link?: string | null;
+  zoom_passcode?: string | null;
 };
 
 /** Outlook web calendar item URLs (not Teams join links). */
@@ -149,30 +152,33 @@ export function getLinkType(link: string | null | undefined): 'teams' | 'zoom' |
   return 'other';
 }
 
+function findMeetingJoinLocation(
+  meeting: MeetingJoinLinkMeeting,
+  allMeetingLocations: MeetingJoinLinkLocation[],
+): MeetingJoinLinkLocation | undefined {
+  const locRaw = meeting.location;
+  if (locRaw === null || locRaw === undefined || locRaw === '') return undefined;
+  const locString = String(locRaw).trim();
+  if (!locString) return undefined;
+  return (
+    allMeetingLocations.find((loc) => String(loc.id) === locString) ||
+    allMeetingLocations.find(
+      (loc) => loc.name != null && String(loc.name).trim().toLowerCase() === locString.toLowerCase(),
+    )
+  );
+}
+
 export function resolveMeetingJoinLink(
   meeting: MeetingJoinLinkMeeting,
   allMeetingLocations: MeetingJoinLinkLocation[],
 ): string {
-  const fromStored = getValidTeamsLink(meeting.link);
-  if (fromStored) return fromStored;
+  const location = findMeetingJoinLocation(meeting, allMeetingLocations);
 
   const custom = meeting.custom_link?.trim();
   if (custom && /^https?:\/\//i.test(custom) && !isOutlookCalendarItemLink(custom)) return custom;
 
-  const locRaw = meeting.location;
-  if (locRaw === null || locRaw === undefined || locRaw === '') return '';
-  const locString = String(locRaw).trim();
+  const fromStored = getValidTeamsLink(meeting.link);
+  if (fromStored && !isZoomMeetingUrl(fromStored)) return fromStored;
 
-  const location =
-    allMeetingLocations.find((loc) => String(loc.id) === locString) ||
-    allMeetingLocations.find(
-      (loc) => loc.name != null && String(loc.name).trim().toLowerCase() === locString.toLowerCase(),
-    );
-
-  const defaultLink = location?.default_link?.trim();
-  if (defaultLink && /^https?:\/\//i.test(defaultLink) && !isOutlookCalendarItemLink(defaultLink)) {
-    return defaultLink;
-  }
-  if (defaultLink && !isOutlookCalendarItemLink(defaultLink)) return defaultLink;
-  return '';
+  return resolveMeetingLocationJoinLink(location, fromStored);
 }

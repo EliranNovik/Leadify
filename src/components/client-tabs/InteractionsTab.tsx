@@ -232,6 +232,12 @@ import {
   processWhatsAppTemplateMessage,
   dedupeWhatsAppTimelineRows,
 } from '../../lib/interactions/whatsappTimeline';
+import {
+  attachWhatsAppReactionBadges,
+  parseWhatsAppClientFeedback,
+  type WhatsAppClientFeedback,
+} from '../../lib/whatsappClientFeedback';
+import { WhatsAppFeedbackBadgeCluster } from '../whatsapp/WhatsAppClientFeedbackBanner';
 import { replaceEmailTemplateParams } from '../../lib/emailTemplateParams';
 import {
   bodyHasContractLink,
@@ -688,6 +694,7 @@ interface Interaction {
   media_filename?: string | null;
   media_mime_type?: string | null;
   caption?: string | null;
+  whatsapp_reactions?: WhatsAppClientFeedback[];
 }
 
 interface EmailTemplate {
@@ -3387,7 +3394,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     const filtered = interactions.filter((interaction: any) =>
       emailInteractionVisibleOnTimeline(interaction),
     );
-    let next = dedupeWhatsAppTimelineRows(dedupeTimelineEmailLikeRows(filtered));
+    let next = attachWhatsAppReactionBadges(
+      dedupeWhatsAppTimelineRows(dedupeTimelineEmailLikeRows(filtered)),
+    );
 
     if (timelineDirectionFilter === 'incoming') {
       next = next.filter((row) => row.direction === 'in');
@@ -5027,6 +5036,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
 
         const [whatsAppDbMessages, callLogInteractions, legacyInteractions] = [
           // Process WhatsApp messages
+          attachWhatsAppReactionBadges(
           dedupeWhatsAppTimelineRows(
           (whatsAppResult.data || []).map((msg: any) => {
             // Ensure sent_at exists and is valid
@@ -5088,6 +5098,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               business_phone_number_id: msg.business_phone_number_id || null,
             };
           }).filter((msg: any) => msg !== null),
+          ),
           ),
 
           // Process call logs
@@ -10553,6 +10564,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                 textGradient = textNeutral;
               }
               
+              const whatsAppFeedback = row.kind === 'whatsapp'
+                ? parseWhatsAppClientFeedback({
+                  message_type: row.message_type,
+                  content: row.content,
+                })
+                : null;
               const whatsAppLine = row.kind === 'whatsapp'
                 ? whatsAppLineForMessage(
                   resolveWhatsAppLineIdForMessage(row as any, threadWabaId),
@@ -10661,7 +10678,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                       subject={row.kind === 'email' ? row.subject : null}
                     >
                     <InteractionTranslateCardShell>
-                      {(row.kind === 'whatsapp' || row.kind === 'email') && row.content ? (
+                      {(row.kind === 'whatsapp' || row.kind === 'email') && (row.content || whatsAppFeedback) ? (
                         <InteractionTranslateFloatingButton />
                       ) : null}
                       <div className="relative rounded-2xl border border-base-200 bg-white p-4 shadow-md transition-all duration-300 hover:shadow-lg group-hover:scale-[1.01] sm:p-5 md:p-6">
@@ -10998,7 +11015,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                           </div>
                         
                           {/* Content section - show content for all calls (manual calls are editable, database calls have auto-generated content) */}
-                          {row.content && (
+                          {row.content && !whatsAppFeedback && (
                             <TruncatedContent
                               content={(() => {
                                 if (row.kind === 'email' || row.kind === 'email_manual') {
@@ -11045,7 +11062,21 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                               subject={row.subject}
                             />
                           )}
-                          {(row.kind === 'whatsapp' || row.kind === 'email') && row.content ? (
+                          {row.kind === 'whatsapp' ? (
+                            <WhatsAppFeedbackBadgeCluster
+                              items={[
+                                ...((row as any).whatsapp_reactions || []),
+                                ...(whatsAppFeedback &&
+                                !((row as any).whatsapp_reactions || []).some(
+                                  (item: WhatsAppClientFeedback) =>
+                                    item.kind === whatsAppFeedback.kind && item.label === whatsAppFeedback.label,
+                                )
+                                  ? [whatsAppFeedback]
+                                  : []),
+                              ]}
+                            />
+                          ) : null}
+                          {(row.kind === 'whatsapp' || row.kind === 'email') && (row.content || whatsAppFeedback) ? (
                             <InteractionTranslatePanel />
                           ) : null}
                           {row.kind === 'whatsapp' && row.status === 'failed' && (

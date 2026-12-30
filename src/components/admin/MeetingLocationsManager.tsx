@@ -1,5 +1,6 @@
 import React from 'react';
 import GenericCRUDManager from './GenericCRUDManager';
+import { applyZoomPasscodeToUrl } from '../../lib/meetingLocationUtils';
 
 const stripHtml = (value: unknown): string => {
   if (typeof value !== 'string') return '';
@@ -50,7 +51,26 @@ const MeetingLocationsManager: React.FC = () => {
       label: 'Default Link',
       type: 'text' as const,
       required: false,
-      placeholder: 'https://meet.example.com/room123'
+      placeholder: 'https://us06web.zoom.us/j/6157144110',
+      prepareValueForSave: (value: any, record?: any) => {
+        const link = typeof value === 'string' ? value.trim() : '';
+        const passcode =
+          record?.zoom_passcode != null ? String(record.zoom_passcode).trim() : '';
+        return applyZoomPasscodeToUrl(link, passcode);
+      }
+    },
+    {
+      name: 'zoom_passcode',
+      label: 'Zoom Passcode',
+      type: 'text' as const,
+      required: false,
+      searchable: false,
+      placeholder: 'e.g. FKgn9U',
+      prepareValueForSave: (value: unknown) => {
+        if (value == null) return null;
+        const trimmed = String(value).trim();
+        return trimmed || null;
+      }
     },
     {
       name: 'address',
@@ -102,7 +122,7 @@ const MeetingLocationsManager: React.FC = () => {
       tableName="tenants_meetinglocation"
       fields={fields}
       title="Meeting Location"
-      description="Manage meeting locations and their configurations"
+      description="Manage meeting locations. For Zoom rooms, set the passcode so invitation links include it and clients can join without typing the code."
       pageSize={10}
       sortColumn="id"
       booleanStorage="native"
