@@ -45,6 +45,8 @@ import {
   writeResolvedLeadMeta,
 } from '../lib/leadMetaDisplay';
 import {
+  clearAllClientsTabCacheForLead,
+  clientsTabCacheLeadKey,
   readClientsTabCache,
   writeClientsTabCache,
 } from '../lib/clientsTabCache';
@@ -250,7 +252,7 @@ import {
 } from '../lib/employeeLeadReporting';
 import { saveLeadCaseProbability } from '../lib/saveLeadCaseProbability';
 import { readPendingProbSession, clearPendingProbSession, writePendingProbSession } from '../lib/pendingProbabilityStorage';
-import { persistClientToSessionStorage } from '../lib/clientSessionCache';
+import { clearClientSessionCache, persistClientToSessionStorage } from '../lib/clientSessionCache';
 import { useRefetchOnVisible, isNarrowViewport } from '../hooks/useRefetchOnVisible';
 import { getMobileAwareCacheTtlMs } from '../lib/mobileCache';
 
@@ -3738,7 +3740,7 @@ const Clients: React.FC<ClientsProps> = ({
 
     // Removed setTimeout delay - load immediately for faster page load
     // Execute immediately instead of deferring
-    (() => {
+    void (async () => {
       // Set when this run throws the painted lead away, so nothing further down can treat the lead
       // from this render as still being on screen.
       let clearedSelectedClient = false;
@@ -3776,7 +3778,7 @@ const Clients: React.FC<ClientsProps> = ({
             const persistedLeadNumber = parsedData.lead_number;
 
             // Legacy subleads match on master/suffix as well as the row id.
-            const matches = clientMatchesLeadRouteKey(
+            let matches = clientMatchesLeadRouteKey(
               {
                 id: parsedData.id,
                 lead_number: persistedLeadNumber,
@@ -3786,6 +3788,24 @@ const Clients: React.FC<ClientsProps> = ({
               effectiveLeadNumber,
             );
 
+            if (matches) {
+              const cachedId = parsedData?.id != null ? String(parsedData.id) : '';
+              if (cachedId && !isLegacy) {
+                const { data: liveRow } = await supabase
+                  .from('leads')
+                  .select('id')
+                  .eq('lead_number', effectiveLeadNumber)
+                  .maybeSingle();
+                if (!isMounted) return;
+                if (!liveRow?.id || String(liveRow.id) !== cachedId) {
+                  try {
+                    sessionStorage.removeItem(persistedKey);
+                    sessionStorage.removeItem(timestampKey);
+                  } catch { /* ignore */ }
+                  matches = false;
+                }
+              }
+            }
             if (matches) {
               // Check if selectedClient already matches - if so, skip
               if (selectedClient) {
@@ -3802,7 +3822,7 @@ const Clients: React.FC<ClientsProps> = ({
                   effectiveLeadNumber,
                 );
 
-                if (currentMatches) {
+                if (currentMatches && String(selectedClient.id) === String(parsedData.id)) {
                   // Same lead identity, but schedule/reschedule subpages may have moved the stage
                   // while Clients was unmounted — App still holds the pre-meeting snapshot.
                   setLocalLoading(false);
@@ -3956,16 +3976,43 @@ const Clients: React.FC<ClientsProps> = ({
       // reads selectedClient from this same render, still sees the matching lead, and skips its own
       // work, while the clear lands and leaves nothing on screen.
       if (selectedClient && clientMatchesLeadRouteKey(selectedClient, effectiveLeadNumber)) {
-        console.log('🔍 Clients: already holding this lead, skipping fetch');
-        setLocalLoading(false);
-        lastRouteRef.current = currentRoute; // Update route ref to prevent future refetches
-        if (navType !== 'POP') {
-          // Those subpages can change the lead while we were away (meeting booked, stage moved),
-          // so bring it up to date without blanking what is already painted.
-          const id = selectedClient.id ?? selectedClient.lead_number;
-          if (id != null) void syncClientFromServer(id, { silent: true });
+        const heldId = selectedClient.id != null ? String(selectedClient.id) : '';
+        const heldLegacy = selectedClient.lead_type === 'legacy' || heldId.startsWith('legacy_');
+        let heldIsLive = true;
+        if (heldId && !heldLegacy && effectiveLeadNumber) {
+          const { data: liveRow } = await supabase
+            .from('leads')
+            .select('id')
+            .eq('lead_number', effectiveLeadNumber)
+            .maybeSingle();
+          if (!isMounted) return;
+          heldIsLive = Boolean(liveRow?.id && String(liveRow.id) === heldId);
         }
-        return; // Skip fetch - we have the client
+        if (heldIsLive) {
+          console.log('🔍 Clients: already holding this lead, skipping fetch');
+          setLocalLoading(false);
+          lastRouteRef.current = currentRoute; // Update route ref to prevent future refetches
+          if (navType !== 'POP') {
+            // Those subpages can change the lead while we were away (meeting booked, stage moved),
+            // so bring it up to date without blanking what is already painted.
+            const id = selectedClient.id ?? selectedClient.lead_number;
+            if (id != null) void syncClientFromServer(id, { silent: true });
+          }
+          return; // Skip fetch - we have the client
+        }
+        clearedSelectedClient = true;
+        isFetchingRef.current = true;
+        isSettingUpClientRef.current = true;
+        fetchingRouteRef.current = currentRoute;
+        setSelectedClient(null);
+        setMasterLeadNumberForNewLead(null);
+        setMasterLeadNumberForLegacy(null);
+        setIsMasterLead(false);
+        setSubLeads([]);
+        subLeadsRequestRef.current += 1;
+        setMasterSubLeadsCount(0);
+        setDuplicateContacts([]);
+        setIsDuplicateDropdownOpen(false);
       }
 
       // Always refetch if route changed (including coming back from /master)
@@ -4009,7 +4056,7 @@ const Clients: React.FC<ClientsProps> = ({
 
       // Only skip fetch if route hasn't changed AND we have the correct client already loaded
       // If route changed, we must always fetch to ensure we get the correct client
-      if (!routeChanged && selectedClient && lead_number && !location.pathname.includes('/master') && !isFetchingRef.current && !isSettingUpClientRef.current) {
+      if (!clearedSelectedClient && !routeChanged && selectedClient && lead_number && !location.pathname.includes('/master') && !isFetchingRef.current && !isSettingUpClientRef.current) {
         // Only skip fetch if we have the same client AND we're not on the master route
         const isLegacy = selectedClient.lead_type === 'legacy' || selectedClient.id?.toString().startsWith('legacy_');
         const currentClientId = isLegacy
@@ -4910,7 +4957,7 @@ const Clients: React.FC<ClientsProps> = ({
       isFetchingRef.current = false;
       fetchingRouteRef.current = null;
     };
-  }, [lead_number, fullLeadNumber, routeLeadKey, requestedLeadNumber, buildClientRoute, droppedStageId, userManuallyExpanded, location.pathname]); // Added location.pathname to ensure refetch on route change
+  }, [lead_number, fullLeadNumber, routeLeadKey, requestedLeadNumber, buildClientRoute, droppedStageId, userManuallyExpanded, location.pathname, location.key]); // location.key also changes when the same lead number is reopened after a delete
   // Background loading for non-essential data (runs after essential data is loaded)
   // Cached in sessionStorage to avoid refetching on navigation
   useEffect(() => {
@@ -8252,6 +8299,12 @@ const Clients: React.FC<ClientsProps> = ({
       console.log('✅ Lead deletion completed successfully');
       toast.success('Lead deleted successfully');
       setShowDeleteModal(false);
+      clearClientSessionCache(selectedClient);
+      clearAllClientsTabCacheForLead(clientsTabCacheLeadKey(selectedClient));
+      setSelectedClient(null);
+      lastRouteRef.current = '';
+      isFetchingRef.current = false;
+      isSettingUpClientRef.current = false;
 
       // Fetch the last lead to navigate to it
       try {
@@ -8268,6 +8321,7 @@ const Clients: React.FC<ClientsProps> = ({
         if (lastNewLead) {
           console.log('🔍 Found last new lead:', lastNewLead);
           navigate(`/clients/${lastNewLead.lead_number || lastNewLead.id}`);
+          setIsDeletingLead(false);
           return;
         }
 
@@ -8283,16 +8337,19 @@ const Clients: React.FC<ClientsProps> = ({
           console.log('🔍 Found last legacy lead:', lastLegacyLead);
           const legacyId = lastLegacyLead.manual_id || lastLegacyLead.id;
           navigate(`/clients/${legacyId}`);
+          setIsDeletingLead(false);
           return;
         }
 
         // If no leads at all, navigate to empty clients page
         console.log('🔍 No leads found, navigating to empty clients page');
         navigate('/clients');
+        setIsDeletingLead(false);
       } catch (navError) {
         console.error('❌ Error fetching last lead for navigation:', navError);
         // Fallback to empty clients page if there's an error
         navigate('/clients');
+        setIsDeletingLead(false);
       }
     } catch (error: any) {
       console.error('❌ Exception deleting lead:', error);

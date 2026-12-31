@@ -20,6 +20,61 @@ function replyHash(text) {
   return crypto.createHash('sha256').update(String(text || '')).digest('hex');
 }
 
+function rpcMissing(error) {
+  const msg = String(error?.message || '').toLowerCase();
+  return msg.includes('could not find the function') || msg.includes('schema cache');
+}
+
+async function persistIntakeWhatsAppMessage(row) {
+  const payload = { p_row: row };
+  let rpcData = null;
+  let rpcError = null;
+  ({ data: rpcData, error: rpcError } = await supabase.rpc('insert_whatsapp_message', payload));
+  if (rpcError && rpcMissing(rpcError)) {
+    ({ data: rpcData, error: rpcError } = await supabase.rpc('insert_whatsapp_outgoing', payload));
+  }
+  if (!rpcError && rpcData) return { ok: true };
+  if (rpcError && !rpcMissing(rpcError)) {
+    console.warn('WhatsApp intake persist RPC failed, falling back to table insert:', rpcError.message);
+  }
+  const { error } = await supabase.from('whatsapp_messages').insert(row);
+  if (error) {
+    console.error('WhatsApp intake message was sent but not saved to CRM:', error.message || error);
+    return { ok: false, error: error.message || String(error) };
+  }
+  return { ok: true };
+}
+
+function intakeOutboundMessageRow({
+  session,
+  conversation,
+  phone,
+  message,
+  whatsappMessageId,
+  phoneNumberId,
+  messageType = 'text',
+  templateId = null,
+}) {
+  const ownedLeadId = session?.intake_created_lead_id || null;
+  return {
+    lead_id: ownedLeadId || conversation.lead_id || null,
+    legacy_id: ownedLeadId ? null : (conversation.legacy_id || null),
+    contact_id: ownedLeadId ? null : (conversation.contact_id || null),
+    phone_number: phone,
+    sender_name: 'Intake Assistant',
+    direction: 'out',
+    message,
+    template_id: templateId,
+    sent_at: new Date().toISOString(),
+    whatsapp_message_id: whatsappMessageId,
+    whatsapp_status: whatsappMessageId ? 'sent' : 'pending',
+    // DB check whatsapp_messages_message_type_check does not allow 'template'.
+    message_type: messageType === 'template' ? 'text' : (messageType || 'text'),
+    whatsapp_timestamp: new Date().toISOString(),
+    business_phone_number_id: phoneNumberId,
+  };
+}
+
 async function companyLineWindowOpen(phone) {
   const variants = collectWhatsAppPhoneVariants([phone]);
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
@@ -208,20 +263,14 @@ async function sendIntakeText({
       .eq('id', attempt.id);
 
     if (deliveryState === 'sent') {
-      await supabase.from('whatsapp_messages').insert({
-        lead_id: session?.intake_created_lead_id || conversation.lead_id || null,
-        legacy_id: session?.intake_created_lead_id ? null : (conversation.legacy_id || null),
-        contact_id: session?.intake_created_lead_id ? null : (conversation.contact_id || null),
-        phone_number: sendTo,
-        sender_name: 'Intake Assistant',
-        direction: 'out',
+      await persistIntakeWhatsAppMessage(intakeOutboundMessageRow({
+        session,
+        conversation,
+        phone: sendTo,
         message: reply,
-        sent_at: new Date().toISOString(),
-        whatsapp_message_id: whatsappMessageId,
-        whatsapp_status: 'pending',
-        message_type: 'text',
-        business_phone_number_id: phoneNumberId,
-      });
+        whatsappMessageId,
+        phoneNumberId,
+      }));
       await store.updateSession(session.id, {
         ai_reply_count: Number(session.ai_reply_count || 0) + 1,
       });
@@ -388,20 +437,15 @@ async function sendIntakeTemplate({
       .eq('id', attempt.id);
 
     if (deliveryState === 'sent') {
-      await supabase.from('whatsapp_messages').insert({
-        lead_id: session?.intake_created_lead_id || conversation.lead_id || null,
-        legacy_id: session?.intake_created_lead_id ? null : (conversation.legacy_id || null),
-        contact_id: session?.intake_created_lead_id ? null : (conversation.contact_id || null),
-        phone_number: sendTo,
-        sender_name: 'Intake Assistant',
-        direction: 'out',
+      await persistIntakeWhatsAppMessage(intakeOutboundMessageRow({
+        session,
+        conversation,
+        phone: sendTo,
         message: preview,
-        sent_at: new Date().toISOString(),
-        whatsapp_message_id: whatsappMessageId,
-        whatsapp_status: 'pending',
-        message_type: 'template',
-        business_phone_number_id: phoneNumberId,
-      });
+        whatsappMessageId,
+        phoneNumberId,
+        templateId: Number(template.id) || null,
+      }));
       const sessionPatch = {
         ai_reply_count: Number(session.ai_reply_count || 0) + 1,
       };

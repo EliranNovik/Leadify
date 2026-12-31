@@ -266,6 +266,13 @@ describe('whatsapp intake send and takeover guards', () => {
       message_type: 'template',
       message: 'I am the firm’s virtual intake assistant. Please reply to this message.',
     }]), false);
+    assert.equal(conversationAlreadyIntroduced([{
+      direction: 'out',
+      sender_name: 'Intake Assistant',
+      message_type: 'text',
+      template_id: 56,
+      message: 'Thank you for contacting Decker, Pex & CO. Please reply to this message.',
+    }]), false);
     assert.equal(
       formatIntakeWhatsAppReply(followUp, { alreadyIntroduced: true }),
       'Thank you for that detail.\n\nWhich *documents* do you already have?',

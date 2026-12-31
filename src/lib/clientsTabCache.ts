@@ -95,6 +95,7 @@ export function clearAllClientsTabCacheForLead(leadKey: string | null | undefine
     'expert',
     'roles',
     'header',
+    'paymentPlan',
     'meta',
   ];
   for (const slice of slices) {

@@ -39,7 +39,9 @@ function messageText(row) {
 }
 
 function isWhatsAppTemplateMessage(row) {
-  return String(row?.message_type || '').toLowerCase() === 'template';
+  if (String(row?.message_type || '').toLowerCase() === 'template') return true;
+  const templateId = Number(row?.template_id);
+  return Number.isFinite(templateId) && templateId > 0;
 }
 
 function isIntakeAssistantOutbound(row) {

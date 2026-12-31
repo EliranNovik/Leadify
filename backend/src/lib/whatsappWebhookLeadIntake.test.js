@@ -161,6 +161,7 @@ describe('whatsapp webhook lead intake first message', () => {
     assert.equal(shouldSendWebhookAutomation('disabled', { landing_source: 'webhook' }, true), false);
     assert.equal(countIntakeQuestionsAsked([
       { direction: 'out', sender_name: 'Intake Assistant', message_type: 'template', message: 'Hello, can we help?' },
+      { direction: 'out', sender_name: 'Intake Assistant', message_type: 'text', template_id: 56, message: 'Please reply to continue. Can we help?' },
       { direction: 'out', sender_name: 'Intake Assistant', message: 'Which country is this about?' },
     ]), 1);
   });
