@@ -1,3 +1,5 @@
+import { duplicateContactsSessionKey } from './duplicateContactsApi';
+
 /** SessionStorage helpers for client lead cache (Clients page fast path). */
 
 export function getClientStorageKey(client: any, leadNumber?: string): string | undefined {
@@ -67,6 +69,8 @@ export function clearClientSessionCache(client: any): void {
       sessionStorage.removeItem(`clientsPage_clientData_${key}`);
       sessionStorage.removeItem(`clientsPage_clientData_timestamp_${key}`);
       sessionStorage.removeItem(`clientsPage_duplicateContacts_${key}`);
+      sessionStorage.removeItem(`clientsPage_duplicateContacts_v2_${key}`);
+      sessionStorage.removeItem(duplicateContactsSessionKey(key));
     }
     if (client?.id != null) {
       sessionStorage.removeItem(`interactions_${client.id}`);

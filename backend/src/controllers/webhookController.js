@@ -1,6 +1,7 @@
 const supabase = require('../config/supabase');
 const { startWhatsAppIntakeForWebhookLead } = require('../services/whatsappWebhookLeadIntakeService');
 const { requestTickSoon } = require('../services/whatsappIntakeScheduler');
+const { normalizePhoneForStorage } = require('../lib/whatsappPhone');
 
 // Helper function to check if webhook is enabled
 async function isWebhookEnabled() {
@@ -684,7 +685,9 @@ const webhookController = {
       const formData = {
         name: bodyData?.name,
         email: bodyData?.email,
-        phone: bodyData?.phone || bodyData?.phone_number || bodyData?.mobile || bodyData?.tel,
+        phone: normalizePhoneForStorage(
+          bodyData?.phone || bodyData?.phone_number || bodyData?.mobile || bodyData?.tel,
+        ) || null,
         topic: bodyData?.topic,
         facts: factsValue,
         source: bodyData?.source || 'webhook',
@@ -1245,7 +1248,9 @@ const webhookController = {
         getField('message') ||
         null;
 
-      const phone = getField('phone_number') || getField('phone') || getField('mobile') || null;
+      const phone = normalizePhoneForStorage(
+        getField('phone_number') || getField('phone') || getField('mobile'),
+      ) || null;
       const facebookLanguage = getField('language') || getField('preferred_language') || 'EN';
       
       // Try multiple variations of source_code field name (Facebook may send it with spaces, underscores, etc.)

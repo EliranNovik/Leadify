@@ -664,6 +664,22 @@ html,
   background-color: #d4d4d4 !important;
 }
 
+/* Same grey canvas as client portal settings — DaisyUI bg-base-100 otherwise wins. */
+.client-actions-drawer-sheet,
+.client-actions-drawer-sheet [data-sheet-header],
+.client-actions-drawer-sheet [data-sheet-footer],
+.client-actions-drawer-sheet [data-sheet-scroll] {
+  background-color: #f3f4f6 !important;
+}
+@media (min-width: 768px) {
+  .client-actions-drawer-sheet {
+    border-top-left-radius: 1.25rem !important;
+    border-bottom-left-radius: 1.25rem !important;
+    border-top-right-radius: 0 !important;
+    border-bottom-right-radius: 0 !important;
+  }
+}
+
 /*
  * Full-bleed client top strip: continuous white under the fixed navbar, edge-to-edge
  * (including under the floating sidebar). Content is cleared via inner padding / spacer.

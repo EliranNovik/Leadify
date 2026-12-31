@@ -403,6 +403,62 @@ export async function linkUnconnectedWhatsAppMessagesToLead(
   return { updated, ids };
 }
 
+/** Timeline / modal: this lead's rows plus WhatsApp on the same number (dashed or not). */
+export async function fetchWhatsAppMessagesForLeadTimeline(
+  client: SupabaseClient,
+  opts: {
+    leadId?: string | null;
+    legacyId?: number | null;
+    phones?: Array<string | null | undefined>;
+    select?: string;
+    maxRows?: number;
+  },
+): Promise<any[]> {
+  const select = opts.select || '*';
+  const maxRows = opts.maxRows ?? 500;
+  const byId = new Map<number, any>();
+  const ingest = (rows: any[] | null | undefined) => {
+    for (const row of rows || []) {
+      const id = Number(row?.id);
+      if (Number.isFinite(id) && id > 0) byId.set(id, row);
+    }
+  };
+
+  if (opts.leadId) {
+    const { data } = await client
+      .from('whatsapp_messages')
+      .select(select)
+      .eq('lead_id', opts.leadId)
+      .order('sent_at', { ascending: false })
+      .limit(maxRows);
+    ingest(data);
+  } else if (opts.legacyId != null && !Number.isNaN(Number(opts.legacyId))) {
+    const { data } = await client
+      .from('whatsapp_messages')
+      .select(select)
+      .eq('legacy_id', opts.legacyId)
+      .order('sent_at', { ascending: false })
+      .limit(maxRows);
+    ingest(data);
+  }
+
+  const phones = [...new Set((opts.phones || []).map((value) => String(value || '').trim()).filter(Boolean))];
+  const primary = phones[0] || '';
+  if (primary) {
+    ingest(
+      await findWhatsAppMessagesMatchingPhone(client, primary, {
+        extraPhones: phones.slice(1),
+        select,
+        maxRows,
+      }),
+    );
+  }
+
+  return [...byId.values()].sort(
+    (a, b) => new Date(b?.sent_at || 0).getTime() - new Date(a?.sent_at || 0).getTime(),
+  );
+}
+
 /** Poll only messages newer than the newest loaded message in the open chat. */
 export async function fetchWhatsAppThreadNewerThan(
   client: SupabaseClient,

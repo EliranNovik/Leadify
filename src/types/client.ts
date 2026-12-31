@@ -56,6 +56,10 @@ export interface Client extends Lead {
   expert_id?: string;
   closer_id?: string;
   case_handler_id?: string;
+  /** Date the case must be submitted / dealt with */
+  case_deadline?: string | null;
+  /** Optional note shown when hovering the deadline badge */
+  case_deadline_note?: string | null;
   /** Collection manager (employee id); same as DB `meeting_collection_id` */
   meeting_collection_id?: string | number | null;
   /** Marketing officer (employee id) */

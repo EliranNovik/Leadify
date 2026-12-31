@@ -22,6 +22,20 @@ export function digitsOnlyPhone(phone: string | null | undefined): string {
   return String(phone || '').replace(/\D/g, '');
 }
 
+/** Strip dashes/spaces for CRM storage. Drops the extra Israeli trunk 0 after 972. */
+export function normalizePhoneForStorage(phone: string | null | undefined): string {
+  const raw = String(phone || '').trim();
+  if (!raw || INVALID_PHONE_MARKERS.has(raw.toLowerCase())) return '';
+  let digits = digitsOnlyPhone(raw);
+  if (!digits) return '';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('9720') && digits.length >= 13) {
+    digits = `972${digits.slice(4)}`;
+  }
+  if (raw.startsWith('+') || digits.startsWith('972')) return `+${digits}`;
+  return digits;
+}
+
 /**
  * Canonical WhatsApp digits (Israel defaults to 972).
  * Collapses the common extra trunk zero: 9720507825939 → 972507825939.

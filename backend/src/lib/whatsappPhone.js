@@ -17,6 +17,19 @@ function digitsOnlyPhone(phone) {
   return String(phone || '').replace(/\D/g, '');
 }
 
+function normalizePhoneForStorage(phone) {
+  const raw = String(phone || '').trim();
+  if (!raw || INVALID_PHONE_MARKERS.has(raw.toLowerCase())) return '';
+  let digits = digitsOnlyPhone(raw);
+  if (!digits) return '';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('9720') && digits.length >= 13) {
+    digits = `972${digits.slice(4)}`;
+  }
+  if (raw.startsWith('+') || digits.startsWith('972')) return `+${digits}`;
+  return digits;
+}
+
 function isDialableWhatsAppPhone(phone) {
   const raw = String(phone || '').trim();
   if (!raw || INVALID_PHONE_MARKERS.has(raw.toLowerCase())) return false;
@@ -111,14 +124,31 @@ function collectWhatsAppPhoneVariants(phones) {
   return [...new Set((phones || []).flatMap((phone) => whatsAppPhoneVariants(phone)))];
 }
 
+function whatsAppPhonesMatch(a, b) {
+  const ca = canonicalWhatsAppPhone(a);
+  const cb = canonicalWhatsAppPhone(b);
+  if (ca && cb && ca === cb) return true;
+  const da = digitsOnlyPhone(a);
+  const db = digitsOnlyPhone(b);
+  if (!da || !db) return false;
+  if (da === db) return true;
+  return (
+    da.length >= 8 &&
+    db.length >= 8 &&
+    (da.endsWith(db.slice(-8)) || db.endsWith(da.slice(-8)))
+  );
+}
+
 module.exports = {
   pickWhatsAppPhoneFromContactFields,
   toWhatsAppApiLanguageCode,
   digitsOnlyPhone,
+  normalizePhoneForStorage,
   canonicalWhatsAppPhone,
   isDialableWhatsAppPhone,
   normalizePhoneForWhatsApp,
   whatsAppPhoneLookupNeedle,
   whatsAppPhoneVariants,
   collectWhatsAppPhoneVariants,
+  whatsAppPhonesMatch,
 };

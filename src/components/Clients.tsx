@@ -19,6 +19,7 @@ import { handlingFieldsFromLead } from '../lib/handlingRoles';
 import { fetchAllLeads, fetchLatestLead, fetchLeadById, searchLeads, type CombinedLead } from '../lib/legacyLeadsApi';
 import {
   findDuplicateContacts as findDuplicateContactsApi,
+  duplicateContactsSessionKey,
   getDuplicateContactsStorageKey,
   persistDuplicateContactsCache,
   type DuplicateContactMatch,
@@ -3287,6 +3288,8 @@ const Clients: React.FC<ClientsProps> = ({
             currency_id,
             closer_id,
             case_handler_id,
+            case_deadline,
+            case_deadline_note,
             retainer_handler_id,
             client_support_id,
             submission_manager_id,
@@ -3447,6 +3450,8 @@ const Clients: React.FC<ClientsProps> = ({
               ? (getLegacyEmployeeDisplayFromJoin(data.handler_employee, data.case_handler_id) || 'Not assigned')
               : 'Not assigned',
             case_handler_id: data.case_handler_id || null, // Include case_handler_id for RolesTab
+            case_deadline: data.case_deadline || null,
+            case_deadline_note: data.case_deadline_note || null,
             scheduler: getLegacyEmployeeDisplayFromJoin(data.scheduler_employee, data.meeting_scheduler_id) || '---',
             manager: getLegacyEmployeeDisplayFromJoin(data.manager_employee, data.meeting_manager_id) || '---',
             expert: getLegacyEmployeeDisplayFromJoin(data.expert_employee, data.expert_id) || '---',
@@ -3907,7 +3912,7 @@ const Clients: React.FC<ClientsProps> = ({
               if (optimisticStage != null) persistClientData(clientForUi);
               setSelectedClient(clientForUi);
               // Restore duplicate contacts from cache if available, otherwise fetch
-              const dupKey = `clientsPage_duplicateContacts_${effectiveLeadNumber}`;
+              const dupKey = duplicateContactsSessionKey(effectiveLeadNumber);
               try {
                 const cachedDups = sessionStorage.getItem(dupKey);
                 if (cachedDups) {
@@ -4472,6 +4477,8 @@ const Clients: React.FC<ClientsProps> = ({
                   closer_id: legacyLead.closer_id || null, // Include closer_id for RolesTab
                   handler: handlerDisplayName,
                   case_handler_id: legacyLead.case_handler_id || null, // Include case_handler_id for RolesTab
+                  case_deadline: (legacyLead as any).case_deadline || null,
+                  case_deadline_note: (legacyLead as any).case_deadline_note || null,
                   scheduler: schedulerName,
                   manager: managerName,
                   expert: expertDisplayName,

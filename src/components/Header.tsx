@@ -49,6 +49,7 @@ import {
   DocumentTextIcon,
   PhotoIcon,
   TableCellsIcon,
+  CalendarDaysIcon,
 } from '@heroicons/react/24/outline';
 import { useMsal } from '@azure/msal-react';
 import { loginRequest } from '../msalConfig';
@@ -82,6 +83,9 @@ import { useMailboxReconnect } from '../contexts/MailboxReconnectContext';
 import { useAdminProfileBypass } from '../hooks/useAdminProfileBypass';
 import { useOptionalClockInGate } from '../hooks/useClockInGate';
 import { useUpcomingMeetingReminder } from '../hooks/useUpcomingMeetingReminder';
+import { useCaseDeadlineAlerts } from '../hooks/useCaseDeadlineAlerts';
+import CaseDeadlineDueModal from './CaseDeadlineDueModal';
+import { deadlineBellKey, deadlineModalKey, formatDeadlineTitle } from '../lib/caseDeadline';
 import UpcomingMeetingHeaderBadge from './UpcomingMeetingHeaderBadge';
 import MissingLeadAllocationHeaderBadge from './MissingLeadAllocationHeaderBadge';
 import UpcomingMeetingsModal from './UpcomingMeetingsModal';
@@ -199,7 +203,7 @@ const NOTIFICATION_DROPDOWN_WIDTH_MOBILE = 288;
 const NOTIFICATION_DROPDOWN_WIDTH_DESKTOP = 500;
 const NOTIFICATION_ROW_ICON_CLASS = 'w-5 h-5';
 
-type NotificationThemeFilter = 'all' | 'shared' | 'uploads' | 'whatsapp' | 'email' | 'rmq' | 'assignments';
+type NotificationThemeFilter = 'all' | 'shared' | 'uploads' | 'whatsapp' | 'email' | 'rmq' | 'assignments' | 'deadlines';
 
 interface RMQMessage {
   id: number;
@@ -392,7 +396,14 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
   const stageIdsReadyRef = useRef(false);
   const resolvingStageIdsRef = useRef<Promise<void> | null>(null);
 
-  const unreadCount = rmqUnreadCount + (isSuperUser ? whatsappLeadsUnreadCount : 0) + assignmentNotifications.length + (isSuperUser ? emailLeadUnreadCount : 0) + clientUploadNotifications.length + leadShareNotifications.length + documentShareNotifications.length;
+  const { bellAlerts: deadlineBellAlerts, modalAlerts: deadlineModalAlerts } = useCaseDeadlineAlerts({
+    enabled: !isExternalUser && !isLoadingExternal,
+    employeeId: currentUserEmployee?.id ?? currentUser?.employee_id ?? null,
+    displayNames: [currentUserEmployee?.display_name, currentUser?.full_name, userFullName].filter(Boolean) as string[],
+    dismissedKeys: seenAssignmentKeys,
+  });
+
+  const unreadCount = rmqUnreadCount + (isSuperUser ? whatsappLeadsUnreadCount : 0) + assignmentNotifications.length + deadlineBellAlerts.length + (isSuperUser ? emailLeadUnreadCount : 0) + clientUploadNotifications.length + leadShareNotifications.length + documentShareNotifications.length;
   const myWhatsAppUnreadCount = useMyWhatsAppUnreadCount();
 
   // Reactive theme detection
@@ -3077,6 +3088,9 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
         rememberAssignments(assignmentNotifications.map(notification => notification.key));
         setAssignmentNotifications([]);
       }
+      if (deadlineBellAlerts.length > 0) {
+        rememberAssignments(deadlineBellAlerts.map((alert) => deadlineBellKey(alert)));
+      }
       if (clientUploadNotifications.length > 0 && authContextUser?.id) {
         const ids = clientUploadNotifications.flatMap((n) => n.documentIds);
         setSeenClientUploadDocIds(rememberSeenClientUploadDocumentIds(authContextUser.id, ids));
@@ -3168,6 +3182,9 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
         rememberAssignments(assignmentNotifications.map(notification => notification.key));
         setAssignmentNotifications([]);
       }
+      if (deadlineBellAlerts.length > 0) {
+        rememberAssignments(deadlineBellAlerts.map((alert) => deadlineBellKey(alert)));
+      }
       if (clientUploadNotifications.length > 0 && currentUser?.id) {
         const ids = clientUploadNotifications.flatMap((n) => n.documentIds);
         setSeenClientUploadDocIds(rememberSeenClientUploadDocumentIds(currentUser.id, ids));
@@ -3236,6 +3253,11 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
       if (key.startsWith('assign:')) {
         const notification = assignmentNotifications.find((item) => `assign:${item.key}` === key);
         if (notification) dismissAssignmentNotification(notification);
+        continue;
+      }
+      if (key.startsWith('deadline:')) {
+        const alert = deadlineBellAlerts.find((item) => `deadline:${item.key}` === key);
+        if (alert) dismissDeadlineNotification(alert);
         continue;
       }
       if (key.startsWith('share:')) {
@@ -4057,6 +4079,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
     }
     tabs.push({ id: 'rmq', label: 'RMQ', count: rmqConversationNotifications.length, activeClass: isAltTheme ? 'bg-green-600 text-white' : 'bg-purple-600 text-white' });
     tabs.push({ id: 'assignments', label: 'Assigned', count: assignmentNotifications.length, activeClass: 'bg-orange-600 text-white' });
+    tabs.push({ id: 'deadlines', label: 'Deadlines', count: deadlineBellAlerts.length, activeClass: 'bg-red-600 text-white' });
     return tabs;
   }, [
     unreadCount,
@@ -4068,6 +4091,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
     emailLeadMessages.length,
     rmqConversationNotifications.length,
     assignmentNotifications.length,
+    deadlineBellAlerts.length,
     isAltTheme,
   ]);
 
@@ -4118,6 +4142,23 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
   const showAssignmentNotifications =
     notificationThemeFilter === 'assignments' ||
     (notificationThemeFilter === 'all' && assignmentNotifications.length > 0);
+  const showDeadlineNotifications =
+    notificationThemeFilter === 'deadlines' ||
+    (notificationThemeFilter === 'all' && deadlineBellAlerts.length > 0);
+
+  const dismissDeadlineNotification = (alert: (typeof deadlineBellAlerts)[number]) => {
+    rememberAssignments([deadlineBellKey(alert)]);
+  };
+
+  const handleDeadlineOpen = (alert: (typeof deadlineBellAlerts)[number]) => {
+    rememberAssignments([deadlineBellKey(alert)]);
+    setShowNotifications(false);
+    if (alert.leadRouteId) navigate(`/clients/${encodeURIComponent(alert.leadRouteId)}`);
+  };
+
+  const acknowledgeDeadlineModals = () => {
+    rememberAssignments(deadlineModalAlerts.map((alert) => deadlineModalKey(alert)));
+  };
 
   const dismissAssignmentNotification = (notification: AssignmentNotification) => {
     rememberAssignments([notification.key]);
@@ -6669,10 +6710,69 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
                     </div>
                   )}
 
+                  {showDeadlineNotifications && (
+                    <div>
+                      <div className="px-3 py-2.5">
+                        <span className="text-sm font-semibold text-red-800">Case deadlines</span>
+                      </div>
+                      {deadlineBellAlerts.length > 0 ? (
+                        <div className="divide-y divide-dotted divide-gray-200">
+                          {deadlineBellAlerts.map((alert) => {
+                            const notificationKey = `deadline:${alert.key}`;
+                            const isSelected = selectedNotificationKeys.has(notificationKey);
+                            return (
+                              <div key={alert.key} className="cursor-pointer">
+                                <div
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-pressed={notificationSelectMode ? isSelected : undefined}
+                                  onClick={() => runOrSelectNotification(notificationKey, () => handleDeadlineOpen(alert))}
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'Enter' || event.key === ' ') {
+                                      event.preventDefault();
+                                      runOrSelectNotification(notificationKey, () => handleDeadlineOpen(alert));
+                                    }
+                                  }}
+                                  className={`w-full text-left p-4 transition-colors duration-200 hover:bg-red-50 ${isSelected ? 'bg-gray-100 dark:bg-base-300' : ''}`}
+                                >
+                                  <div className="flex items-start gap-3">
+                                    {renderNotificationSelectControl(notificationKey)}
+                                    <div className="flex-shrink-0 pt-0.5">
+                                      <CalendarDaysIcon className={`${NOTIFICATION_ROW_ICON_CLASS} ${alert.tone === 'red' ? 'text-red-600' : 'text-orange-600'}`} />
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                      <p className="text-sm leading-relaxed pr-1">
+                                        <span className="font-semibold text-gray-900">
+                                          {alert.leadNumber} {alert.leadName}
+                                        </span>
+                                        <span className="text-gray-500"> · </span>
+                                        <span className="font-semibold text-gray-900">
+                                          {formatDeadlineTitle(alert.daysUntil)}
+                                        </span>
+                                      </p>
+                                      {alert.note ? (
+                                        <p className="mt-1 text-xs text-gray-500 line-clamp-2">{alert.note}</p>
+                                      ) : null}
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="p-6 text-center text-gray-500">
+                          <p className="text-sm">No upcoming deadlines</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Empty state - only show if no messages at all */}
                   {rmqMessages.length === 0 &&
                     (isSuperUser ? (whatsappLeadsMessages.length === 0 && emailLeadMessages.length === 0) : true) &&
                     assignmentNotifications.length === 0 &&
+                    deadlineBellAlerts.length === 0 &&
                     clientUploadNotifications.length === 0 &&
                     leadShareNotifications.length === 0 &&
                     !showRmqAiPromoNotification &&
@@ -6809,6 +6909,12 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick, onSearchClick, isSearchOpe
         open={showUpcomingMeetingsModal}
         onClose={() => setShowUpcomingMeetingsModal(false)}
         meetings={upcomingMeetings}
+      />
+
+      <CaseDeadlineDueModal
+        open={deadlineModalAlerts.length > 0}
+        alerts={deadlineModalAlerts}
+        onClose={acknowledgeDeadlineModals}
       />
 
       {isSuperUser && (

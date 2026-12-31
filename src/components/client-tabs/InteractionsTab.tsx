@@ -44,7 +44,8 @@ import { Paperclip, SendHorizontal } from 'lucide-react';
 import { BookmarkIcon as BookmarkIconSolid } from '@heroicons/react/24/solid';
 import { FaWhatsapp } from 'react-icons/fa';
 import { supabase } from '../../lib/supabase';
-import { fetchWhatsAppRowsPaged } from '../../lib/whatsappChatMessages';
+import { fetchWhatsAppMessagesForLeadTimeline } from '../../lib/whatsappChatMessages';
+import { canonicalWhatsAppPhone, whatsAppPhonesMatch } from '../../lib/whatsappPhone';
 import { fetchAiMessageSuggestion } from '../../lib/aiMessageSuggestion';
 import { useRealtimeRefresh, type RealtimeChangePayload } from '../../hooks/useRealtimeRefresh';
 import { toast } from 'react-hot-toast';
@@ -1184,10 +1185,10 @@ function timelineRowsToModalEmails(rows: Interaction[]): any[] {
     });
 }
 
-/** True when a realtime row belongs to the open lead (by id, or by a known email address). */
+/** True when a realtime row belongs to the open lead (by id, email, or shared WhatsApp number). */
 function interactionPayloadMatchesLead(
   payload: RealtimeChangePayload,
-  lead: { id: string; emails: Set<string> },
+  lead: { id: string; emails: Set<string>; phones?: string[] },
   opts?: { leadsTable?: boolean },
 ): boolean {
   const row = (payload?.new ?? payload?.old) as Record<string, unknown> | null | undefined;
@@ -1204,8 +1205,13 @@ function interactionPayloadMatchesLead(
   const linked = [row.lead_id, row.legacy_id, row.client_id]
     .filter((value) => value != null && String(value).trim() !== '')
     .map((value) => String(value).toLowerCase());
-  if (linked.length > 0) {
-    return linked.some((value) => value === leadIdStripped || value === leadIdRaw.toLowerCase());
+  if (linked.some((value) => value === leadIdStripped || value === leadIdRaw.toLowerCase())) {
+    return true;
+  }
+
+  const storedPhone = row.phone_number != null ? String(row.phone_number) : '';
+  if (storedPhone && (lead.phones || []).some((phone) => whatsAppPhonesMatch(storedPhone, phone))) {
+    return true;
   }
 
   const blob = [row.sender_email, row.recipient_list, row.email, row.source, row.destination]
@@ -1217,6 +1223,15 @@ function interactionPayloadMatchesLead(
     if (email && blob.includes(email)) return true;
   }
   return false;
+}
+
+function phonesForLeadWhatsApp(client: { phone?: string | null; mobile?: string | null } | null | undefined, contacts: Array<{ phone?: string | null; mobile?: string | null }> = []) {
+  return [
+    client?.phone,
+    client?.mobile,
+    ...contacts.map((contact) => contact?.phone),
+    ...contacts.map((contact) => contact?.mobile),
+  ];
 }
 
 /** Survives Strict Mode remounts — prevents duplicate full timeline fetches per lead. */
@@ -1638,9 +1653,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   const fetchInteractionsRef = useRef<((opts?: { bypassCache?: boolean; quiet?: boolean }) => Promise<void> | void) | null>(null);
   const fetchEmailsForModalRef = useRef<(() => Promise<void> | void) | null>(null);
   /** Lead id + known addresses so realtime events can be matched without a server-side filter. */
-  const liveLeadMatchRef = useRef<{ id: string; emails: Set<string> }>({
+  const liveLeadMatchRef = useRef<{ id: string; emails: Set<string>; phones: string[] }>({
     id: String(client?.id ?? ''),
     emails: new Set<string>(),
+    phones: phonesForLeadWhatsApp(client),
   });
   liveLeadMatchRef.current.id = String(client?.id ?? '');
   const emailModalOpenLiveRef = useRef(false);
@@ -2179,8 +2195,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     add(client?.email);
     add((client as { secondary_email?: string | null })?.secondary_email);
     for (const contact of leadContacts) add(contact.email);
-    liveLeadMatchRef.current = { id: String(client?.id ?? ''), emails };
-  }, [client?.id, client?.email, leadContacts]);
+    liveLeadMatchRef.current = {
+      id: String(client?.id ?? ''),
+      emails,
+      phones: phonesForLeadWhatsApp(client, leadContacts),
+    };
+  }, [client?.id, client?.email, client?.phone, client?.mobile, leadContacts]);
   const leadContactsRef = useRef<ContactInfo[]>([]);
   useEffect(() => {
     leadContactsRef.current = leadContacts;
@@ -4387,11 +4407,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       if (!client?.id) return;
 
       const isLegacyLead = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
-      const data = isLegacyLead
-        ? await fetchWhatsAppRowsPaged(supabase, {
-            legacyId: parseInt(client.id.replace('legacy_', ''), 10),
-          })
-        : await fetchWhatsAppRowsPaged(supabase, { leadId: String(client.id) });
+      const data = await fetchWhatsAppMessagesForLeadTimeline(supabase, {
+        leadId: isLegacyLead ? null : String(client.id),
+        legacyId: isLegacyLead ? parseInt(client.id.replace('legacy_', ''), 10) : null,
+        phones: phonesForLeadWhatsApp(client, leadContactsRef.current),
+      });
       setWhatsAppMessages(data);
     }
     if (isWhatsAppOpen) {
@@ -4405,11 +4425,11 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
 
     const interval = setInterval(async () => {
       const isLegacyLead = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
-      const data = isLegacyLead
-        ? await fetchWhatsAppRowsPaged(supabase, {
-            legacyId: parseInt(client.id.replace('legacy_', ''), 10),
-          })
-        : await fetchWhatsAppRowsPaged(supabase, { leadId: String(client.id) });
+      const data = await fetchWhatsAppMessagesForLeadTimeline(supabase, {
+        leadId: isLegacyLead ? null : String(client.id),
+        legacyId: isLegacyLead ? parseInt(client.id.replace('legacy_', ''), 10) : null,
+        phones: phonesForLeadWhatsApp(client, leadContactsRef.current),
+      });
       setWhatsAppMessages(data);
     }, 5000);
 
@@ -4482,7 +4502,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         body: JSON.stringify({
           leadId: client.id,
           message: whatsAppInput.trim(),
-          phoneNumber: client.phone || client.mobile,
+          phoneNumber: canonicalWhatsAppPhone(client.phone || client.mobile) || client.phone || client.mobile,
           sender_name: senderName
         }),
       });
@@ -4512,18 +4532,12 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       
       // Refetch messages - handle both new and legacy leads
       const isLegacyLead = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
-      let query = supabase.from('whatsapp_messages').select('*');
-      if (isLegacyLead) {
-        const legacyId = parseInt(client.id.replace('legacy_', ''));
-        query = query.eq('legacy_id', legacyId);
-      } else {
-        query = query.eq('lead_id', client.id);
-      }
-      
-      const { data, error } = await query.order('sent_at', { ascending: true });
-      if (!error && data) {
-        setWhatsAppMessages(data);
-      }
+      const data = await fetchWhatsAppMessagesForLeadTimeline(supabase, {
+        leadId: isLegacyLead ? null : String(client.id),
+        legacyId: isLegacyLead ? parseInt(client.id.replace('legacy_', ''), 10) : null,
+        phones: phonesForLeadWhatsApp(client, leadContactsRef.current),
+      });
+      setWhatsAppMessages(data);
       
       // Stage evaluation is handled automatically by database triggers
       
@@ -4665,7 +4679,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       formData.append('file', selectedFile);
       formData.append('leadId', client.id);
       if (client.phone || client.mobile) {
-        formData.append('phoneNumber', String(client.phone || client.mobile));
+        formData.append(
+          'phoneNumber',
+          canonicalWhatsAppPhone(client.phone || client.mobile) || String(client.phone || client.mobile),
+        );
       }
 
       // Upload media to WhatsApp
@@ -4695,7 +4712,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           mediaUrl: uploadResult.mediaId,
           mediaType: mediaType,
           caption: whatsAppInput.trim() || undefined,
-          phoneNumber: client.phone || client.mobile,
+          phoneNumber: canonicalWhatsAppPhone(client.phone || client.mobile) || client.phone || client.mobile,
           sender_name: senderName
         }),
       });
@@ -4738,20 +4755,13 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
     setSelectedFile(null);
     setUploadingMedia(false);
     
-    // Refetch messages to update the display
     const isLegacyLead = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
-    let query = supabase.from('whatsapp_messages').select('*');
-    if (isLegacyLead) {
-      const legacyId = parseInt(client.id.replace('legacy_', ''));
-      query = query.eq('legacy_id', legacyId);
-    } else {
-      query = query.eq('lead_id', client.id);
-    }
-    
-    const { data, error } = await query.order('sent_at', { ascending: true });
-    if (!error && data) {
-      setWhatsAppMessages(data);
-    }
+    const data = await fetchWhatsAppMessagesForLeadTimeline(supabase, {
+      leadId: isLegacyLead ? null : String(client.id),
+      legacyId: isLegacyLead ? parseInt(client.id.replace('legacy_', ''), 10) : null,
+      phones: phonesForLeadWhatsApp(client, leadContactsRef.current),
+    });
+    setWhatsAppMessages(data);
     
     // Stage evaluation is handled automatically by database triggers
     
@@ -4979,45 +4989,15 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           client?.id
             ? (async () => {
                 try {
-                  let query = supabase
-                    .from('whatsapp_messages')
-                    .select(
-                      'id, sent_at, sender_name, direction, message, whatsapp_status, error_message, contact_id, lead_id, legacy_id, phone_number, template_id, media_url, media_id, message_type, media_filename, media_mime_type, caption, whatsapp_message_id, business_phone_number_id'
-                    )
-                    .limit(FETCH_BATCH_SIZE);
-                  if (isLegacyLead) {
-                    if (legacyId === null) {
-                      return { data: [], error: null };
-                    }
-                    query = query.eq('legacy_id', legacyId);
-                  } else {
-                    query = query.eq('lead_id', client.id);
-                  }
-                  let { data, error } = await query.order('sent_at', { ascending: false });
-                  if (!error && (data?.length ?? 0) === 0) {
-                    const contactIds = contactsForFetch
-                      .map((c: any) => Number(c?.id))
-                      .filter((id: number) => Number.isFinite(id) && id > 0)
-                      .slice(0, 20);
-                    if (contactIds.length) {
-                      const byContact = await supabase
-                        .from('whatsapp_messages')
-                        .select(
-                          'id, sent_at, sender_name, direction, message, whatsapp_status, error_message, contact_id, lead_id, legacy_id, phone_number, template_id, media_url, media_id, message_type, media_filename, media_mime_type, caption, whatsapp_message_id, business_phone_number_id'
-                        )
-                        .in('contact_id', contactIds)
-                        .limit(FETCH_BATCH_SIZE)
-                        .order('sent_at', { ascending: false });
-                      data = (byContact.data || []).filter((row: any) => {
-                        if (isLegacyLead) {
-                          return Number(row.legacy_id) === Number(legacyId);
-                        }
-                        return String(row.lead_id || '') === String(client.id);
-                      });
-                      error = byContact.error;
-                    }
-                  }
-                  return { data: data || [], error };
+                  const data = await fetchWhatsAppMessagesForLeadTimeline(supabase, {
+                    leadId: isLegacyLead ? null : String(client.id),
+                    legacyId: isLegacyLead ? legacyId : null,
+                    phones: phonesForLeadWhatsApp(client, contactsForFetch),
+                    select:
+                      'id, sent_at, sender_name, direction, message, whatsapp_status, error_message, contact_id, lead_id, legacy_id, phone_number, template_id, media_url, media_id, message_type, media_filename, media_mime_type, caption, whatsapp_message_id, business_phone_number_id',
+                    maxRows: FETCH_BATCH_SIZE,
+                  });
+                  return { data, error: null };
                 } catch (err) {
                   return { data: [], error: err };
                 }

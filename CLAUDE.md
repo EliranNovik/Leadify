@@ -138,6 +138,13 @@ OPENAI_API_KEY= (set in Supabase dashboard)
 # BOI_RATES_SYNC_CRON_SECRET=… + POST header x-cron-secret (6:00 Asia/Jerusalem via Dashboard cron or backend scheduler)
 # ENABLE_BOI_RATES_SCHEDULER=true  BOI_RATES_SYNC_HOUR_JERUSALEM=6
 
+# Case deadline reminders to the assigned handler (RMQ + Header bell; 08:00–10:59 Asia/Jerusalem)
+# ENABLE_CASE_DEADLINE_REMINDER_SCHEDULER=true
+# CASE_DEADLINE_REMINDER_HOUR_JERUSALEM=8
+# CASE_DEADLINE_REMINDER_END_HOUR_JERUSALEM=10
+# Optional: CASE_DEADLINE_RMQ_SENDER_USER_ID=… (users.id; falls back to USER_ID then first superuser)
+# CASE_DEADLINE_REMINDER_CRON_SECRET=… + POST /api/case-deadline-reminders/run header x-cron-secret
+
 # Daily handler New / Re-assigned cases digest (10:00 Asia/Jerusalem, misc_emailtemplate 194)
 # Sends from the same connected mailbox as payment receipts (PAYMENT_CONFIRMATION_MAILBOX_USER_ID)
 # ENABLE_HANDLER_NEW_CASES_DIGEST_SCHEDULER=true

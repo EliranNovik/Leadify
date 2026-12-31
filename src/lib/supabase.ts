@@ -1111,6 +1111,10 @@ export interface Lead {
   whatsapp_timestamp?: string | null;
   /** When the WhatsApp 24h reply window closes (written by PEX). */
   wa_window_expires_at?: string | null;
+  /** Date the case must be submitted / dealt with */
+  case_deadline?: string | null;
+  /** Optional note shown when hovering the deadline badge */
+  case_deadline_note?: string | null;
 }
 
 export interface Meeting {

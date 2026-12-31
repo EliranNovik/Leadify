@@ -67,6 +67,8 @@ export type MobileBottomSheetProps = {
   subtitle?: React.ReactNode;
   headerRight?: React.ReactNode;
   footer?: React.ReactNode;
+  /** Desktop drawer-right: content docked to the left of the sheet. */
+  sideLeft?: React.ReactNode;
   children: React.ReactNode;
   zIndex?: number;
   /** Nearly full viewport height on mobile */
@@ -111,6 +113,7 @@ export default function MobileBottomSheet({
   subtitle,
   headerRight,
   footer,
+  sideLeft,
   children,
   zIndex = 100,
   mobileFullHeight = false,
@@ -439,12 +442,13 @@ export default function MobileBottomSheet({
     : isDrawerRight
       ? 'max-md:items-end md:items-stretch md:justify-end'
       : 'max-md:items-end md:items-center md:justify-center md:p-4';
+  const showSideLeft = Boolean(sideLeft) && isDrawerRight && !isMobile;
   const sheetLayoutClass = useMobileFullPage
     ? 'rounded-none border-0 max-w-none w-full h-full max-h-full max-md:rounded-none max-md:border-0'
     : desktopFullScreen
       ? 'md:rounded-none md:border-0 md:max-w-none md:w-full md:h-full md:max-h-full'
       : isDrawerRight
-        ? 'md:ml-auto md:h-full md:max-h-full md:max-w-md md:w-full md:rounded-none md:border-l md:border-t-0'
+        ? `${showSideLeft ? 'md:w-[min(100%,24rem)]' : 'md:ml-auto md:w-full'} md:h-full md:max-h-full md:max-w-md md:rounded-none md:border-l md:border-t-0`
         : 'md:rounded-2xl md:border md:border-base-200/80 md:max-w-3xl md:max-h-[90vh] md:transition-all md:duration-200 md:ease-out';
   const desktopCenterMotion = !isDrawerRight && !isMobile
     ? entered
@@ -492,71 +496,87 @@ export default function MobileBottomSheet({
       />
       <div className={`fixed inset-0 flex pointer-events-none ${outerPositionClass}`}>
         <div
-          ref={sheetRef}
-          className={`pointer-events-auto flex w-full flex-col overflow-hidden bg-base-100 shadow-2xl border-base-200 max-md:rounded-t-3xl max-md:border-0 max-md:max-h-none transition-[transform,opacity] duration-300 ease-out ${sheetLayoutClass} ${desktopCenterMotion} ${mobileFullPageMotion} ${sheetClassName}`}
-          style={mobileSheetStyle || sheetStyle ? { ...mobileSheetStyle, ...sheetStyle } : undefined}
-          onClick={(e) => e.stopPropagation()}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={titleId}
-          onTouchStart={useMobileFullPage ? undefined : onTouchStart}
-          onTouchEnd={useMobileFullPage ? undefined : onTouchEnd}
-          onTouchCancel={useMobileFullPage ? undefined : onTouchEnd}
+          className={
+            showSideLeft
+              ? 'relative pointer-events-auto ml-auto flex h-full max-h-full w-fit max-w-full flex-col'
+              : 'contents'
+          }
         >
-          {!hideDragHandle && !useMobileFullPage && (
+          {showSideLeft ? (
             <div
-              data-sheet-handle
-              className="md:hidden flex shrink-0 justify-center pt-3 pb-1 touch-none cursor-grab active:cursor-grabbing"
-              aria-hidden="true"
-            >
-              <div className="h-1.5 w-12 rounded-full bg-base-300" />
-            </div>
-          )}
-
-          {showHeader && (
-            <div
-              data-sheet-handle
-              data-sheet-header
-              className={`flex shrink-0 items-start justify-between gap-3 bg-base-100 px-4 py-3.5 max-md:!border-0 max-md:!shadow-none md:border-b md:border-base-200/80 md:px-6 md:py-4 ${headerClassName}`}
-              style={isMobile ? { border: 'none', boxShadow: 'none' } : undefined}
-            >
-              <div className="min-w-0 flex-1">
-                {title && (
-                  <h2 id={titleId} className="text-lg font-semibold tracking-tight text-base-content md:text-xl">
-                    {title}
-                  </h2>
-                )}
-                {subtitle && (
-                  <p className="mt-1 text-sm text-base-content/55">{subtitle}</p>
-                )}
-              </div>
-              {headerRight ? (
-                <div className="flex shrink-0 items-center gap-1" data-sheet-no-drag>
-                  {headerRight}
-                </div>
-              ) : null}
-            </div>
-          )}
-
-          <div
-            ref={contentRef}
-            className={`scrollbar-hide min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain ${contentClassName}`}
-            data-sheet-scroll
-            style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
-          >
-            {children}
-          </div>
-
-          {footer && (
-            <div
-              className={`shrink-0 bg-base-100 pb-[max(1rem,env(safe-area-inset-bottom,0px))] max-md:!border-0 max-md:!shadow-none md:border-t md:border-base-200/80 md:bg-base-100/95 md:backdrop-blur-sm ${footerClassName}`}
+              className="pointer-events-auto absolute right-full top-1/2 z-20 -translate-y-1/2"
               data-sheet-no-drag
-              data-sheet-footer
-              style={isMobile ? { border: 'none', boxShadow: 'none' } : undefined}
             >
-              {footer}
+              {sideLeft}
             </div>
-          )}
+          ) : null}
+          <div
+            ref={sheetRef}
+            className={`pointer-events-auto flex w-full flex-col overflow-hidden bg-base-100 shadow-2xl border-base-200 max-md:rounded-t-3xl max-md:border-0 max-md:max-h-none transition-[transform,opacity] duration-300 ease-out ${sheetLayoutClass} ${desktopCenterMotion} ${mobileFullPageMotion} ${sheetClassName}`}
+            style={mobileSheetStyle || sheetStyle ? { ...mobileSheetStyle, ...sheetStyle } : undefined}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            onTouchStart={useMobileFullPage ? undefined : onTouchStart}
+            onTouchEnd={useMobileFullPage ? undefined : onTouchEnd}
+            onTouchCancel={useMobileFullPage ? undefined : onTouchEnd}
+          >
+            {!hideDragHandle && !useMobileFullPage && (
+              <div
+                data-sheet-handle
+                className="md:hidden flex shrink-0 justify-center pt-3 pb-1 touch-none cursor-grab active:cursor-grabbing"
+                aria-hidden="true"
+              >
+                <div className="h-1.5 w-12 rounded-full bg-base-300" />
+              </div>
+            )}
+
+            {showHeader && (
+              <div
+                data-sheet-handle
+                data-sheet-header
+                className={`flex shrink-0 items-start justify-between gap-3 bg-base-100 px-4 py-3.5 max-md:!border-0 max-md:!shadow-none md:border-b md:border-base-200/80 md:px-6 md:py-4 ${headerClassName}`}
+                style={isMobile ? { border: 'none', boxShadow: 'none' } : undefined}
+              >
+                <div className="min-w-0 flex-1">
+                  {title && (
+                    <h2 id={titleId} className="text-lg font-semibold tracking-tight text-base-content md:text-xl">
+                      {title}
+                    </h2>
+                  )}
+                  {subtitle && (
+                    <p className="mt-1 text-sm text-base-content/55">{subtitle}</p>
+                  )}
+                </div>
+                {headerRight ? (
+                  <div className="flex shrink-0 items-center gap-1" data-sheet-no-drag>
+                    {headerRight}
+                  </div>
+                ) : null}
+              </div>
+            )}
+
+            <div
+              ref={contentRef}
+              className={`scrollbar-hide min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain ${contentClassName}`}
+              data-sheet-scroll
+              style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
+            >
+              {children}
+            </div>
+
+            {footer && (
+              <div
+                className={`shrink-0 bg-base-100 pb-[max(1rem,env(safe-area-inset-bottom,0px))] max-md:!border-0 max-md:!shadow-none md:border-t md:border-base-200/80 md:bg-base-100/95 md:backdrop-blur-sm ${footerClassName}`}
+                data-sheet-no-drag
+                data-sheet-footer
+                style={isMobile ? { border: 'none', boxShadow: 'none' } : undefined}
+              >
+                {footer}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>,

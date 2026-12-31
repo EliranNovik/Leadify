@@ -26,6 +26,7 @@ import { getFrontendBaseUrl } from '../../lib/api';
 import ContactProfileAvatar from '../ContactProfileAvatar';
 import { useContactProfileImageUrls } from '../../hooks/useContactProfileImageUrls';
 import { ClientTabPageHeader } from './ClientTabPageHeader';
+import { normalizePhoneForStorage } from '../../lib/whatsappPhone';
 import ContactPoaSection from '../poa/ContactPoaSection';
 
 // Function to clean HTML content and make it readable
@@ -997,8 +998,10 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
   // Helper function to format phone number for display
   const formatPhoneNumber = (countryCode: string, number: string) => {
     if (!number || number.trim() === '') return '';
-    return `${countryCode}${number}`;
+    return normalizePhoneForStorage(`${countryCode}${number}`);
   };
+
+  const phoneForSave = (value?: string | null) => normalizePhoneForStorage(value) || null;
 
   const copyContactField = (value: string | undefined | null, label: string) => {
     const text = value?.trim();
@@ -2450,8 +2453,8 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
           .from('leads_contact')
           .update({
             name: editedMainContact.name,
-            mobile: editedMainContact.mobile || null,
-            phone: editedMainContact.phone || null,
+            mobile: phoneForSave(editedMainContact.mobile),
+            phone: phoneForSave(editedMainContact.phone),
             email: editedMainContact.email || null,
             id_passport: editedMainContact.id_passport?.trim() || null,
             address: contactAddressForSave(editedMainContact.address),
@@ -2472,8 +2475,8 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
           .from('leads_lead')
           .update({
             name: editedMainContact.name,
-            mobile: editedMainContact.mobile || null,
-            phone: editedMainContact.phone || null,
+            mobile: phoneForSave(editedMainContact.mobile),
+            phone: phoneForSave(editedMainContact.phone),
             email: editedMainContact.email || null
             // Note: country_id doesn't exist in leads_lead table, so we don't update it
           })
@@ -2534,8 +2537,8 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
           .from('leads_contact')
           .update({
             name: editedMainContact.name,
-            mobile: editedMainContact.mobile || null,
-            phone: editedMainContact.phone || null,
+            mobile: phoneForSave(editedMainContact.mobile),
+            phone: phoneForSave(editedMainContact.phone),
             email: editedMainContact.email || null,
             id_passport: editedMainContact.id_passport?.trim() || null,
             address: contactAddressForSave(editedMainContact.address),
@@ -2556,8 +2559,8 @@ const ContactInfoTab: React.FC<ClientTabProps> = ({ client, onClientUpdate }) =>
           .from('leads')
           .update({
             name: editedMainContact.name,
-            mobile: editedMainContact.mobile || null,
-            phone: editedMainContact.phone || null,
+            mobile: phoneForSave(editedMainContact.mobile),
+            phone: phoneForSave(editedMainContact.phone),
             email: editedMainContact.email || null,
             country_id: editedMainContact.country_id || null
           })

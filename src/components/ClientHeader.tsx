@@ -65,6 +65,12 @@ import {
 } from '../lib/handlingRoles';
 import { addLeadSubmissionManager } from '../lib/leadSubmissionManagers';
 import HandlingStageChip from './HandlingStageChip';
+import CaseDeadlineBadge from './CaseDeadlineBadge';
+import {
+    caseDeadlineTone,
+    daysUntilDeadline,
+    normalizeDeadlineDate,
+} from '../lib/caseDeadline';
 import {
     prefetchEmployeePhotos,
     resolveEmployeePhotoUrl,
@@ -703,12 +709,12 @@ const HEADER_ACTION_BAR_TIMELINE_BTN =
 const HEADER_ACTION_BAR_HISTORY_BTN =
     `${HEADER_ACTION_BAR_ROUND_BADGE} hover:!bg-slate-100 hover:text-slate-800 dark:hover:!bg-slate-700/55 dark:hover:text-slate-100`;
 
-/** Round badge for the header actions menu trigger (aligned with meta chips). */
+/** Round badge for the header actions menu trigger — a step darker than the meta chips beside it. */
 const HEADER_ACTIONS_MENU_TRIGGER =
-    'btn btn-circle btn-ghost aspect-square pointer-events-auto relative z-[1] !h-10 !w-10 !min-h-10 !min-w-10 !max-h-10 !max-w-10 shrink-0 !overflow-visible border border-neutral-200 !bg-white !p-0 text-black shadow-sm transition-colors duration-150 hover:!bg-neutral-100 sm:!h-11 sm:!w-11 sm:!min-h-11 sm:!min-w-11';
+    'inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-0 bg-gray-200 p-0 text-gray-600 shadow-none outline-none ring-0 transition-colors duration-150 hover:bg-gray-300 focus-visible:outline-none dark:bg-base-300 dark:text-base-content/70 dark:hover:bg-base-content/20';
 
 const HEADER_ACTIONS_MENU_TRIGGER_CONNECTED =
-    'btn btn-circle btn-ghost aspect-square pointer-events-auto relative z-[1] !h-9 !w-9 !min-h-9 !min-w-9 !max-h-9 !max-w-9 shrink-0 !overflow-visible border-0 !bg-neutral-200 !p-0 text-black shadow-none transition-colors duration-150 hover:!bg-neutral-300';
+    'inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-0 bg-gray-200 p-0 text-gray-600 shadow-none outline-none ring-0 transition-colors duration-150 hover:bg-gray-300 focus-visible:outline-none dark:bg-base-300 dark:text-base-content/70 dark:hover:bg-base-content/20';
 
 const HEADER_ACTIONS_FAB_BTN =
     'btn btn-circle btn-ghost aspect-square relative !h-11 !w-11 !min-h-11 !min-w-11 !max-h-11 !max-w-11 shrink-0 !overflow-visible !p-0 shadow-md backdrop-blur-md transition-none';
@@ -826,6 +832,9 @@ const ACTIONS_DRAWER_DELETE_BTN =
 const ACTIONS_DRAWER_FOOTER_BTN =
     'group/footer-badge flex min-w-0 flex-1 flex-nowrap items-center justify-start gap-2 overflow-visible rounded-xl px-1 py-1 text-left transition-colors';
 
+const ACTIONS_DRAWER_SIDE_BTN =
+    'group/footer-badge flex w-[4.75rem] flex-col items-center gap-1 rounded-xl px-1 py-1.5 text-center transition-colors hover:bg-neutral-50';
+
 const ACTIONS_DRAWER_FOOTER_ICON =
     'flex h-12 w-12 shrink-0 items-center justify-center rounded-full !text-white transition-transform duration-200 ease-out group-hover/footer-badge:scale-125';
 
@@ -834,11 +843,19 @@ const ACTIONS_DRAWER_FOOTER_ICON_GLYPH = 'h-7 w-7';
 const ACTIONS_DRAWER_FOOTER_LABEL =
     'min-w-0 text-[12px] font-semibold leading-tight text-neutral-700';
 
+const ACTIONS_DRAWER_SIDE_LABEL =
+    'w-full text-center text-[11px] font-semibold leading-tight text-neutral-700';
+
 const MORE_ACTIONS_SECTION_LABEL =
     'px-1 text-[11px] font-semibold uppercase tracking-[0.14em] !text-gray-400';
 
 const MORE_ACTIONS_SHEET_ITEM =
-    'client-actions-drawer-item group flex w-full items-center gap-3 rounded-xl border border-transparent px-3 py-3 text-left text-[15px] font-medium leading-snug text-black';
+    'client-actions-drawer-item group flex w-full items-center gap-3 rounded-none border-0 bg-transparent px-3.5 py-3 text-left text-[15px] font-medium leading-snug text-black hover:bg-neutral-50';
+
+const ACTIONS_DRAWER_WHITE_BOX =
+    'overflow-hidden rounded-2xl bg-white shadow-sm';
+
+const ACTIONS_DRAWER_DIVIDE = 'divide-y divide-neutral-100';
 
 const MORE_ACTIONS_ICON_BOX =
     'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-transform duration-200 ease-out group-hover:scale-125';
@@ -1118,9 +1135,15 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     const subEffortsProvisionKeyRef = useRef<string | null>(null);
     const subEffortsFetchInFlightRef = useRef(false);
     const [editLeadDrawerOpen, setEditLeadDrawerOpen] = useState(false);
+    const [deadlinePatch, setDeadlinePatch] = useState<{
+        case_deadline: string | null;
+        case_deadline_note: string | null;
+    } | null>(null);
+    const [deadlineEditorOpen, setDeadlineEditorOpen] = useState(false);
     const [clientPortalModalOpen, setClientPortalModalOpen] = useState(false);
     const [moreActionsSheetOpen, setMoreActionsSheetOpen] = useState(false);
     const [headerActionsMenuOpen, setHeaderActionsMenuOpen] = useState(false);
+    const [contactDropdownOpen, setContactDropdownOpen] = useState(false);
     const [sharePanelOpen, setSharePanelOpen] = useState(false);
     const [shareSearch, setShareSearch] = useState('');
     const [shareSelectedEmployeeId, setShareSelectedEmployeeId] = useState<number | null>(null);
@@ -1128,10 +1151,12 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
     const [currentShareEmployeeId, setCurrentShareEmployeeId] = useState<number | null>(null);
     const [inactiveNotesExpanded, setInactiveNotesExpanded] = useState(false);
     const headerActionsMenuRef = useRef<HTMLDivElement | null>(null);
+    const contactDropdownRef = useRef<HTMLDivElement | null>(null);
 
     const closeMoreActionsSheet = useCallback(() => setMoreActionsSheetOpen(false), []);
     const closeHeaderActionsMenu = useCallback(() => {
         setHeaderActionsMenuOpen(false);
+        setContactDropdownOpen(false);
         setSharePanelOpen(false);
         setShareSearch('');
         setShareSelectedEmployeeId(null);
@@ -1140,6 +1165,17 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         () => setHeaderActionsMenuOpen((open) => !open),
         [],
     );
+
+    useEffect(() => {
+        if (!contactDropdownOpen) return;
+        const onPointerDown = (event: MouseEvent) => {
+            if (!contactDropdownRef.current?.contains(event.target as Node)) {
+                setContactDropdownOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', onPointerDown);
+        return () => document.removeEventListener('mousedown', onPointerDown);
+    }, [contactDropdownOpen]);
 
     const setEditLeadDrawerOpenState = useCallback(
         (open: boolean) => {
@@ -1227,6 +1263,8 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         setOverBudgetGateOpen(false);
         setBudgetExtensionRequestOpen(false);
         overBudgetGateShownForLeadRef.current = null;
+        setDeadlinePatch(null);
+        setDeadlineEditorOpen(false);
     }, [selectedClient?.id]);
 
     useEffect(() => {
@@ -3612,6 +3650,77 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         setIsDuplicateDropdownOpen(false);
     };
 
+    const deadlineClient = useMemo(
+        () => ({
+            ...selectedClient,
+            case_deadline: deadlinePatch?.case_deadline ?? selectedClient?.case_deadline ?? null,
+            case_deadline_note: deadlinePatch?.case_deadline_note ?? selectedClient?.case_deadline_note ?? null,
+        }),
+        [selectedClient, deadlinePatch],
+    );
+
+    const deadlineSaved = Boolean(normalizeDeadlineDate(deadlineClient?.case_deadline));
+    const deadlineDaysUntil = daysUntilDeadline(deadlineClient?.case_deadline);
+    const deadlineTone = caseDeadlineTone(deadlineDaysUntil);
+    const deadlineCornerBadgeClass =
+        deadlineTone === 'red'
+            ? 'bg-red-500 text-white'
+            : deadlineTone === 'orange'
+              ? 'bg-orange-500 text-white'
+              : deadlineSaved
+                ? 'bg-gray-500 text-white'
+                : 'bg-gray-300 text-gray-600';
+
+    const handleDeadlineSaved = (patch: { case_deadline: string | null; case_deadline_note: string | null }) => {
+        setDeadlinePatch(patch);
+        if (selectedClient?.id != null) {
+            void refreshClientData(selectedClient.id);
+        }
+    };
+
+    const openDeadlineEditor = () => {
+        closeHeaderActionsMenu();
+        closeMoreActionsSheet();
+        setDeadlineEditorOpen(true);
+    };
+
+    const renderDeadlineBadge = (size: 'header' | 'compact' = 'header') =>
+        deadlineSaved ? (
+            <CaseDeadlineBadge
+                client={deadlineClient}
+                employees={employeesToUse}
+                size={size}
+                hideWhenEmpty
+                open={deadlineEditorOpen}
+                onOpenChange={setDeadlineEditorOpen}
+                onSaved={handleDeadlineSaved}
+            />
+        ) : null;
+
+    const renderDeadlineDrawerButton = () => (
+        <button
+            type="button"
+            className={MORE_ACTIONS_SHEET_ITEM}
+            onClick={openDeadlineEditor}
+        >
+            <span className={`${MORE_ACTIONS_ICON_BOX} ${MORE_ACTIONS_ROW_ICON_TONE.warning}`}>
+                <CalendarDaysIcon className="h-5 w-5" aria-hidden />
+            </span>
+            <span className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                <span>Set deadline</span>
+                <span
+                    className={`inline-flex h-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-bold uppercase leading-none ${deadlineCornerBadgeClass}`}
+                >
+                    New
+                </span>
+            </span>
+            <ChevronRightIcon
+                className="h-4 w-4 shrink-0 text-neutral-400 transition-colors group-hover:text-black"
+                aria-hidden
+            />
+        </button>
+    );
+
     const renderDuplicatesNextToStage = () => {
         if (!duplicateContacts || duplicateContacts.length === 0) return null;
         return (
@@ -3814,13 +3923,13 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         return (
             <section className="flex flex-col gap-2">
                 <p className={MORE_ACTIONS_SECTION_LABEL}>{title}</p>
-                <div className="flex flex-col gap-2">{children}</div>
+                <div className={`${ACTIONS_DRAWER_WHITE_BOX} ${ACTIONS_DRAWER_DIVIDE}`}>{children}</div>
             </section>
         );
     };
 
     const moreActionsMenuItems = (
-        <div className="flex flex-col gap-5">
+        <div className="flex flex-col gap-3">
             {duplicateContacts && duplicateContacts.length > 0 && !hideActionsDropdown
                 ? renderMoreActionSection(
                       'Attention',
@@ -3888,6 +3997,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                     )}
 
                     {isSuperuser ? (
+                        <div className={ACTIONS_DRAWER_WHITE_BOX}>
                         <button
                             type="button"
                             className={ACTIONS_DRAWER_DELETE_BTN}
@@ -3901,6 +4011,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                             </span>
                             <span className="min-w-0 flex-1">Delete Lead</span>
                         </button>
+                        </div>
                     ) : null}
                 </>
             ) : null}
@@ -4074,37 +4185,75 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
 
     const renderActionsDrawerContactButtons = () => {
         const items = getHeaderActionItems().filter((item) => ACTIONS_DRAWER_CONTACT_KEYS.has(item.key));
+        const iconTone: Record<string, string> = {
+            share: 'text-violet-500',
+            call: 'text-emerald-500',
+            whatsapp: 'text-[#25D366]',
+            email: 'text-sky-500',
+        };
         return (
-            <div className="flex items-center justify-end gap-2">
-                <span className="tooltip tooltip-bottom z-50" data-tip="Share">
-                    <button
-                        type="button"
-                        className={`${ACTIONS_DRAWER_CONTACT_BTN_TONE.share} ${sharePanelOpen ? '!bg-violet-500 !text-white' : ''}`}
-                        aria-label="Share"
-                        aria-pressed={sharePanelOpen}
-                        onClick={toggleSharePanel}
+            <div className="relative" ref={contactDropdownRef} data-keep-actions-open>
+                <button
+                    type="button"
+                    className={`inline-flex h-10 items-center gap-0.5 rounded-full border-0 px-2.5 text-gray-600 shadow-none outline-none transition-colors duration-150 hover:bg-gray-300 focus-visible:outline-none ${
+                        contactDropdownOpen || sharePanelOpen ? 'bg-gray-300' : 'bg-gray-200'
+                    }`}
+                    aria-label="Contact actions"
+                    aria-expanded={contactDropdownOpen}
+                    aria-haspopup="menu"
+                    onClick={() => setContactDropdownOpen((open) => !open)}
+                >
+                    <EllipsisHorizontalIcon className="h-5 w-5" aria-hidden />
+                    <ChevronDownIcon
+                        className={`h-4 w-4 transition-transform duration-150 ${contactDropdownOpen ? 'rotate-180' : ''}`}
+                        aria-hidden
+                    />
+                </button>
+                {contactDropdownOpen ? (
+                    <div
+                        className={`${ACTIONS_DRAWER_WHITE_BOX} ${ACTIONS_DRAWER_DIVIDE} absolute right-0 top-full z-50 mt-2 w-52 shadow-lg ring-1 ring-black/5`}
+                        role="menu"
                     >
-                        <ShareIcon className={HEADER_ACTION_ICON} aria-hidden />
-                    </button>
-                </span>
-                {items.map((item) => (
-                    <span key={item.key} className="tooltip tooltip-bottom z-50" data-tip={item.title || item.label}>
                         <button
                             type="button"
-                            className={ACTIONS_DRAWER_CONTACT_BTN_TONE[item.key] || ACTIONS_DRAWER_CONTACT_BTN}
-                            aria-label={item.label}
-                            disabled={item.disabled}
-                            onClick={item.onClick}
+                            role="menuitem"
+                            className={MORE_ACTIONS_SHEET_ITEM}
+                            aria-pressed={sharePanelOpen}
+                            onClick={() => {
+                                toggleSharePanel();
+                                setContactDropdownOpen(false);
+                            }}
                         >
-                            {item.children}
+                            <span className={`${MORE_ACTIONS_ICON_BOX} ${iconTone.share}`}>
+                                <ShareIcon className="h-5 w-5" aria-hidden />
+                            </span>
+                            <span className="min-w-0 flex-1">Share</span>
                         </button>
-                    </span>
-                ))}
+                        {items.map((item) => (
+                            <button
+                                key={item.key}
+                                type="button"
+                                role="menuitem"
+                                className={`${MORE_ACTIONS_SHEET_ITEM} ${item.disabled ? 'pointer-events-none opacity-40' : ''}`}
+                                disabled={item.disabled}
+                                onClick={() => {
+                                    setContactDropdownOpen(false);
+                                    item.onClick();
+                                }}
+                            >
+                                <span className={`${MORE_ACTIONS_ICON_BOX} ${iconTone[item.key] || 'text-neutral-500'}`}>
+                                    {item.children}
+                                </span>
+                                <span className="min-w-0 flex-1">{item.label}</span>
+                            </button>
+                        ))}
+                    </div>
+                ) : null}
             </div>
         );
     };
 
-    const renderActionsDrawerLeadFooter = () => {
+    const renderActionsDrawerLeadButtons = (layout: 'row' | 'stack') => {
         if (hideActionsDropdown) return null;
         const isLegacy =
             selectedClient?.lead_type === 'legacy' ||
@@ -4112,11 +4261,14 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
         const isUnactivated = isLegacy
             ? selectedClient?.status === 10
             : selectedClient?.status === 'inactive';
-        return (
-            <div className="flex items-stretch gap-1 overflow-visible px-3 pt-3">
+        const isStack = layout === 'stack';
+        const btnClass = isStack ? ACTIONS_DRAWER_SIDE_BTN : ACTIONS_DRAWER_FOOTER_BTN;
+        const labelClass = isStack ? ACTIONS_DRAWER_SIDE_LABEL : ACTIONS_DRAWER_FOOTER_LABEL;
+        const buttons = (
+            <>
                 <button
                     type="button"
-                    className={ACTIONS_DRAWER_FOOTER_BTN}
+                    className={btnClass}
                     title={isUnactivated ? 'Activate Case' : 'Deactivate / Spam'}
                     aria-label={isUnactivated ? 'Activate Case' : 'Deactivate'}
                     onClick={() => {
@@ -4133,13 +4285,13 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                             <NoSymbolIcon className={ACTIONS_DRAWER_FOOTER_ICON_GLYPH} aria-hidden />
                         )}
                     </span>
-                    <span className={ACTIONS_DRAWER_FOOTER_LABEL}>
+                    <span className={labelClass}>
                         {isUnactivated ? 'Activate' : 'Deactivate'}
                     </span>
                 </button>
                 <button
                     type="button"
-                    className={ACTIONS_DRAWER_FOOTER_BTN}
+                    className={btnClass}
                     title="Edit Details"
                     aria-label="Edit Details"
                     onClick={() => {
@@ -4151,11 +4303,11 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                     <span className={`${ACTIONS_DRAWER_FOOTER_ICON} !bg-indigo-500`}>
                         <PencilSquareIcon className={ACTIONS_DRAWER_FOOTER_ICON_GLYPH} aria-hidden />
                     </span>
-                    <span className={ACTIONS_DRAWER_FOOTER_LABEL}>Edit details</span>
+                    <span className={labelClass}>Edit details</span>
                 </button>
                 <button
                     type="button"
-                    className={ACTIONS_DRAWER_FOOTER_BTN}
+                    className={btnClass}
                     title="Create Sub-Lead"
                     aria-label="Create Sub-Lead"
                     onClick={() => {
@@ -4167,19 +4319,65 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                     <span className={`${ACTIONS_DRAWER_FOOTER_ICON} !bg-violet-600`}>
                         <Square2StackIcon className={ACTIONS_DRAWER_FOOTER_ICON_GLYPH} aria-hidden />
                     </span>
-                    <span className={ACTIONS_DRAWER_FOOTER_LABEL}>Create sub-lead</span>
+                    <span className={labelClass}>{isStack ? <>Create<br />sub-lead</> : 'Create sub-lead'}</span>
                 </button>
+            </>
+        );
+        if (isStack) {
+            return (
+                <div className="relative z-10 -mr-px flex flex-col items-center gap-1 rounded-l-2xl rounded-r-none bg-[#f3f4f6] p-2">
+                    {buttons}
+                </div>
+            );
+        }
+        return (
+            <div className="px-3 pt-2 pb-1">
+                <div className={`${ACTIONS_DRAWER_WHITE_BOX} flex items-stretch gap-1 overflow-visible px-2 py-2`}>
+                    {buttons}
+                </div>
             </div>
         );
     };
 
     const renderHeaderActionsSheetList = () => {
         const items = getHeaderActionItems().filter((item) => !ACTIONS_DRAWER_CONTACT_KEYS.has(item.key));
+        const renderActionRow = (item: (typeof items)[number]) => (
+            <button
+                key={item.key}
+                type="button"
+                className={`${MORE_ACTIONS_SHEET_ITEM} ${item.disabled ? 'pointer-events-none opacity-40' : ''}`}
+                disabled={item.disabled}
+                onClick={item.onClick}
+            >
+                <span className={`${MORE_ACTIONS_ICON_BOX} ${ACTIONS_DRAWER_LIST_ICON_TONE[item.tone]}`}>
+                    {item.children}
+                </span>
+                <span className="min-w-0 flex-1">{item.label}</span>
+                {item.count && item.count > 0 ? (
+                    <span className={ACTIONS_DRAWER_COUNT}>
+                        {item.count > 99 ? '99+' : item.count}
+                    </span>
+                ) : (
+                    <ChevronRightIcon className="h-4 w-4 shrink-0 text-neutral-400 transition-colors group-hover:text-black" aria-hidden />
+                )}
+            </button>
+        );
+        const renderItemBox = (keys: string[]) => {
+            const group = items.filter((item) => keys.includes(item.key));
+            if (group.length === 0) return null;
+            return (
+                <div className={`${ACTIONS_DRAWER_WHITE_BOX} ${ACTIONS_DRAWER_DIVIDE}`}>
+                    {group.map(renderActionRow)}
+                </div>
+            );
+        };
+        const groupedKeys = new Set(['timeline', 'history', 'wizcloud', 'documents', 'create-word', 'tags', 'flags']);
+        const leftover = items.filter((item) => !groupedKeys.has(item.key));
         return (
-            <div className="flex flex-col">
-                <div data-keep-actions-open className="mb-1">
+            <div className="flex flex-col gap-3">
+                <div data-keep-actions-open>
                     {sharePanelOpen ? (
-                        <div className="mt-1 rounded-xl border border-neutral-200 bg-neutral-50 p-3">
+                        <div className={`${ACTIONS_DRAWER_WHITE_BOX} p-3`}>
                             <label className="relative block">
                                 <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" aria-hidden />
                                 <input
@@ -4234,27 +4432,17 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                         </div>
                     ) : null}
                 </div>
-                {items.map((item) => (
-                    <button
-                        key={item.key}
-                        type="button"
-                        className={`${MORE_ACTIONS_SHEET_ITEM} ${item.disabled ? 'pointer-events-none opacity-40' : ''}`}
-                        disabled={item.disabled}
-                        onClick={item.onClick}
-                    >
-                        <span className={`${MORE_ACTIONS_ICON_BOX} ${ACTIONS_DRAWER_LIST_ICON_TONE[item.tone]}`}>
-                            {item.children}
-                        </span>
-                        <span className="min-w-0 flex-1">{item.label}</span>
-                        {item.count && item.count > 0 ? (
-                            <span className={ACTIONS_DRAWER_COUNT}>
-                                {item.count > 99 ? '99+' : item.count}
-                            </span>
-                        ) : (
-                            <ChevronRightIcon className="h-4 w-4 shrink-0 text-neutral-400 transition-colors group-hover:text-black" aria-hidden />
-                        )}
-                    </button>
-                ))}
+                <div className={`${ACTIONS_DRAWER_WHITE_BOX} ${ACTIONS_DRAWER_DIVIDE}`}>
+                    {renderDeadlineDrawerButton()}
+                </div>
+                {renderItemBox(['timeline', 'history'])}
+                {renderItemBox(['wizcloud', 'documents', 'create-word'])}
+                {renderItemBox(['tags', 'flags'])}
+                {leftover.length > 0 ? (
+                    <div className={`${ACTIONS_DRAWER_WHITE_BOX} ${ACTIONS_DRAWER_DIVIDE}`}>
+                        {leftover.map(renderActionRow)}
+                    </div>
+                ) : null}
             </div>
         );
     };
@@ -4270,16 +4458,16 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
             <div className="relative z-40" ref={headerActionsMenuRef} data-header-actions-menu>
                 <button
                     type="button"
-                    className={`${triggerClass} ${headerActionsMenuOpen && !extraClass ? '!bg-black !text-white hover:!bg-neutral-800' : ''} ${extraClass}`}
+                    className={`${triggerClass} ${headerActionsMenuOpen ? '!bg-black !text-white hover:!bg-neutral-800' : ''} ${extraClass}`}
                     aria-label={headerActionsMenuOpen ? 'Close actions' : 'Open actions'}
                     aria-expanded={headerActionsMenuOpen}
                     aria-haspopup="dialog"
                     onClick={toggleHeaderActionsMenu}
                 >
                     {headerActionsMenuOpen ? (
-                        <XMarkIcon className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden />
+                        <XMarkIcon className="h-6 w-6" aria-hidden />
                     ) : (
-                        <EllipsisVerticalIcon className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden />
+                        <PlusIcon className="h-6 w-6" aria-hidden />
                     )}
                 </button>
             </div>
@@ -5171,7 +5359,11 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                         }
                     >                        <header className="relative z-0 flex w-full min-w-0 flex-col gap-2">
                             <div className="flex w-full min-w-0 items-start justify-between gap-3">
-                                <div className="min-w-0 flex-1 text-left">
+                                <div className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                                    {deadlineSaved ? (
+                                        <span className="shrink-0">{renderDeadlineBadge('compact')}</span>
+                                    ) : null}
+                                    <div className="min-w-0 flex-1">
                                     <div className="flex min-w-0 items-center gap-1.5">
                                         <h1 className="min-w-0 truncate text-xl font-bold leading-tight tracking-tight text-base-content/95">
                                             {renderClickableClientName('font-bold')}
@@ -5208,6 +5400,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                                         </p>
                                         {offerCountBadge}
                                         {renderDuplicatesNextToStage()}
+                                    </div>
                                     </div>
                                 </div>
                                 <div className="shrink-0 pt-0.5">{renderStageBadge('mobile')}</div>
@@ -5286,10 +5479,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                                 </div>
                             </div>
                             <div className="shrink-0">
-                                {renderHeaderActionsMenuTrigger(
-                                    'floating',
-                                    '!h-11 !w-11 !min-h-11 !min-w-11 !border !border-neutral-300 !bg-white !text-black shadow-sm hover:!bg-neutral-100 [&_svg]:!text-black',
-                                )}
+                                {renderHeaderActionsMenuTrigger('floating')}
                             </div>
                             </div>
                         </div>
@@ -5491,18 +5681,22 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                         <div
                             className={
                                 connectToAppHeader
-                                    ? 'flex w-full min-w-0 items-center justify-between gap-6 lg:gap-10'
-                                    : 'flex w-full min-w-0 items-center justify-between gap-4'
+                                    ? 'relative flex w-full min-w-0 items-center justify-between gap-4 lg:gap-6'
+                                    : 'relative flex w-full min-w-0 items-center justify-between gap-4'
                             }
                         >
                             <div
                                 className={
                                     connectToAppHeader
-                                        ? 'min-w-0 max-w-[42%] shrink text-left'
-                                        : 'min-w-0 max-w-[42%] shrink text-left sm:max-w-[48%]'
+                                        ? 'min-w-0 max-w-[48%] shrink text-left'
+                                        : 'min-w-0 max-w-[48%] shrink text-left sm:max-w-[52%]'
                                 }
                             >
-                                <div className="min-w-0 shrink">
+                                <div className="flex min-w-0 items-center gap-2">
+                                    {deadlineSaved ? (
+                                        <span className="shrink-0">{renderDeadlineBadge('header')}</span>
+                                    ) : null}
+                                    <div className="min-w-0 shrink">
                                     <div className="flex min-w-0 items-center gap-1.5">
                                         <h1 className="min-w-0 truncate text-lg font-bold leading-tight tracking-tight text-base-content/95 sm:text-xl">
                                             {renderClickableClientName('font-bold sm:text-xl')}
@@ -5548,6 +5742,7 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                                         </span>
                                         {offerCountBadge}
                                     </span>
+                                    </div>
                                 </div>
                             </div>
                             <div
@@ -7106,16 +7301,19 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                             : undefined
                     }
                     headerRight={renderActionsDrawerContactButtons()}
-                    footer={renderActionsDrawerLeadFooter()}
+                    footer={renderActionsDrawerLeadButtons('row')}
+                    sideLeft={renderActionsDrawerLeadButtons('stack')}
                     desktopLayout="drawer-right"
                     zIndex={325}
-                    headerClassName="!items-center !border-b-0"
-                    contentClassName="!px-3 !pb-4 !bg-white"
-                    footerClassName="!bg-white !border-t-0"
+                    headerClassName="relative z-20 !items-center !bg-gray-100 md:!border-b-0"
+                    contentClassName="bg-gray-100 px-4 py-4 md:px-5 md:py-5"
+                    footerClassName="!bg-gray-100 md:!hidden md:!border-t-0 md:!bg-gray-100"
                     overlayClassName="bg-black/40"
-                    sheetClassName="md:max-w-[min(100%,22rem)] md:shadow-xl md:!border-l md:!border-neutral-200 md:!bg-white"
+                    sheetClassName="client-actions-drawer-sheet md:max-w-[min(100%,22rem)] !bg-gray-100 md:shadow-xl md:!rounded-l-2xl md:!rounded-r-none"
+                    sheetStyle={{ backgroundColor: '#f3f4f6' }}
                 >
                     <div
+                        className="space-y-3"
                         onClick={(e) => {
                             const target = e.target as HTMLElement;
                             if (target.closest('[data-keep-actions-open]')) return;
@@ -7126,13 +7324,18 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                         }}
                     >
                         {renderHeaderActionsSheetList()}
-                        {!hideActionsDropdown ? (
-                            <div className="mt-4">
-                                {moreActionsMenuItems}
-                            </div>
-                        ) : null}
+                        {!hideActionsDropdown ? moreActionsMenuItems : null}
                     </div>
                 </MobileBottomSheet>
+
+                <CaseDeadlineBadge
+                    hideTrigger
+                    client={deadlineClient}
+                    employees={employeesToUse}
+                    open={deadlineEditorOpen}
+                    onOpenChange={setDeadlineEditorOpen}
+                    onSaved={handleDeadlineSaved}
+                />
 
                 <WizcloudContactSendModal
                     open={wizcloudPickerOpen}
@@ -7151,12 +7354,14 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                     }
                     desktopLayout="drawer-right"
                     zIndex={330}
-                    headerClassName="!border-b-0"
-                    sheetClassName="md:max-w-[min(100%,22rem)] md:shadow-2xl"
-                    contentClassName="!px-4 !pb-6 bg-base-200/25 dark:bg-base-300/10"
+                    headerClassName="!bg-gray-100 md:!border-b-0"
+                    sheetClassName="client-actions-drawer-sheet md:max-w-[min(100%,22rem)] !bg-gray-100 md:shadow-2xl"
+                    contentClassName="bg-gray-100 px-4 py-4 md:px-5 md:py-5"
+                    sheetStyle={{ backgroundColor: '#f3f4f6' }}
                     overlayClassName="backdrop-blur-[1px]"
                 >
                     <div
+                        className="space-y-3"
                         onClick={(e) => {
                             const target = e.target as HTMLElement;
                             if (target.closest('button, a, [role="button"]')) {
@@ -7164,6 +7369,9 @@ const ClientHeader: React.FC<ClientHeaderProps> = ({
                             }
                         }}
                     >
+                        <div className={`${ACTIONS_DRAWER_WHITE_BOX} ${ACTIONS_DRAWER_DIVIDE}`}>
+                            {renderDeadlineDrawerButton()}
+                        </div>
                         {moreActionsMenuItems}
                     </div>
                 </MobileBottomSheet>

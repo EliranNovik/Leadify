@@ -39,6 +39,7 @@ const { startPelecardPaymentReconciliationScheduler } = require('./src/services/
 const { startPaymentPlanInvoiceAutomationScheduler } = require('./src/services/paymentPlanInvoiceAutomationScheduler');
 const { startNineHourAutoClockOutScheduler } = require('./src/services/nineHourAutoClockOutScheduler');
 const { startHandlerNewCasesDigestScheduler } = require('./src/services/handlerNewCasesDigestScheduler');
+const { startCaseDeadlineReminderScheduler } = require('./src/services/caseDeadlineReminderScheduler');
 const { startFbLeadsImportScheduler } = require('./src/services/fbLeadsImportScheduler');
 const { startWhatsAppDeliveryHealthScheduler } = require('./src/services/whatsappDeliveryHealthScheduler');
 const { startWhatsAppIntakeScheduler } = require('./src/services/whatsappIntakeScheduler');
@@ -46,6 +47,7 @@ const { startEmailIntakeScheduler } = require('./src/services/emailIntakeSchedul
 const whatsappIntakeRoutes = require('./src/routes/whatsappIntakeRoutes');
 const emailIntakeRoutes = require('./src/routes/emailIntakeRoutes');
 const handlerNewCasesDigestRoutes = require('./src/routes/handlerNewCasesDigestRoutes');
+const caseDeadlineReminderRoutes = require('./src/routes/caseDeadlineReminderRoutes');
 const aiTranscribeRoutes = require('./src/routes/aiTranscribeRoutes');
 const accessLogger = require('./src/middleware/accessLogger');
 const { notifyConversationParticipants } = require('./src/services/rmqNotificationService');
@@ -460,6 +462,7 @@ app.use('/api', pushNotificationRoutes);
 app.use('/api/currency-rates', currencyRatesRoutes);
 app.use('/api/payment-plan-invoice-automation', paymentPlanInvoiceAutomationRoutes);
 app.use('/api/handler-new-cases-digest', handlerNewCasesDigestRoutes);
+app.use('/api/case-deadline-reminders', caseDeadlineReminderRoutes);
 app.use('/api/ai/transcribe', aiTranscribeRoutes);
 app.use('/api/payments/pelecard', pelecardPaymentRoutes);
 app.use('/api/nine-hour-auto-clock-out', nineHourAutoClockOutRoutes);
@@ -570,6 +573,7 @@ server.listen(PORT, () => {
   startPaymentPlanInvoiceAutomationScheduler();
   startNineHourAutoClockOutScheduler();
   startHandlerNewCasesDigestScheduler();
+  startCaseDeadlineReminderScheduler();
   startFbLeadsImportScheduler();
   startWhatsAppDeliveryHealthScheduler();
   startWhatsAppIntakeScheduler();
