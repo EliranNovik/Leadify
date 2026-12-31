@@ -18,6 +18,30 @@ function messageTextHasHebrew(text) {
   return /[\u0590-\u05FF]/.test(String(text || ''));
 }
 
+function leadArrivedViaWhatsApp(utmParams) {
+  let value = utmParams;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    try {
+      value = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return value.arrived_via_whatsapp === true;
+}
+
+/** Brand-new click-to-chat CRM row — intake should still reply, unlike an older staff case. */
+function landingWhatsAppLeadAllowsIntake(lead) {
+  if (!lead?.id) return false;
+  if (!leadArrivedViaWhatsApp(lead.utm_params)) return false;
+  const stage = Number(lead.stage);
+  if (Number.isFinite(stage) && stage >= 60) return false;
+  return true;
+}
+
 /**
  * Create a CRM lead for an unknown WhatsApp sender whose message contains a misc_leadsource.code.
  * Returns the created lead, or null when there is no code or that code is not an active source.
@@ -90,5 +114,7 @@ async function createCrmLeadFromWhatsAppSourceCode(supabase, { phoneNumber, send
 module.exports = {
   extractParenthesizedSourceCode,
   messageTextHasHebrew,
+  leadArrivedViaWhatsApp,
+  landingWhatsAppLeadAllowsIntake,
   createCrmLeadFromWhatsAppSourceCode,
 };

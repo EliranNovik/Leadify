@@ -235,6 +235,10 @@ import {
   dedupeWhatsAppTimelineRows,
 } from '../../lib/interactions/whatsappTimeline';
 import {
+  formatWhatsAppDeliveryErrorDisplay,
+  whatsappObservationIsDeliveryError,
+} from '../../lib/whatsappDeliveryError';
+import {
   attachWhatsAppReactionBadges,
   parseWhatsAppClientFeedback,
   type WhatsAppClientFeedback,
@@ -4588,16 +4592,10 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         );
       case 'failed':
         return (
-          <div className="relative group">
-            <svg className={`${baseClasses} text-red-500`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <div className="relative group" title={errorMessage ? formatWhatsAppDeliveryErrorDisplay(errorMessage) : 'WhatsApp did not deliver this message.'}>
+            <svg className={`${baseClasses} text-red-400`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
             </svg>
-            {errorMessage && (
-              <div className="absolute bottom-full left-1/2 transform -translate-x-1/2 mb-2 px-3 py-2 bg-red-600 text-white text-xs rounded-lg opacity-0 group-hover:opacity-100 transition-opacity duration-200 whitespace-nowrap z-50 max-w-xs">
-                {errorMessage}
-                <div className="absolute top-full left-1/2 transform -translate-x-1/2 w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-red-600"></div>
-              </div>
-            )}
           </div>
         );
       default:
@@ -5067,7 +5065,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
               kind: 'whatsapp',
               length: '',
               content: processedContent,
-              observation: msg.error_message || '',
+              observation: '',
               editable: false,
               status: msg.whatsapp_status || 'sent',
               error_message: msg.error_message,
@@ -10981,14 +10979,6 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                               {row.kind === 'whatsapp' && row.status && (
                                 <div className="flex items-center gap-1">
                                   {renderMessageStatus(row.status, (row as any).error_message)}
-                                  {row.status === 'failed' && (
-                                    <span
-                                      className="px-2 py-1 rounded-full font-medium shadow-sm bg-red-100 text-red-700 text-sm sm:text-xs"
-                                      title={(row as any).error_message || 'WhatsApp did not deliver this message'}
-                                    >
-                                      Failed
-                                    </span>
-                                  )}
                                 </div>
                               )}
                               {flagTarget && publicUserId && (
@@ -11071,10 +11061,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                             <InteractionTranslatePanel />
                           ) : null}
                           {row.kind === 'whatsapp' && row.status === 'failed' && (
-                            <p className="mt-2 text-sm text-red-600">
-                              {(row as any).error_message ||
-                                'WhatsApp accepted the send, then did not deliver it.'}
-                            </p>
+                            <div className="mt-1.5 rounded-xl bg-red-50 px-3 py-1.5 text-[11px] leading-snug text-red-700/70">
+                              {formatWhatsAppDeliveryErrorDisplay((row as any).error_message)}
+                            </div>
                           )}
 
                           {(row.kind === 'email' || row.kind === 'whatsapp') && (
@@ -11162,7 +11151,9 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
                           })()}
 
                           {/* Observation/Notes */}
-                          {row.observation && row.observation !== 'call-ended' && (
+                          {row.observation &&
+                            row.observation !== 'call-ended' &&
+                            !whatsappObservationIsDeliveryError(row.observation, (row as any).error_message) && (
                             <div className="bg-base-200/40 border-l-4 border-base-300 p-3 rounded-r-lg">
                               <div className="flex items-start gap-2">
                                 <div className="w-2 h-2 bg-base-content/30 rounded-full mt-2 flex-shrink-0"></div>

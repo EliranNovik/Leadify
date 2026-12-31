@@ -225,6 +225,18 @@ describe('whatsapp intake test mode', () => {
       leadStage: 10,
     });
     assert.equal(continuedFromEmail.eligible, true);
+
+    const landingWhatsApp = evaluateIntakeEligibility({
+      phone: '0509999999',
+      message: { direction: 'in', business_phone_number_id: null },
+      session: { lifecycle: 'identifying' },
+      config,
+      linkedToExistingCase: true,
+      linkedLeadId: 'landing-lead',
+      leadStage: 0,
+      landingWhatsAppLead: true,
+    });
+    assert.equal(landingWhatsApp.eligible, true);
   });
 
   it('restores normal list filtering when test mode is off', () => {

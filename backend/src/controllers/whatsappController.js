@@ -37,6 +37,7 @@ const {
   restrictMatchesForStaffPhone,
 } = require('../lib/whatsappStaffPhone');
 const { enqueueInboundIntake, handleManualStaffSend } = require('../services/whatsappIntakeWorker');
+const { formatWhatsAppDeliveryError } = require('../lib/whatsappDeliveryError');
 const { shouldPauseIntakeAfterOutbound } = require('../lib/whatsappIntakeLifecycle');
 const { requestTickSoon } = require('../services/whatsappIntakeScheduler');
 
@@ -1844,6 +1845,7 @@ const processIncomingMessage = async (message, webhookContacts = [], options = {
           legacyId: linkedInsert.legacy_id || null,
           contactId: linkedInsert.contact_id || matchingContacts[0] || null,
           businessPhoneNumberId: linkedInsert.business_phone_number_id || baseMessageData.business_phone_number_id || null,
+          intakeOwnedLeadId: createdFromWhatsAppSourceCode?.id || null,
         }).then((job) => {
           if (job) requestTickSoon(1200);
         }).catch((error) => {
@@ -2283,15 +2285,13 @@ function formatWhatsAppStatusError(status) {
   const errors = Array.isArray(status?.errors) ? status.errors : [];
   const first = errors[0];
   if (!first) return null;
-  const parts = [
-    first.code,
-    first.title,
-    first.message,
-    first.error_data && (first.error_data.details || first.error_data),
-  ]
-    .map((value) => (value == null ? '' : String(value).trim()))
-    .filter(Boolean);
-  return parts.length ? parts.join(' — ') : null;
+  return formatWhatsAppDeliveryError({
+    code: first.code,
+    title: first.title,
+    message: first.message,
+    details: first.error_data && (first.error_data.details || first.error_data),
+    userMsg: first.error_user_msg,
+  });
 }
 
 const updateMessageStatus = async (status) => {

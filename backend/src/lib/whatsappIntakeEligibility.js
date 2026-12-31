@@ -33,6 +33,7 @@ function evaluateIntakeEligibility({
   linkedToExistingCase = false,
   linkedLeadId = null,
   leadStage = null,
+  landingWhatsAppLead = false,
 }) {
   if (!isInboundClientMessage(message) && message) {
     return { eligible: false, reason: 'not_inbound' };
@@ -46,6 +47,7 @@ function evaluateIntakeEligibility({
     if (
       linkedToExistingCase
       && !intakeOwnsLinkedLead(session, linkedLeadId)
+      && !landingWhatsAppLead
       && !session?.email_intake_conversation_id
     ) {
       return { eligible: false, reason: 'existing_case' };

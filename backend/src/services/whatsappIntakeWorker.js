@@ -70,6 +70,8 @@ const { intakeSourceNotesPrompt } = require('../lib/whatsappIntakeSourceNotes');
 const { formatLeadInteractionsPrompt } = require('../lib/whatsappIntakeLeadInteractions');
 const { loadLeadInteractionsForIntake } = require('./whatsappIntakeLeadInteractions');
 const { resolveWebhookLeadContext } = require('./whatsappWebhookLeadIntakeService');
+const supabase = require('../config/supabase');
+const { landingWhatsAppLeadAllowsIntake } = require('../lib/whatsappInboundSourceCode');
 
 function throwUnlessOutreachWindowClosed(sent, outreach, fallback) {
   if (sent?.ok) return false;
@@ -303,6 +305,34 @@ async function callIntakeModel({ config, categories, categoryConfig, messages, s
   return extractJson(response.data?.choices?.[0]?.message?.content);
 }
 
+async function loadLeadForLandingIntake(leadId) {
+  if (!leadId) return null;
+  try {
+    const { data, error } = await supabase
+      .from('leads')
+      .select('id, utm_params, stage, created_by')
+      .eq('id', String(leadId))
+      .maybeSingle();
+    if (error) {
+      console.warn('WhatsApp intake landing-lead lookup failed:', error.message);
+      return null;
+    }
+    return data || null;
+  } catch (error) {
+    console.warn('WhatsApp intake landing-lead lookup failed:', error.message || error);
+    return null;
+  }
+}
+
+async function claimLandingWhatsAppLead(session, lead) {
+  if (!session?.id || !landingWhatsAppLeadAllowsIntake(lead)) return session;
+  const patch = {};
+  if (!session.intake_created_lead_id) patch.intake_created_lead_id = lead.id;
+  if (session.lifecycle === 'ineligible') patch.lifecycle = 'identifying';
+  if (!Object.keys(patch).length) return session;
+  return store.updateSession(session.id, patch);
+}
+
 async function ensureSession(conversation, phone, config) {
   let session = await store.getActiveSession(conversation.id);
   if (session) return session;
@@ -423,6 +453,8 @@ async function processInboundJob(job) {
     language: session.language || latestInbound?.detectedLanguage || '',
   });
   session = continueResult.session || session;
+  const landingLead = await loadLeadForLandingIntake(crmLink.leadId || job.payload?.intakeOwnedLeadId || job.payload?.leadId);
+  session = await claimLandingWhatsAppLead(session, landingLead);
   if (isWebhookIntakeSession(session) && !webhookLead) {
     const context = await resolveWebhookLeadContext(session);
     webhookLead = context.lead;
@@ -442,8 +474,9 @@ async function processInboundJob(job) {
     session,
   );
 
-  const ownedLeadId = session.intake_created_lead_id || job.payload?.leadId || null;
+  const ownedLeadId = session.intake_created_lead_id || job.payload?.leadId || job.payload?.intakeOwnedLeadId || null;
   const differentExistingLead = outreach && crmLinkIsDifferentCase(crmLink, ownedLeadId);
+  const landingWhatsAppLead = landingWhatsAppLeadAllowsIntake(landingLead);
   const eligibility = evaluateIntakeEligibility({
     phone,
     message: latestInbound,
@@ -456,6 +489,7 @@ async function processInboundJob(job) {
       ? (differentExistingLead ? crmLink.leadId : ownedLeadId)
       : (crmLink.leadId || job.payload?.leadId || null),
     leadStage: crmLink.leadStage ?? job.payload?.leadStage,
+    landingWhatsAppLead,
   });
 
   if (!eligibility.eligible && !continueResult.handled && !continueResult.linked) {
@@ -951,7 +985,7 @@ async function processClaimedJob(job) {
   }
 }
 
-async function enqueueInboundIntake({ phone, whatsappMessageId, leadId, legacyId, contactId, businessPhoneNumberId }) {
+async function enqueueInboundIntake({ phone, whatsappMessageId, leadId, legacyId, contactId, businessPhoneNumberId, intakeOwnedLeadId }) {
   const config = await store.loadConfig();
   const canonical = canonicalWhatsAppPhone(phone);
   if (!canonical) return null;
@@ -977,13 +1011,24 @@ async function enqueueInboundIntake({ phone, whatsappMessageId, leadId, legacyId
       contact_id: linkedContactId,
     });
   }
-  const session = await ensureSession(conversation, canonical, config);
+  let session = await ensureSession(conversation, canonical, config);
+  if (intakeOwnedLeadId) {
+    session = await claimLandingWhatsAppLead(session, { id: intakeOwnedLeadId, utm_params: { arrived_via_whatsapp: true }, stage: crmLink.leadStage ?? 0 })
+      || session;
+    if (!session.intake_created_lead_id) {
+      session = await store.updateSession(session.id, {
+        intake_created_lead_id: intakeOwnedLeadId,
+        ...(session.lifecycle === 'ineligible' ? { lifecycle: 'identifying' } : {}),
+      });
+    }
+  }
   await store.invalidatePendingSuggestions(session.id, 'newer_inbound');
   await store.updateSession(session.id, {
     generation: Number(session.generation || 1) + 1,
     last_inbound_at: new Date().toISOString(),
   });
 
+  const ownedLandingLead = Boolean(intakeOwnedLeadId && String(intakeOwnedLeadId) === String(linkedLeadId || intakeOwnedLeadId));
   const debounceMs = Math.min(Math.max(Number(config.debounce_ms || 1200), 400), 1200);
   return store.enqueueJob({
     conversationId: conversation.id,
@@ -993,7 +1038,8 @@ async function enqueueInboundIntake({ phone, whatsappMessageId, leadId, legacyId
     payload: {
       phone: canonical,
       whatsappMessageId,
-      linkedToExistingCase: Boolean(linkedLeadId || linkedLegacyId || linkedContactId || crmLink.linked),
+      intakeOwnedLeadId: intakeOwnedLeadId || null,
+      linkedToExistingCase: Boolean(linkedLeadId || linkedLegacyId || linkedContactId || crmLink.linked) && !ownedLandingLead,
       leadStage: crmLink.leadStage,
     },
     availableAt: new Date(Date.now() + debounceMs).toISOString(),

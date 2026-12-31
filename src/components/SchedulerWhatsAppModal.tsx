@@ -35,6 +35,7 @@ import VoiceMessageRecorder from './whatsapp/VoiceMessageRecorder';
 import WhatsAppAvatar from './whatsapp/WhatsAppAvatar';
 import { collectWhatsAppPhoneVariants, whatsAppPhonesMatch } from '../lib/whatsappPhone';
 import { fetchWhatsAppRowsPaged } from '../lib/whatsappChatMessages';
+import { formatWhatsAppDeliveryErrorDisplay } from '../lib/whatsappDeliveryError';
 import { useRealtimeRefresh } from '../hooks/useRealtimeRefresh';
 
 const schedulerWhatsAppThreadCache = new Map<string, any[]>();
@@ -943,31 +944,21 @@ const SchedulerWhatsAppModal: React.FC<SchedulerWhatsAppModalProps> = ({ isOpen,
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M9 12l4 4L17 8" />
           </svg>
         );
-      case 'failed':
-        let errorExplanation = 'WhatsApp did not deliver this message.';
-        if (errorMessage) {
-          errorExplanation = `Failed: ${errorMessage}`;
-        } else {
-          errorExplanation = 'Message failed to send. Possible reasons: Invalid phone number, WhatsApp Business API error, or network issue.';
-        }
-
+      case 'failed': {
+        const errorExplanation = formatWhatsAppDeliveryErrorDisplay(errorMessage);
         return (
-          <div className="flex items-center gap-1.5 group relative" title={errorExplanation}>
-            <div className="w-5 h-5 rounded-full bg-red-500 flex items-center justify-center flex-shrink-0">
-              <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <div className="flex items-center gap-1 group relative" title={errorExplanation}>
+            <div className="w-4 h-4 rounded-full bg-red-400/90 flex items-center justify-center flex-shrink-0">
+              <svg className="w-2.5 h-2.5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
               </svg>
             </div>
-            <span className="text-xs text-red-600 font-medium">Failed</span>
-            {/* Tooltip on hover */}
-            <div className="absolute bottom-full left-1/2 transform -translate-x-1/2 mb-2 px-3 py-2 bg-gray-900 text-white text-xs rounded-lg shadow-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-50 max-w-xs whitespace-normal">
+            <span className="max-w-[14rem] truncate rounded-lg bg-red-50 px-1.5 py-0.5 text-[11px] leading-none text-red-700/70">
               {errorExplanation}
-              <div className="absolute top-full left-1/2 transform -translate-x-1/2 -mt-1">
-                <div className="border-4 border-transparent border-t-gray-900"></div>
-              </div>
-            </div>
+            </span>
           </div>
         );
+      }
       default:
         return null;
     }
