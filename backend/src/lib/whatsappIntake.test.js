@@ -81,8 +81,11 @@ const {
   resolveMeetingLocation,
   clientSaidAbroad,
   keepOneMeetingQuestion,
+  ensureMeetingDateTimeQuestion,
 } = require('./whatsappIntakeActions');
+const { interpretClientTurn, classifyLastAssistantAsk } = require('./whatsappIntakeClientTurn');
 const { runIntakeCrmActions } = require('../services/whatsappIntakeCrmActions');
+const { ensureEmailMeetingLocationOffer } = require('./emailIntakeFormat');
 const { countryIsoFromAlias, extractCountryHint } = require('./whatsappIntakeCountry');
 const {
   resolveMeetingWhen,
@@ -91,6 +94,8 @@ const {
   normalizeMeetingTime,
   parseMeetingAvailability,
   filterSlotsForAvailability,
+  clientSaidAnytime,
+  clientAgreedToMeetingProposal,
 } = require('./whatsappIntakeMeetingTime');
 const {
   countryHasMultipleTimezones,
@@ -629,6 +634,13 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(countryIsoFromAlias('Israel'), 'IL');
     assert.equal(countryIsoFromAlias('ישראל'), 'IL');
     assert.equal(extractCountryHint('I am from Canada'), 'Canada');
+    assert.equal(countryIsoFromAlias('No'), null);
+    assert.equal(countryIsoFromAlias('in'), null);
+    assert.equal(countryIsoFromAlias('US'), 'US');
+    assert.equal(extractCountryHint('No'), null);
+    assert.equal(looksLikeCurrentLocationAnswer('No'), false);
+    assert.equal(looksLikeCurrentLocationAnswer('Yes'), false);
+    assert.equal(looksLikeCurrentLocationAnswer('Miami'), true);
     assert.equal(parseMeetingLocationChoice('Ramat Gan please'), 'Ramat Gan Office');
     assert.equal(parseMeetingLocationChoice('Teams'), 'Teams');
     assert.equal(parseMeetingLocationChoice('In the meantime, would you like to book a meeting with the office to discuss the case?', { allowOfficeAlias: true }), null);
@@ -961,6 +973,68 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(/באיזו \*?עיר\*?/.test(hof.reply), false);
   });
 
+  it('does not treat an English No as Norway when booking a meeting', async () => {
+    const session = {
+      id: 'session-l236665',
+      lifecycle: 'ready_for_review',
+      category_id: 3,
+      classification_status: 'matched',
+      confidence: 0.95,
+      language: 'en',
+      meeting_offer_asked_at: '2026-12-30T13:21:51.000Z',
+      intake_created_lead_id: 'lead-l236665',
+    };
+    const prior = [
+      { direction: 'in', message: 'I recently made Aliyah and would like a consultation.' },
+      { direction: 'out', message: 'Have you already submitted a request to the Population and Immigration Authority about renouncing your citizenship or changing your status?' },
+      { direction: 'in', message: 'No' },
+      { direction: 'out', message: 'In the meantime, would you like to book a *meeting* with the office to discuss the case?' },
+    ];
+    const yes = await runIntakeCrmActions({
+      conversation: { id: 'conv-l236665' },
+      session,
+      output: {
+        reply: 'What *date and time* would work best for the meeting?',
+        eligibilityPlausible: true,
+        classification: { status: 'matched', categoryId: 3, confidence: 0.95 },
+        meeting: { requested: true, location: 'Teams' },
+      },
+      phone: '972509174344',
+      messages: [...prior, { direction: 'in', message: 'Yes' }],
+      inboundText: 'Yes',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.match(yes.reply, /which \*?city\*?/i);
+    assert.equal(/norway/i.test(yes.reply), false);
+    assert.equal(yes.session?.client_country || null, null);
+
+    const anytime = await runIntakeCrmActions({
+      conversation: { id: 'conv-l236665' },
+      session,
+      output: {
+        reply: 'Is there a daytime hour in Norway that would work for you today if a slot is available?',
+        eligibilityPlausible: true,
+        classification: { status: 'matched', categoryId: 3, confidence: 0.95 },
+        meeting: { requested: true, location: 'Teams', country: 'NO' },
+      },
+      phone: '972509174344',
+      messages: [
+        ...prior,
+        { direction: 'in', message: 'Yes' },
+        { direction: 'out', message: 'What *date and time* would work best for the meeting?' },
+        { direction: 'in', message: 'Does anytime today work>' },
+      ],
+      inboundText: 'Does anytime today work>',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.match(anytime.reply, /which \*?city\*?/i);
+    assert.equal(/norway/i.test(anytime.reply), false);
+  });
+
   it('reads tomorrow and a clock time from the client message', () => {
     const when = resolveMeetingWhen({
       output: { meeting: { date: 'Thursday, 24 December', time: '15:00', confirmed: true } },
@@ -985,6 +1059,20 @@ describe('whatsapp intake partner referral', () => {
     });
     assert.equal(later.date, '2026-12-24');
     assert.equal(later.time, '20:00');
+
+    const staleWhen = resolveMeetingWhen({
+      output: { meeting: { requested: true } },
+      inboundText: 'יש לי מסמכים',
+      messages: [
+        { direction: 'in', message: 'Tomorrow at 15:00' },
+        { direction: 'in', message: 'יש לי מסמכים' },
+      ],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-23T11:48:00',
+    });
+    assert.equal(staleWhen.confirmed, false);
+    assert.equal(staleWhen.date, null);
+    assert.equal(staleWhen.time, null);
 
     const timeOnly = resolveMeetingWhen({
       output: { meeting: { date: '2026-12-27', time: '13:00', confirmed: true } },
@@ -1147,6 +1235,18 @@ describe('whatsapp intake partner referral', () => {
     });
     assert.equal(familyOrigin, null);
 
+    const noIsNotNorway = await resolveClientPlace({
+      session: {},
+      output: {},
+      inboundText: 'Yes',
+      messages: [
+        { direction: 'in', message: 'Would you be available for a consultation?' },
+        { direction: 'in', message: 'No' },
+        { direction: 'in', message: 'Yes' },
+      ],
+    });
+    assert.equal(noIsNotNorway, null);
+
     const germanyAfterJerusalem = await resolveClientPlace({
       session: { client_country: 'IL', client_city: 'Jerusalem', client_timezone: 'Asia/Jerusalem' },
       output: { meeting: { city: 'Jerusalem', country: 'IL' } },
@@ -1261,6 +1361,100 @@ describe('whatsapp intake partner referral', () => {
     assert.equal(crm.reply, meetingCancelAckReply('he'));
   });
 
+  it('lets the client pick tomorrow and next working-day slots instead of guessing', async () => {
+    const offers = [
+      { date: '2027-01-03', times: ['10:00', '12:00', '15:00'], timezone: 'Asia/Jerusalem' },
+      { date: '2027-01-04', times: ['11:00', '14:00', '16:00'], timezone: 'Asia/Jerusalem' },
+    ];
+    const withSlots = ensureMeetingDateTimeQuestion('מעולה.', 'he', offers);
+    assert.match(withSlots, /שעות פנויות בימי העבודה הקרובים/);
+    assert.match(withSlots, /03\/01\/2027/);
+    assert.match(withSlots, /04\/01\/2027/);
+    assert.match(withSlots, /10:00/);
+    assert.match(withSlots, /אנא שלחו אחת מהשעות האלה/);
+    assert.equal(/איזה \*?תאריך ושעה\*?/.test(withSlots), false);
+
+    const emailSlots = ensureEmailMeetingLocationOffer(
+      'We can arrange a meeting.',
+      'en',
+      { askDateTime: true, slotOffers: offers },
+    );
+    assert.match(emailSlots, /Ramat Gan/);
+    assert.match(emailSlots, /Open times on the next working days/);
+    assert.match(emailSlots, /03\/01\/2027/);
+
+    assert.equal(clientSaidAnytime('לא משנה'), true);
+    assert.equal(clientSaidAnytime('לו משני'), true);
+    assert.equal(clientAgreedToMeetingProposal('בסדר גמור'), true);
+
+    const anytime = resolveMeetingWhen({
+      inboundText: 'לו משני',
+      messages: [{ direction: 'in', message: 'לו משני' }],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-31T10:00:00',
+    });
+    assert.equal(anytime.confirmed, false);
+    assert.equal(anytime.availability.anytime, true);
+
+    const agreed = resolveMeetingWhen({
+      inboundText: 'בסדר גמור',
+      messages: [
+        { direction: 'out', message: 'האם יום ראשון, 03/01/2027, בשעה 10:00 מתאים לך?' },
+        { direction: 'in', message: 'בסדר גמור' },
+      ],
+      timezone: 'Asia/Jerusalem',
+      now: '2026-12-31T10:00:00',
+    });
+    assert.equal(agreed.date, '2027-01-03');
+    assert.equal(agreed.time, '10:00');
+    assert.equal(agreed.confirmed, true);
+
+    assert.equal(resolveMeetingLocation({
+      session: {},
+      output: {},
+      inboundText: 'בסדר גמור',
+      countryIso: null,
+      language: 'he',
+      messages: [
+        { direction: 'out', message: 'אפשר לקיים את הפגישה *אונליין* ב־Microsoft Teams. האם זה מתאים לך?' },
+        { direction: 'in', message: 'בסדר גמור' },
+      ],
+    }), 'Teams');
+
+    const leaked = await runIntakeCrmActions({
+      conversation: { id: 'conv-l236695' },
+      session: {
+        id: 'session-l236695',
+        lifecycle: 'ready_for_review',
+        category_id: 50,
+        classification_status: 'matched',
+        confidence: 0.95,
+        language: 'he',
+        meeting_offer_asked_at: '2026-12-31T06:48:31.000Z',
+        meeting_location: 'Teams',
+        intake_created_lead_id: 'lead-l236695',
+      },
+      output: {
+        reply: 'הפגישה *אונליין* נקבעה ליום ראשון, 03/01/2027, בשעה 10:00.',
+        eligibilityPlausible: true,
+        classification: { status: 'matched', categoryId: 50, confidence: 0.95 },
+        meeting: { requested: true, location: 'Teams', confirmed: true, date: '2027-01-03', time: '10:00' },
+      },
+      phone: '972533316666',
+      messages: [
+        { direction: 'out', message: 'איזה *תאריך ושעה* יתאימו לכם לפגישה?' },
+        { direction: 'in', message: 'לו משני' },
+      ],
+      inboundText: 'לו משני',
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.equal(/נקבעה/.test(leaked.reply), false);
+    assert.equal(leaked.meeting?.booked, undefined);
+    assert.match(leaked.reply, /שעות פנויות|תאריך ושעה/);
+  });
+
   it('does not treat an online-only reply as a confirmed date and time', () => {
     const onlineOnly = resolveMeetingWhen({
       inboundText: 'אונליין בבקשה',
@@ -1323,6 +1517,8 @@ describe('whatsapp intake partner referral', () => {
   it('answers that a meeting is mostly free and that the office will confirm beforehand', () => {
     assert.equal(clientAskedMeetingCost('Is the meeting free or paid?'), true);
     assert.equal(clientAskedMeetingCost('האם הפגישה בחינם או בתשלום?'), true);
+    assert.equal(clientAskedMeetingCost('הפגישה הזאת לא. תעלה לי כסף נכון?'), true);
+    assert.equal(clientAskedForMeeting('הפגישה הזאת לא. תעלה לי כסף נכון?'), false);
     assert.equal(clientAskedForMeeting('Is the meeting free or paid?'), false);
     assert.equal(clientAskedForMeeting('I would like to book a meeting'), true);
     assert.equal(clientAskedForMeeting('Can we book a meeting?'), true);
@@ -1363,8 +1559,126 @@ describe('whatsapp intake partner referral', () => {
       ensureMeetingCostAnswer(meetingCostReply('en'), 'he', { alreadyMentioned: true }),
       meetingCostFollowUpReply('he'),
     );
-    assert.match(meetingCostFollowUpReply('en'), /team will reply to you and let you know/i);
-    assert.match(meetingCostFollowUpReply('he'), /צוות המשרד ישיב לכם ויעדכן/);
+    assert.match(meetingCostFollowUpReply('en'), /before the meeting/i);
+    assert.match(meetingCostFollowUpReply('he'), /לפני הפגישה/);
+  });
+
+  it('reads the latest client message against the previous assistant question', () => {
+    const costAfterBooking = interpretClientTurn({
+      inboundText: 'הפגישה הזאת לא. תעלה לי כסף נכון?',
+      session: { intake_meeting_id: 'meeting-1' },
+      messages: [
+        { direction: 'out', message: meetingBookedReply('he', { date: '2027-01-03', time: '17:00', location: 'Ramat Gan Office' }) },
+        { direction: 'in', message: 'הפגישה הזאת לא. תעלה לי כסף נכון?' },
+      ],
+      output: {},
+    });
+    assert.equal(classifyLastAssistantAsk([
+      { direction: 'out', message: meetingBookedReply('he', { date: '2027-01-03', time: '17:00', location: 'Ramat Gan Office' }) },
+    ]), 'booked');
+    assert.equal(costAfterBooking.askedToBook, false);
+    assert.equal(costAfterBooking.followUpBeforeMeeting, true);
+    assert.equal(costAfterBooking.intent, 'cost');
+
+    const thanksAfterBooking = interpretClientTurn({
+      inboundText: 'תודה',
+      session: { intake_meeting_id: 'meeting-1' },
+      messages: [
+        { direction: 'out', message: meetingBookedReply('he', { date: '2027-01-03', time: '17:00', location: 'Ramat Gan Office' }) },
+        { direction: 'in', message: 'תודה' },
+      ],
+      output: {},
+    });
+    assert.equal(thanksAfterBooking.followUpBeforeMeeting, false);
+    assert.equal(thanksAfterBooking.askedToBook, false);
+
+    const yesToOnline = interpretClientTurn({
+      inboundText: 'בסדר גמור',
+      session: { meeting_offer_asked_at: '2026-12-31T08:00:00.000Z' },
+      messages: [
+        { direction: 'out', message: 'אפשר לקיים את הפגישה *אונליין* ב־Microsoft Teams. האם זה מתאים לך?' },
+        { direction: 'in', message: 'בסדר גמור' },
+      ],
+      output: {},
+    });
+    assert.equal(yesToOnline.lastAsk, 'online_confirm');
+    assert.equal(yesToOnline.location, 'Teams');
+    assert.equal(yesToOnline.intent, 'location');
+
+    const anytime = interpretClientTurn({
+      inboundText: 'לו משני',
+      session: { meeting_offer_asked_at: '2026-12-31T08:00:00.000Z', meeting_location: 'Teams' },
+      messages: [
+        { direction: 'out', message: 'איזה *תאריך ושעה* יתאימו לכם לפגישה?' },
+        { direction: 'in', message: 'לו משני' },
+      ],
+      output: { clientTurn: { intent: 'anytime', anytime: true } },
+    });
+    assert.equal(anytime.anytime, true);
+    assert.equal(anytime.intent, 'anytime');
+    assert.equal(anytime.askedToBook, false);
+
+    const docsAfterSlots = interpretClientTurn({
+      inboundText: 'יש לי מסמכים',
+      session: { meeting_offer_asked_at: '2026-12-31T08:00:00.000Z', meeting_location: 'Teams' },
+      messages: [
+        { direction: 'out', message: 'Open times on the next working days:\nThursday, 01/01/2026\n10:00\n16:30' },
+        { direction: 'in', message: 'יש לי מסמכים' },
+      ],
+      output: {},
+    });
+    assert.equal(docsAfterSlots.lastAsk, 'slots');
+    assert.equal(docsAfterSlots.askedToBook, false);
+    assert.equal(docsAfterSlots.intent, 'other');
+
+    const pickAfterSlots = interpretClientTurn({
+      inboundText: 'Can I do 16:30?',
+      session: { meeting_offer_asked_at: '2026-12-31T08:00:00.000Z', meeting_location: 'Teams' },
+      messages: [
+        { direction: 'out', message: 'Open times on the next working days:\nThursday, 01/01/2026\n10:00\n16:30' },
+        { direction: 'in', message: 'Can I do 16:30?' },
+      ],
+      output: {},
+    });
+    assert.equal(pickAfterSlots.askedToBook, true);
+    assert.equal(pickAfterSlots.intent, 'datetime');
+  });
+
+  it('does not decline eligibility when the client asks about meeting cost after a booking', async () => {
+    const inbound = 'הפגישה הזאת לא. תעלה לי כסף נכון?';
+    const afterBooking = await runIntakeCrmActions({
+      conversation: { id: 'conv-l236698' },
+      session: {
+        id: 'session-l236698',
+        lifecycle: 'ready_for_review',
+        category_id: 50,
+        classification_status: 'matched',
+        confidence: 0.95,
+        language: 'he',
+        meeting_offer_asked_at: '2026-12-31T08:00:00.000Z',
+        meeting_location: 'Ramat Gan Office',
+        intake_created_lead_id: 'lead-l236698',
+        intake_meeting_id: 'meeting-l236698',
+      },
+      output: {
+        reply: farFetchedMeetingReply('he'),
+        eligibilityPlausible: false,
+        classification: { status: 'matched', categoryId: 50, confidence: 0.95 },
+      },
+      phone: '972500000000',
+      messages: [
+        { direction: 'out', sender_name: 'Intake Assistant', message: meetingCostReply('he') },
+        { direction: 'out', sender_name: 'Intake Assistant', message: meetingBookedReply('he', { date: '2027-01-03', time: '17:00', location: 'Ramat Gan Office' }) },
+        { direction: 'in', message: inbound },
+      ],
+      inboundText: inbound,
+      categoryConfig: [],
+      persist: false,
+      prepareOnly: true,
+    });
+    assert.equal(afterBooking.reply, meetingCostFollowUpReply('he'));
+    assert.equal(/מספיק בסיס מקצועי/.test(afterBooking.reply), false);
+    assert.match(afterBooking.reply, /לפני הפגישה/);
   });
 
   it('picks the client language and falls back to English', () => {

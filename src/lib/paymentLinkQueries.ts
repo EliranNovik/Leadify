@@ -6,6 +6,7 @@ import {
   parseLegacyLeadNumericId,
 } from './paymentLinkLeadRef';
 import { extractPelecardCodeFromText } from './pelecardErrors';
+import { normalizeWizcloudIncomeAccountKey } from './wizcloudAccountTypes';
 
 export type PaymentHistoryEntry = {
   id: string | number;
@@ -34,6 +35,37 @@ export type InsertPaymentLinkInput = {
   expiresAt: string;
   status?: string;
 };
+
+export async function readPlanIncomeAccountKey(
+  paymentPlanId: number,
+  isLegacyPaymentPlan: boolean,
+): Promise<string> {
+  if (!Number.isFinite(paymentPlanId)) return '';
+  const table = isLegacyPaymentPlan ? 'finances_paymentplanrow' : 'payment_plans';
+  const { data, error } = await supabase
+    .from(table)
+    .select('wizcloud_income_account_key')
+    .eq('id', paymentPlanId)
+    .maybeSingle();
+  if (error) return '';
+  return normalizeWizcloudIncomeAccountKey(data?.wizcloud_income_account_key, { allowDefault: false });
+}
+
+export async function snapshotIncomeAccountKeyOnPaymentLinks(options: {
+  paymentPlanId: number;
+  incomeAccountKey: string;
+}): Promise<void> {
+  const key = normalizeWizcloudIncomeAccountKey(options.incomeAccountKey, { allowDefault: false });
+  if (!key || !Number.isFinite(options.paymentPlanId)) return;
+  const { error } = await supabase
+    .from('payment_links')
+    .update({ wizcloud_income_account_key: key })
+    .eq('payment_plan_id', options.paymentPlanId)
+    .in('status', ['pending', 'processing', 'failed', 'cancelled', 'expired']);
+  if (error && !/wizcloud_income_account_key/i.test(error.message || '')) {
+    console.warn('[payment-link] snapshot income account:', error);
+  }
+}
 
 /** Insert payment_links with required lead ref (client_id or legacy_id) + plan_contact_id from payment plan row. */
 export async function insertPaymentLinkRecord(input: InsertPaymentLinkInput) {
@@ -96,7 +128,20 @@ export async function insertPaymentLinkRecord(input: InsertPaymentLinkInput) {
     }
   }
 
-  return supabase.from('payment_links').insert(row).select().single();
+  const incomeAccountKey = await readPlanIncomeAccountKey(
+    input.paymentPlanId,
+    Boolean(input.isLegacyPaymentPlan),
+  );
+  if (incomeAccountKey) {
+    row.wizcloud_income_account_key = incomeAccountKey;
+  }
+
+  const inserted = await supabase.from('payment_links').insert(row).select().single();
+  if (inserted.error && /wizcloud_income_account_key/i.test(inserted.error.message || '')) {
+    const { wizcloud_income_account_key: _income, ...rest } = row;
+    return supabase.from('payment_links').insert(rest).select().single();
+  }
+  return inserted;
 }
 
 /** Paid payment plan ids from Pelecard links (by plan row ids + lead ref fallback). */

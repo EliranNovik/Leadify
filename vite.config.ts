@@ -79,11 +79,15 @@ export default defineConfig({
         target: process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:3001',
         changeOrigin: true,
         secure: false,
+        timeout: 30000,
+        proxyTimeout: 30000,
       },
       '/dav': {
         target: process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:3001',
         changeOrigin: true,
         secure: false,
+        timeout: 30000,
+        proxyTimeout: 30000,
       },
     },
   }

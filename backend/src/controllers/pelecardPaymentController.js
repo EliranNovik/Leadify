@@ -268,6 +268,7 @@ async function getPaymentStatus(req, res) {
       payment.wizcloud_invoice_status !== 'success' &&
       payment.wizcloud_invoice_status !== 'failed' &&
       payment.wizcloud_invoice_status !== 'skipped' &&
+      payment.wizcloud_invoice_status !== 'pending' &&
       !payment.payper_invoice_link
     ) {
       payment = (await reconciliation.tryCreatePayperInvoiceForPaidLink(payment)) || payment;
@@ -808,10 +809,36 @@ async function createPayperInvoice(req, res) {
   }
 }
 
+/**
+ * GET /api/payments/pelecard/tax-receipt/:paymentId
+ * Public: the payment token is the capability. Opens the WizCloud/Payper PDF.
+ */
+async function getTaxReceipt(req, res) {
+  try {
+    const paymentId = String(req.params.paymentId || '').trim();
+    if (!paymentId) {
+      return res.status(400).type('text/plain').send('Missing payment');
+    }
+    console.info('[WizCloud] tax-receipt', { paymentId });
+    const result = await wizcloudInvoiceService.sendWizcloudDocumentForPayment(paymentId, res);
+    if (result.success) return;
+    const status = result.error === 'payment_not_found' ? 404 : 502;
+    if (!res.headersSent) {
+      return res.status(status).type('text/plain').send('Tax receipt is not available yet');
+    }
+  } catch (error) {
+    console.error('Get tax receipt error:', error);
+    if (!res.headersSent) {
+      return res.status(500).type('text/plain').send('Could not open tax receipt');
+    }
+  }
+}
+
 module.exports = {
   createPaymentSession,
   getPaymentStatus,
   getBillingContact,
+  getTaxReceipt,
   reconcilePayment,
   createPayperInvoice,
   getCheckoutCssInfo,

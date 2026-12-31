@@ -42,13 +42,14 @@ export type DesktopDriveCredential = {
   locked_until: string | null;
   revoked_at: string | null;
   created_at: string;
+  password_viewable?: boolean;
 };
 
 export type DesktopDriveEmployeeRow = {
   employeeId: number;
   name: string;
   email: string | null;
-  fired: boolean;
+  active: boolean;
   credential: DesktopDriveCredential | null;
 };
 
@@ -66,6 +67,15 @@ export async function fetchDesktopDriveEmployees() {
   return (payload.rows || []) as DesktopDriveEmployeeRow[];
 }
 
+export type DesktopDriveIssuedAccess = {
+  employeeId?: number;
+  name?: string;
+  username: string;
+  password: string;
+  bookmark: string;
+  onboarding: string;
+};
+
 export async function saveDesktopDriveAccess(body: {
   employeeId: number;
   enabled: boolean;
@@ -82,6 +92,20 @@ export async function saveDesktopDriveAccess(body: {
     password: string | null;
     bookmark: string;
     onboarding: string;
+  }>;
+}
+
+export async function viewDesktopDrivePassword(employeeId: number) {
+  return driveFetch('/api/admin/desktop-drive/password', {
+    method: 'POST',
+    body: JSON.stringify({ employeeId }),
+  }) as Promise<{
+    success: boolean;
+    username: string;
+    password: string;
+    bookmark: string;
+    onboarding: string;
+    needsRotate?: boolean;
   }>;
 }
 

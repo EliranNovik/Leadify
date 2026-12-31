@@ -60,19 +60,33 @@ function normalizeCountryText(value) {
     .replace(/\s+/g, ' ');
 }
 
+const NOT_COUNTRY_WORDS = new Set([
+  'no', 'yes', 'ok', 'hi', 'hey', 'in', 'on', 'at', 'to', 'or', 'be', 'do', 'so', 'me',
+  'my', 'we', 'he', 'it', 'if', 'as', 'an', 'am', 'is', 'by', 'id', 're', 'pm', 'yea',
+  'yeah', 'yep', 'nope', 'sure', 'fine', 'not', 'now', 'new',
+]);
+
+function looksLikeBareAcknowledgement(value) {
+  return /^(yes|no|ok|okay|okey|sure|fine|thanks?|thank you|hi|hey|yea|yeah|yep|nope|כן|לא|אוקיי|בסדר)[\s!.]*$/i.test(
+    String(value || '').trim(),
+  );
+}
+
 function countryIsoFromAlias(value) {
   const normalized = normalizeCountryText(value);
-  if (!normalized) return null;
+  if (!normalized || NOT_COUNTRY_WORDS.has(normalized) || looksLikeBareAcknowledgement(normalized)) return null;
   if (COUNTRY_ALIASES[normalized]) return COUNTRY_ALIASES[normalized];
-  if (/^[a-z]{2}$/.test(normalized)) return normalized.toUpperCase();
   return null;
 }
 
 function extractCountryHint(text) {
   const value = String(text || '').trim();
-  if (!value) return null;
+  if (!value || looksLikeBareAcknowledgement(value)) return null;
   const fromMatch = value.match(/(?:from|in|live in|located in|based in|מ|גר ב|גרה ב|נמצא ב|נמצאת ב)\s+([A-Za-z\u0590-\u05FF][A-Za-z\u0590-\u05FF\s.'-]{1,40})/i);
-  if (fromMatch) return fromMatch[1].trim();
+  if (fromMatch) {
+    const hint = fromMatch[1].trim();
+    return looksLikeBareAcknowledgement(hint) || NOT_COUNTRY_WORDS.has(normalizeCountryText(hint)) ? null : hint;
+  }
   if (value.length <= 40 && !/\d/.test(value) && !/[?؟]/.test(value)) return value;
   return null;
 }
@@ -142,6 +156,7 @@ module.exports = {
   COUNTRY_ALIASES,
   countryIsoFromAlias,
   extractCountryHint,
+  looksLikeBareAcknowledgement,
   lookupCountryRecord,
   resolveClientCountry,
 };

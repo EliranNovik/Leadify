@@ -293,7 +293,7 @@ async function enrichPaymentRow(data) {
     if (!enriched.leads?.lead_number && enriched.legacy_id != null) {
       const { data: legacyLead } = await supabase
         .from('leads_lead')
-        .select('id, name, email, phone, topic')
+        .select('id, name, email, phone, topic, language_id')
         .eq('id', enriched.legacy_id)
         .maybeSingle();
 
@@ -306,6 +306,7 @@ async function enrichPaymentRow(data) {
             email: legacyLead.email,
             phone: legacyLead.phone,
             topic: legacyLead.topic,
+            language_id: legacyLead.language_id,
           },
         };
       } else {
@@ -326,7 +327,7 @@ async function enrichPaymentRow(data) {
     // New lead: lead_number lives on leads (payment_links.client_id → leads.id)
     const { data: newLead } = await supabase
       .from('leads')
-      .select('lead_number, topic, name, email, phone')
+      .select('lead_number, topic, name, email, phone, language, language_id')
       .eq('id', enriched.client_id)
       .maybeSingle();
     if (newLead?.lead_number) {
@@ -338,6 +339,8 @@ async function enrichPaymentRow(data) {
           name: newLead.name,
           email: newLead.email,
           phone: newLead.phone,
+          language: newLead.language,
+          language_id: newLead.language_id,
         },
       };
     }
@@ -1273,7 +1276,11 @@ async function tryCreatePayperInvoiceForPaidLink(payment) {
   if (!payment || payment.status !== 'paid') return payment;
   if (!isAutomatedInvoiceEnabled()) return payment;
   if (payment.wizcloud_invoice_status === 'success' || payment.payper_invoice_link) return payment;
-  if (payment.wizcloud_invoice_status === 'failed' || payment.wizcloud_invoice_status === 'skipped') {
+  if (
+    payment.wizcloud_invoice_status === 'failed' ||
+    payment.wizcloud_invoice_status === 'skipped' ||
+    payment.wizcloud_invoice_status === 'pending'
+  ) {
     return payment;
   }
 

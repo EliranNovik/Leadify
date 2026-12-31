@@ -2,6 +2,7 @@ const serviceSupabase = require('../config/supabase');
 const { createUserScopedClient, detectSupabaseJwtMode } = require('../lib/desktopDriveJwt');
 const { generateAppPassword, hashAppPassword } = require('../lib/desktopDriveAuth');
 const { mountainDuckBookmark, onboardingSheet, driveHostPortPath } = require('../lib/desktopDriveBookmark');
+const { encrypt, decrypt } = require('../utils/encryption');
 
 function usernameForEmployee(employee, userEmail) {
   const email = String(userEmail || '').trim().toLowerCase();
@@ -19,20 +20,24 @@ function pickEmployeeEmail(candidates) {
   return String(usable[0].email).trim();
 }
 
+function isActiveStaffUser(user) {
+  return user?.is_active === true && user?.is_staff === true;
+}
+
 async function loadEmployees() {
   const { data, error } = await serviceSupabase
     .from('tenants_employee')
-    .select('id, display_name, fired')
+    .select('id, display_name')
     .order('display_name', { ascending: true });
   if (error) throw error;
   return data || [];
 }
 
-async function emailsByEmployeeId(employeeIds) {
+async function usersByEmployeeId(employeeIds) {
   if (!employeeIds.length) return new Map();
   const { data } = await serviceSupabase
     .from('users')
-    .select('employee_id, email, is_active')
+    .select('employee_id, email, is_active, is_staff')
     .in('employee_id', employeeIds);
   const byEmployee = new Map();
   for (const row of data || []) {
@@ -42,12 +47,33 @@ async function emailsByEmployeeId(employeeIds) {
     list.push(row);
     byEmployee.set(id, list);
   }
+  return byEmployee;
+}
+
+function emailsFromUsers(byEmployee) {
   const map = new Map();
   for (const [id, rows] of byEmployee) {
     const email = pickEmployeeEmail(rows);
     if (email) map.set(id, email);
   }
   return map;
+}
+
+function activeEmployeeIdsFromUsers(byEmployee) {
+  const ids = new Set();
+  for (const [id, rows] of byEmployee) {
+    if ((rows || []).some(isActiveStaffUser)) ids.add(id);
+  }
+  return ids;
+}
+
+async function emailsByEmployeeId(employeeIds) {
+  return emailsFromUsers(await usersByEmployeeId(employeeIds));
+}
+
+async function employeeIsActive(employeeId) {
+  const users = await usersByEmployeeId([employeeId]);
+  return activeEmployeeIdsFromUsers(users).has(Number(employeeId));
 }
 
 async function status(_req, res) {
@@ -68,21 +94,38 @@ async function status(_req, res) {
 async function list(req, res) {
   try {
     const employees = await loadEmployees();
-    const emails = await emailsByEmployeeId(employees.map((row) => row.id));
-    const { data: creds, error } = await serviceSupabase
+    const users = await usersByEmployeeId(employees.map((row) => row.id));
+    const emails = emailsFromUsers(users);
+    const activeIds = activeEmployeeIdsFromUsers(users);
+    let { data: creds, error } = await serviceSupabase
       .from('drive_device_credentials')
       .select(
-        'id, employee_id, username, enabled, can_write, can_delete, last_used_at, failed_attempts, locked_until, revoked_at, created_at',
+        'id, employee_id, username, enabled, can_write, can_delete, last_used_at, failed_attempts, locked_until, revoked_at, created_at, password_encrypted',
       );
+    if (error && /password_encrypted/i.test(error.message || '')) {
+      ({ data: creds, error } = await serviceSupabase
+        .from('drive_device_credentials')
+        .select(
+          'id, employee_id, username, enabled, can_write, can_delete, last_used_at, failed_attempts, locked_until, revoked_at, created_at',
+        ));
+    }
     if (error) throw error;
-    const byEmployee = new Map((creds || []).map((row) => [Number(row.employee_id), row]));
+    const byEmployee = new Map(
+      (creds || []).map((row) => {
+        const { password_encrypted: passwordEncrypted, ...safe } = row;
+        return [
+          Number(row.employee_id),
+          { ...safe, password_viewable: Boolean(passwordEncrypted) },
+        ];
+      }),
+    );
     const rows = employees.map((employee) => {
       const email = emails.get(Number(employee.id)) || null;
       return {
         employeeId: employee.id,
         name: employee.display_name || usernameForEmployee(employee, email),
         email,
-        fired: employee.fired === true,
+        active: activeIds.has(Number(employee.id)),
         credential: byEmployee.get(Number(employee.id)) || null,
       };
     });
@@ -101,40 +144,42 @@ async function upsert(req, res) {
     }
     const { data: employee, error: empErr } = await serviceSupabase
       .from('tenants_employee')
-      .select('id, display_name, fired')
+      .select('id, display_name')
       .eq('id', employeeId)
       .maybeSingle();
     if (empErr || !employee) {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
-    if (employee.fired === true) {
-      return res.status(400).json({ success: false, error: 'Fired employees cannot have desktop access' });
-    }
-
     const emails = await emailsByEmployeeId([employeeId]);
     const username = usernameForEmployee(employee, emails.get(employeeId));
     const enabled = req.body.enabled !== false;
+    if (enabled && !(await employeeIsActive(employeeId))) {
+      return res.status(400).json({ success: false, error: 'Inactive employees cannot have desktop access' });
+    }
     const canWrite = req.body.canWrite !== false;
     const canDelete = req.body.canDelete === true;
     const rotatePassword = req.body.rotatePassword === true;
 
     const { data: existing } = await serviceSupabase
       .from('drive_device_credentials')
-      .select('id, password_hash')
+      .select('id, password_hash, password_encrypted')
       .eq('employee_id', employeeId)
       .maybeSingle();
 
     let plainPassword = null;
     let passwordHash = existing?.password_hash || null;
+    let passwordEncrypted = existing?.password_encrypted || null;
     if (!existing || rotatePassword || !passwordHash) {
       plainPassword = generateAppPassword();
       passwordHash = await hashAppPassword(plainPassword);
+      passwordEncrypted = encrypt(plainPassword);
     }
 
     const payload = {
       employee_id: employeeId,
       username,
       password_hash: passwordHash,
+      password_encrypted: passwordEncrypted,
       enabled,
       can_write: canWrite,
       can_delete: canDelete,
@@ -160,6 +205,45 @@ async function upsert(req, res) {
     });
   } catch (error) {
     console.error('desktop drive upsert:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+}
+
+async function revealPassword(req, res) {
+  try {
+    const employeeId = Number(req.body.employeeId || req.query.employeeId);
+    if (!Number.isFinite(employeeId)) {
+      return res.status(400).json({ success: false, error: 'employeeId is required' });
+    }
+    const { data: cred, error } = await serviceSupabase
+      .from('drive_device_credentials')
+      .select('username, enabled, revoked_at, password_encrypted')
+      .eq('employee_id', employeeId)
+      .maybeSingle();
+    if (error) throw error;
+    if (!cred || cred.enabled !== true || cred.revoked_at) {
+      return res.status(404).json({ success: false, error: 'Desktop access is not enabled' });
+    }
+    if (!cred.password_encrypted) {
+      return res.status(409).json({
+        success: false,
+        needsRotate: true,
+        error: 'This password was created before viewing was available. Rotate it once, then you can view it anytime.',
+      });
+    }
+    const password = decrypt(cred.password_encrypted);
+    if (!password) {
+      return res.status(500).json({ success: false, error: 'Could not read the stored password' });
+    }
+    return res.json({
+      success: true,
+      username: cred.username,
+      password,
+      bookmark: mountainDuckBookmark({ username: cred.username }),
+      onboarding: onboardingSheet({ username: cred.username }),
+    });
+  } catch (error) {
+    console.error('desktop drive reveal password:', error);
     return res.status(500).json({ success: false, error: error.message });
   }
 }
@@ -246,6 +330,7 @@ module.exports = {
   activity,
   list,
   restore,
+  revealPassword,
   revoke,
   status,
   trash,

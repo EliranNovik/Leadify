@@ -277,6 +277,18 @@ const PelecardCheckoutFrame: React.FC<PelecardCheckoutFrameProps> = ({
               <p className="text-xs text-gray-500 mt-4">Connecting to Pelecard…</p>
             </div>
           )}
+          {onRetry ? (
+            <div className="flex justify-end px-1 pb-2">
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs h-8 min-h-8 text-gray-500 hover:text-gray-800"
+                onClick={onRetry}
+              >
+                <ArrowPathIcon className="w-3.5 h-3.5" />
+                Start new checkout
+              </button>
+            </div>
+          ) : null}
           <iframe
             ref={iframeRef}
             title={title}

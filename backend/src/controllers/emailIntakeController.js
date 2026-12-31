@@ -37,18 +37,21 @@ const {
   emailLooksClearEnough,
   ensureEmailFollowUpQuestions,
   ensureEmailMeetingInterestAsk,
+  inboundLooksLikeMeetingDetail,
   shapeClearEmailIntakeReply,
   resolveEmailClientName,
   ensureEmailClientGreeting,
 } = require('../lib/emailIntakeFormat');
 const { ensureEmailDocumentAcknowledgement } = require('../lib/emailIntakeAttachments');
+const { stripModelBookingConfirm, meetingDateTimeQuestion, clientAskedToBookMeeting, clientAskedForConsultation } = require('../lib/whatsappIntakeActions');
+const { intakeMessageText } = require('../lib/whatsappIntakeMedia');
 const {
   shouldTransferSmallWithoutMeeting,
   smallWithoutMeetingTransferReply,
   smallWithoutMeetingRecipients,
   forwardSubject,
 } = require('../lib/emailIntakeSmallWithoutMeeting');
-const { prepareEmailIntakeAttachments } = require('../services/emailIntakeAttachmentService');
+const { prepareEmailIntakeAttachments, fileEmailIntakeAttachmentsToLead } = require('../services/emailIntakeAttachmentService');
 
 function playgroundSession(raw) {
   const session = raw && typeof raw === 'object' ? raw : {};
@@ -329,11 +332,54 @@ exports.approveSuggestion = async (req, res) => {
         console.warn('Email intake could not create the Small without meeting lead:', error.message || error);
       }
     }
+    let replyToSend = reply;
+    if (!partnerReferral && !transfer) {
+      try {
+        const categories = await store.loadActiveCategories();
+        const categoryConfig = await store.loadCategoryConfig();
+        const categoryId = bundle.session.category_override_id || bundle.session.category_id;
+        const categoryName = (categories.find((row) => Number(row.id) === Number(categoryId)) || {}).name || null;
+        const output = bundle.suggestion.structured_output || {};
+        const crm = await runIntakeCrmActions({
+          conversation: bundle.conversation,
+          session: bundle.session,
+          output: { ...output, reply: replyToSend },
+          phone: null,
+          messages,
+          inboundText: intakeMessageText(latestInbound) || latestInbound?.message || latestInbound?.text || '',
+          categoryConfig,
+          categoryName,
+          persist: true,
+          channel: 'email',
+          sessionStore: store,
+          createLead: createEmailIntakeLead,
+        });
+        if (crm.session?.intake_created_lead_id) {
+          bundle.session.intake_created_lead_id = crm.session.intake_created_lead_id;
+        }
+        if (crm.reply && (crm.meeting?.booked || crm.slots?.length || /not available|אינה פנויה/i.test(crm.reply))) {
+          replyToSend = crm.reply;
+        } else if (!crm.meeting?.booked) {
+          replyToSend = stripModelBookingConfirm(replyToSend) || replyToSend;
+        }
+        if (bundle.session.intake_created_lead_id) {
+          await fileEmailIntakeAttachmentsToLead({
+            senderEmail: normalizeEmail(req.body.email),
+            leadId: bundle.session.intake_created_lead_id,
+            messages,
+          }).catch((error) => {
+            console.warn('Email intake could not file attachments on the lead:', error.message || error);
+          });
+        }
+      } catch (error) {
+        console.warn('Email intake could not persist CRM on approve:', error.message || error);
+      }
+    }
     const sent = await sendIntakeEmail({
       conversation: bundle.conversation,
       session: bundle.session,
       senderEmail: normalizeEmail(req.body.email),
-      reply,
+      reply: replyToSend,
       subject: latestInbound?.subject,
       sendKind: req.body.reply && req.body.reply !== bundle.suggestion.reply_text ? 'copilot_edit' : 'copilot_approve',
       config: { ...config, mode: 'autopilot', enabled: true },
@@ -439,7 +485,7 @@ exports.playground = async (req, res) => {
     const validated = validateStructuredOutput(raw, {
       activeCategoryIds: categories.map((row) => row.id),
       conversationMessageIds: messages.map((row) => row.id).filter(Boolean),
-      alreadyIntroduced: conversationAlreadyIntroduced(messages),
+      alreadyIntroduced: conversationAlreadyIntroduced(messages, session),
       alreadyMentionedLegalReview: conversationAlreadyMentionedLegalReview(messages),
       phase: questionState.phase,
       remainingQuestions: questionState.remainingQuestions,
@@ -559,7 +605,7 @@ exports.playground = async (req, res) => {
           modelName: output.intake.clientName,
           sessionName: nextSession.client_name,
         }),
-        alreadyIntroduced: conversationAlreadyIntroduced(messages),
+        alreadyIntroduced: conversationAlreadyIntroduced(messages, nextSession),
         subject: inboundForTransfer?.subject || req.body.subject,
         senderEmail: inboundForTransfer?.sender_email,
         inboundText: inboundForTransfer?.message || '',
@@ -592,7 +638,7 @@ exports.playground = async (req, res) => {
         reply = shapeClearEmailIntakeReply({
           output,
           language: replyLanguage(nextSession, inbound?.message || reply),
-          alreadyIntroduced: conversationAlreadyIntroduced(messages),
+          alreadyIntroduced: conversationAlreadyIntroduced(messages, nextSession),
           categoryName,
           clientName: resolveEmailClientName({
             senderName: inbound?.sender_name,
@@ -603,20 +649,25 @@ exports.playground = async (req, res) => {
           }),
         });
       } else {
-        reply = ensureEmailFollowUpQuestions(reply, {
-          inboundText: inbound?.message || '',
-          categoryName,
-          categoryConfig,
-          categoryId,
-          missingInformation: output.intake.missingInformation,
-          language: replyLanguage(nextSession, inbound?.message || reply),
-          clearEnough,
-          phase: questionState.phase,
-        });
-        reply = ensureEmailMeetingInterestAsk(
-          reply,
-          replyLanguage(nextSession, inbound?.message || reply),
-        );
+        const alreadyBooking = clientAskedToBookMeeting(inbound?.message || '')
+          || clientAskedForConsultation(inbound?.message || '')
+          || inboundLooksLikeMeetingDetail(inbound?.message || '');
+        if (!alreadyBooking) {
+          reply = ensureEmailFollowUpQuestions(reply, {
+            inboundText: inbound?.message || '',
+            categoryName,
+            categoryConfig,
+            categoryId,
+            missingInformation: output.intake.missingInformation,
+            language: replyLanguage(nextSession, inbound?.message || reply),
+            clearEnough,
+            phase: questionState.phase,
+          });
+          reply = ensureEmailMeetingInterestAsk(
+            reply,
+            replyLanguage(nextSession, inbound?.message || reply),
+          );
+        }
       }
       const modelReply = reply;
       const crm = await runIntakeCrmActions({
@@ -634,10 +685,15 @@ exports.playground = async (req, res) => {
         sessionStore: store,
         createLead: createEmailIntakeLead,
       });
-      if (crm.reply) {
+      if (typeof crm.reply === 'string' && crm.reply.trim()) {
         reply = !clearEnough && questionState.phase === 'collecting'
           ? combineEmailIntakeAndMeeting(modelReply, crm.reply)
           : crm.reply;
+      } else if (typeof crm.reply === 'string' && !crm.meeting?.booked) {
+        reply = stripModelBookingConfirm(modelReply);
+        if (!String(reply || '').trim()) {
+          reply = meetingDateTimeQuestion(replyLanguage(nextSession, inbound?.message || ''));
+        }
       }
       if (crm.session) Object.assign(nextSession, crm.session);
     }
@@ -652,7 +708,7 @@ exports.playground = async (req, res) => {
       );
       reply = ensureEmailClientGreeting(reply, {
         language: replyLanguage(nextSession, latestInbound?.message || reply),
-        alreadyIntroduced: conversationAlreadyIntroduced(messages),
+        alreadyIntroduced: conversationAlreadyIntroduced(messages, nextSession),
         senderName: latestInbound?.sender_name,
         senderEmail: latestInbound?.sender_email,
         inboundText: latestInbound?.message || '',
@@ -660,6 +716,9 @@ exports.playground = async (req, res) => {
         sessionName: nextSession.client_name,
       });
       reply = applyEmailKeywordBold(polishEmailIntakeReply(tidyEmailIntakeReply(reply)));
+      if (!nextSession.intake_meeting_id) {
+        reply = stripModelBookingConfirm(reply);
+      }
     }
     const subject = transferSmallWithoutMeeting
       ? forwardSubject(req.body.subject || latestInbound?.subject || messages.find((row) => row.subject)?.subject)

@@ -11,10 +11,10 @@ ALTER TABLE public.leads_lead
   ADD COLUMN IF NOT EXISTS wizcloud_account_synced_at timestamptz;
 
 COMMENT ON COLUMN public.leads.wizcloud_account_key IS
-  'WizCloud AccountKey for the main contact. The ID number, up to 15 characters.';
+  'WizCloud AccountKey for this lead (max 15). Passport/ID when present, otherwise lead_number.';
 COMMENT ON COLUMN public.leads.wizcloud_account_synced_at IS
   'When the lead contacts were last sent to WizCloud.';
 COMMENT ON COLUMN public.leads_lead.wizcloud_account_key IS
-  'WizCloud AccountKey for the main contact. The ID number, up to 15 characters.';
+  'WizCloud AccountKey for this lead (max 15). Passport/ID when present, otherwise lead_number or G{legacy id}.';
 COMMENT ON COLUMN public.leads_lead.wizcloud_account_synced_at IS
   'When the lead contacts were last sent to WizCloud.';

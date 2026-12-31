@@ -5,6 +5,7 @@
  */
 
 const { isExpenseNoVatPayment, isLegacyPaymentPlanLink, paymentOrderLabel } = require('./paymentPlanOrder');
+const { normalizeWizcloudIncomeAccountKey } = require('./wizcloudChartAccounts');
 
 const PAYMENT_AMOUNT_MATCH_EPS = 0.009;
 
@@ -101,6 +102,36 @@ function applySnapshotToPaymentLink(link, snapshot) {
   };
 }
 
+async function readPlanIncomeAccountKey(supabase, payment) {
+  const planId = Number(payment?.payment_plan_id);
+  if (!Number.isFinite(planId)) return '';
+  const table = isLegacyPaymentPlanLink(payment) ? 'finances_paymentplanrow' : 'payment_plans';
+  const { data, error } = await supabase
+    .from(table)
+    .select('wizcloud_income_account_key')
+    .eq('id', planId)
+    .maybeSingle();
+  if (error) return '';
+  return normalizeWizcloudIncomeAccountKey(data?.wizcloud_income_account_key, { allowDefault: false });
+}
+
+async function persistIncomeAccountOnLink(supabase, payment, incomeAccountKey) {
+  const key = normalizeWizcloudIncomeAccountKey(incomeAccountKey, { allowDefault: false });
+  if (!key || !payment?.id) return payment;
+  if (String(payment.wizcloud_income_account_key || '') === key) return payment;
+  const { error } = await supabase
+    .from('payment_links')
+    .update({ wizcloud_income_account_key: key })
+    .eq('id', payment.id);
+  if (error) {
+    if (!/wizcloud_income_account_key/i.test(error.message || '')) {
+      console.error('[payment-link] persist income account failed', error);
+    }
+    return payment;
+  }
+  return { ...payment, wizcloud_income_account_key: key };
+}
+
 async function loadPlanSnapshot(supabase, payment) {
   const planId = Number(payment?.payment_plan_id);
   if (!Number.isFinite(planId)) return null;
@@ -154,11 +185,17 @@ async function syncUnpaidPaymentLinkToPlan(supabase, payment) {
   if (String(payment.status || '').toLowerCase() === 'paid') return payment;
   if (isOpenFinancePending(payment)) return payment;
 
+  const incomeAccountKey = await readPlanIncomeAccountKey(supabase, payment);
   const snapshot = await loadPlanSnapshot(supabase, payment);
-  if (!snapshot || snapshot.paid) return payment;
-  if (snapshot.totalAmount <= 0 && Number(payment.total_amount) > 0) return payment;
+  if (!snapshot || snapshot.paid) {
+    return persistIncomeAccountOnLink(supabase, payment, incomeAccountKey);
+  }
+  if (snapshot.totalAmount <= 0 && Number(payment.total_amount) > 0) {
+    return persistIncomeAccountOnLink(supabase, payment, incomeAccountKey);
+  }
   if (paymentLinkMatchesSnapshot(payment, snapshot)) {
-    return applySnapshotToPaymentLink(payment, snapshot);
+    const matched = applySnapshotToPaymentLink(payment, snapshot);
+    return persistIncomeAccountOnLink(supabase, matched, incomeAccountKey);
   }
 
   const next = applySnapshotToPaymentLink(payment, snapshot);
@@ -171,12 +208,17 @@ async function syncUnpaidPaymentLinkToPlan(supabase, payment) {
     pelecard_session_url: null,
     pelecard_confirmation_key: null,
   };
+  if (incomeAccountKey) updates.wizcloud_income_account_key = incomeAccountKey;
   const status = String(payment.status || 'pending').toLowerCase();
   if (status === 'processing' || status === 'failed' || status === 'cancelled' || status === 'expired') {
     updates.status = 'pending';
   }
 
-  const { error } = await supabase.from('payment_links').update(updates).eq('id', payment.id);
+  let { error } = await supabase.from('payment_links').update(updates).eq('id', payment.id);
+  if (error && /wizcloud_income_account_key/i.test(error.message || '')) {
+    const { wizcloud_income_account_key: _income, ...rest } = updates;
+    ({ error } = await supabase.from('payment_links').update(rest).eq('id', payment.id));
+  }
   if (error) {
     console.error('[payment-link] sync unpaid link to plan failed', error);
     return next;
@@ -201,5 +243,6 @@ module.exports = {
   paymentLinkMatchesSnapshot,
   applySnapshotToPaymentLink,
   loadPlanSnapshot,
+  readPlanIncomeAccountKey,
   syncUnpaidPaymentLinkToPlan,
 };

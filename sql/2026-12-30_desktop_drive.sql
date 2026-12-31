@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS public.drive_device_credentials (
   employee_id bigint NOT NULL REFERENCES public.tenants_employee (id) ON DELETE CASCADE,
   username text NOT NULL,
   password_hash text,
+  password_encrypted text,
   enabled boolean NOT NULL DEFAULT true,
   can_write boolean NOT NULL DEFAULT true,
   can_delete boolean NOT NULL DEFAULT false,

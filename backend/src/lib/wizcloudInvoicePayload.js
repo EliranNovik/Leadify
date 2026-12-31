@@ -69,9 +69,35 @@ function todayIsoDate() {
   }).format(new Date());
 }
 
+function isHebrewLanguage(language) {
+  return String(language || '').toLowerCase().startsWith('he');
+}
+
+function paymentPageLanguage(language) {
+  return isHebrewLanguage(language) ? 'heb' : 'eng';
+}
+
+function printStyleForLanguage(config, language, options = {}) {
+  const he = Number(config?.printStyleHe);
+  const en = Number(config?.printStyleEn);
+  const enFx = Number(config?.printStyleEnFx);
+  const fallback = Number(config?.printStyle);
+  const fx = options.fx === true || Number(options.documentId) === 62;
+  if (isHebrewLanguage(language)) {
+    if (Number.isFinite(he) && he > 0) return he;
+  } else if (fx && Number.isFinite(enFx) && enFx > 0) {
+    return enFx;
+  } else if (Number.isFinite(en) && en > 0) {
+    return en;
+  }
+  if (Number.isFinite(fallback) && fallback > 0) return fallback;
+  return null;
+}
+
 function buildCreateInvReceiptBody({
   config,
   accountKey,
+  incomeAccountKey,
   name,
   email,
   phone,
@@ -80,12 +106,18 @@ function buildCreateInvReceiptBody({
   lineAmount,
   cancelVat,
   last4,
+  language,
+  englishDescription,
 }) {
   const issueDate = todayIsoDate();
-  const itemName = clip(description, 100) || 'Legal services';
+  const hebrew = isHebrewLanguage(language);
+  const itemName = clip(description, 100) || (hebrew ? 'שירותים משפטיים' : 'Legal services');
+  const foreignName = clip(englishDescription, 100) || clip(itemName, 100) || 'Legal services';
   const details = clip(description, 250) || itemName;
   const paymentTotal = roundMoney(paidTotal);
   const price = roundMoney(lineAmount);
+  const salesAcc = compactAccountKey(incomeAccountKey);
+  const printStyle = printStyleForLanguage(config, language, { documentId: config.documentId });
 
   return {
     data: {
@@ -103,14 +135,17 @@ function buildCreateInvReceiptBody({
         Tftal: paymentTotal,
         Details: details,
         cancelvat: cancelVat === true,
+        ...(printStyle != null ? { PrintStyle: printStyle } : {}),
       },
       moves: [
         {
           ItemKey: config.itemKey,
           ItemName: itemName,
+          ForignName: foreignName,
           Quantity: 1,
           Price: price,
           Tftal: price,
+          ...(salesAcc ? { Acc: salesAcc, SalesAcc: salesAcc } : {}),
         },
       ],
       Payment: {
@@ -120,6 +155,7 @@ function buildCreateInvReceiptBody({
           last4dig: last4 || '0000',
           payments: 1,
           type: 'רגיל',
+          language: paymentPageLanguage(language),
         },
       },
     },
@@ -131,5 +167,8 @@ module.exports = {
   compactAccountKey,
   paymentHasIsraeliVat,
   resolveReceiptAmounts,
+  isHebrewLanguage,
+  paymentPageLanguage,
+  printStyleForLanguage,
   buildCreateInvReceiptBody,
 };

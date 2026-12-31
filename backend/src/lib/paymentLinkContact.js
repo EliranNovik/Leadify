@@ -37,16 +37,16 @@ function resolveClientNameFromDescription(paymentLink) {
   return 'Client';
 }
 
-function resolvePaymentDescription(paymentLink) {
+function resolvePaymentDescription(paymentLink, language = 'en') {
   if (paymentLink.payment_plans?.payment_order != null) {
-    return paymentOrderLabel(paymentLink.payment_plans.payment_order);
+    return paymentOrderLabel(paymentLink.payment_plans.payment_order, language);
   }
   if (paymentLink.legacy_payment_plan?.order != null) {
-    return paymentOrderLabel(paymentLink.legacy_payment_plan.order);
+    return paymentOrderLabel(paymentLink.legacy_payment_plan.order, language);
   }
   const desc = paymentLink.description || '';
   const prefix = desc.split(' - ')[0]?.trim();
-  return prefix ? paymentOrderLabel(prefix) : paymentLink.description || 'Payment';
+  return prefix ? paymentOrderLabel(prefix, language) : paymentOrderLabel(paymentLink.description || 'Payment', language);
 }
 
 /**

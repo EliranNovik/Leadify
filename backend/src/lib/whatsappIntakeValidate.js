@@ -125,6 +125,9 @@ function validateStructuredOutput(raw, {
       eligibilityPlausible: raw.eligibilityPlausible ?? raw.eligibility_plausible ?? null,
       enoughInformation: raw.enoughInformation ?? raw.enough_information ?? null,
       meeting: raw.meeting && typeof raw.meeting === 'object' ? raw.meeting : null,
+      clientTurn: raw.clientTurn && typeof raw.clientTurn === 'object'
+        ? raw.clientTurn
+        : (raw.client_turn && typeof raw.client_turn === 'object' ? raw.client_turn : null),
       clientEmail: raw.clientEmail || raw.client_email || raw.intake?.clientEmail || null,
       shouldReply: skipReply ? false : (shouldReply !== false),
       skipReason: raw.skipReason || raw.skip_reason || (skipReply ? 'unrelated' : null),

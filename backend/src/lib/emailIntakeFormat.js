@@ -216,6 +216,16 @@ function professionalMeetingBlock(meetingQuestions, hebrew) {
 
 function polishEmailIntakeReply(text) {
   const hebrew = /[\u0590-\u05FF]/.test(String(text || ''));
+  const { hasMeetingSlotOffers } = require('./whatsappIntakeActions');
+  if (hasMeetingSlotOffers(text)) {
+    const paragraphs = String(text || '')
+      .split(/\n\s*\n/)
+      .map((paragraph) => paragraph.trim())
+      .filter(Boolean);
+    const closing = paragraphs.filter(isAvailabilityParagraph).slice(0, 1);
+    const body = mergeRelatedEmailParagraphs(paragraphs.filter((paragraph) => !isAvailabilityParagraph(paragraph)));
+    return [...body, ...closing].join('\n\n').trim();
+  }
   let next = normalizeNeedCasing(text)
     .replace(
       /The meeting is \*?mostly free\*?\. The office will contact you before the meeting and let you know\./gi,
@@ -265,21 +275,26 @@ function isGenericEmailMeetingOffer(paragraph) {
   return /(would you like to book a \*?meeting\*?|האם תרצו לקבוע \*?פגישה\*?)/i.test(String(paragraph || ''));
 }
 
-function ensureEmailMeetingLocationOffer(reply, language, { askDateTime = false } = {}) {
-  const { meetingLocationQuestion, meetingDateTimeQuestion } = require('./whatsappIntakeActions');
+function ensureEmailMeetingLocationOffer(reply, language, { askDateTime = false, slotOffers = [] } = {}) {
+  const { meetingLocationQuestion, meetingDateTimeQuestion, ensureMeetingSlotOffers } = require('./whatsappIntakeActions');
   const kept = String(reply || '')
     .split(/\n\s*\n/)
     .map((paragraph) => paragraph.trim())
     .filter((paragraph) => paragraph && !isGenericEmailMeetingOffer(paragraph) && !isMeetingQuestionParagraph(paragraph));
   const text = kept.join('\n\n').trim();
   const questions = [meetingLocationQuestion(language)];
-  if (askDateTime) questions.push(meetingDateTimeQuestion(language));
   if (
     !askDateTime
     && /(ramat gan|רמת גן).{0,40}(online|אונליין)|(online|אונליין).{0,40}(ramat gan|רמת גן)/i.test(String(reply || ''))
   ) {
     return tidyEmailIntakeReply(String(reply || '').replace(/(would you like to book a \*?meeting\*?[^.?\n]*\??|האם תרצו לקבוע \*?פגישה\*?[^.?\n]*\??)/gi, '').trim());
   }
+  if (askDateTime && (slotOffers || []).some((offer) => offer?.times?.length)) {
+    return tidyEmailIntakeReply(
+      ensureMeetingSlotOffers([text, ...questions].filter(Boolean).join('\n\n'), language, slotOffers, { keepQuestions: true }),
+    );
+  }
+  if (askDateTime) questions.push(meetingDateTimeQuestion(language));
   return tidyEmailIntakeReply([text, ...questions].filter(Boolean).join('\n\n'));
 }
 
@@ -353,6 +368,10 @@ function combineEmailIntakeAndMeeting(intakeReply, meetingReply) {
   const intake = String(intakeReply || '').trim();
   if (!meeting) return intake;
   if (!intake || meeting === intake) return meeting;
+  const { hasMeetingSlotOffers } = require('./whatsappIntakeActions');
+  if (hasMeetingSlotOffers(meeting) || countReplyQuestions(meeting) >= 3) {
+    return tidyEmailIntakeReply(meeting);
+  }
   const questions = intake
     .split(/\n\s*\n/)
     .map((paragraph) => paragraph.trim())
@@ -531,14 +550,16 @@ function ensureEmailFollowUpQuestions(reply, {
 } = {}) {
   const text = String(reply || '').trim();
   if (!text || clearEnough || phase !== 'collecting') return text;
-  if (countReplyQuestions(text) >= 2) return text;
+  const existingQuestions = countReplyQuestions(text);
+  if (existingQuestions >= 2) return text;
   const configured = (categoryConfig || []).find((row) => Number(row.category_id) === Number(categoryId));
   const configuredQuestions = Array.isArray(configured?.relevant_questions)
     ? configured.relevant_questions.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 4)
     : [];
-  const questions = configuredQuestions.length >= 2
+  const questions = (configuredQuestions.length >= 2
     ? configuredQuestions
-    : fallbackEmailFollowUpQuestions({ inboundText, categoryName, missingInformation, language });
+    : fallbackEmailFollowUpQuestions({ inboundText, categoryName, missingInformation, language })
+  ).slice(0, Math.max(0, 4 - existingQuestions));
   if (!questions.length) return text;
   const hebrew = isHebrewEmailLanguage(language);
   const intro = hebrew ? 'כדי שנוכל להמשיך, אנא השיבו על השאלות הבאות:' : 'To continue, please reply with the following:';
@@ -813,7 +834,7 @@ const EMAIL_REPLY_FORMAT_RULES = `Email presentation
 - Introduce yourself only once per sender, in the first reply. Later replies must not greet again or repeat who you are.
 - While collecting, do not keep saying that the legal team will review the matter.
 - You do not need every fact before moving forward. If the request already includes some case information, skip remaining intake questions and book the meeting in this email.
-- If the client asks to book a meeting, asks for availability, or asks for a consultation, answer that request in this email. Ask whether they prefer the *Ramat Gan* office or online, and ask for the *date and time* so the meeting can be booked. Do not ignore it and do not continue only with more intake questions. A fee question does not cancel that meeting request.
+- If the client asks to book a meeting, asks for availability, or asks for a consultation, answer that request in this email. Ask whether they prefer the *Ramat Gan* office or online, and include real open times for tomorrow and the next working day when the system listed them. Ask the client to pick one of those times. Do not invent a meeting date or time, and never say a meeting is booked unless the system created it. Do not ignore a booking request and do not continue only with more intake questions. A fee question does not cancel that meeting request.
 - If the client offers to share documents, acknowledge that offer and tell them they may send the documents to this email. If attachments are already included, read them and thank the client for sending them.
 - Client messages may include attachment readings. Treat that material as part of the client email. Do not say you cannot open attachments. Do not give legal advice about a document.
 - Never tell the client that their email was cut off, truncated, unreadable, incomplete, or that you could not read the full message. Work from the text you have. If a needed detail is missing, ask for that detail in a normal intake question. Do not mention a technical problem.
@@ -844,6 +865,7 @@ module.exports = {
   emailLooksClearEnough,
   ensureEmailFollowUpQuestions,
   ensureEmailMeetingInterestAsk,
+  inboundLooksLikeMeetingDetail,
   selectCurrentEmailIntakeMessages,
   shapeClearEmailIntakeReply,
   resolveEmailClientName,

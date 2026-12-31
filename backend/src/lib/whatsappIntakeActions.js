@@ -6,6 +6,7 @@ const {
   formatTimezonePlaceName,
 } = require('./bookingTimezone');
 const { looksLikeMeetingCostMention, stripMeetingCostMention } = require('./whatsappIntakeFormat');
+const { clientAgreedToMeetingProposal } = require('./whatsappIntakeMeetingTime');
 
 const ELIGIBILITY_MIN_CONFIDENCE = 0.75;
 
@@ -135,7 +136,7 @@ function clientAskedForConsultation(text) {
 
 function clientAskedMeetingCost(text, session) {
   const value = String(text || '');
-  const asksCost = /\b(free|paid|cost|price|fee|charge|payment|how much)\b|חינם|בחינם|בתשלום|עלות|מחיר|כמה עולה|תשלום/i.test(value);
+  const asksCost = /\b(free|paid|cost|price|fee|charge|payment|how much|money|expensive)\b|חינם|בחינם|בתשלום|עלות|מחיר|כמה עולה|תשלום|כסף|(יעלה|תעלה|עולה)\s+לי/i.test(value);
   if (!asksCost) return false;
   if (/(meeting|appointment|פגישה|consultation|ייעוץ|встреч|зустріч|موعد|rendez-vous|cita|termin|reunião)/i.test(value)) return true;
   return Boolean(session?.meeting_offer_asked_at || session?.intake_meeting_id);
@@ -226,8 +227,8 @@ function meetingSlotOfferZoneLabel(offers, language) {
   return isHebrewLanguage(language) ? `שעון ${place}` : `${place} time`;
 }
 
-function formatMeetingSlotOffers(offers, language) {
-  return limitMeetingSlotOffers(offers)
+function formatMeetingSlotOffers(offers, language, maxSlots = MAX_MEETING_SLOT_OFFERS) {
+  return limitMeetingSlotOffers(offers, maxSlots)
     .map((offer) => [`*${formatMeetingDate(offer.date, language)}*`, ...offer.times].join('\n'))
     .join('\n\n');
 }
@@ -281,9 +282,9 @@ function meetingCostReply(language) {
 
 function meetingCostFollowUpReply(language) {
   if (isHebrewLanguage(language)) {
-    return 'צוות המשרד ישיב לכם ויעדכן אתכם לגבי הפגישה.';
+    return 'צוות המשרד יענה לכם על כך לפני הפגישה.';
   }
-  return 'Our team will reply to you and let you know about the meeting.';
+  return 'Our team will answer you about this before the meeting.';
 }
 
 function looksLikeMeetingCostAnswer(text) {
@@ -293,7 +294,11 @@ function looksLikeMeetingCostAnswer(text) {
 }
 
 function looksLikeMeetingCostFollowUp(text) {
-  return /(team will reply to you and let you know|צוות המשרד ישיב לכם ויעדכן)/i.test(String(text || ''));
+  return /(team will (reply to you and let you know|answer you about this before the meeting)|צוות המשרד י(שיב לכם ויעדכן|ענה לכם על כך לפני הפגישה))/i.test(String(text || ''));
+}
+
+function looksLikeFarFetchedDecline(text) {
+  return /(sufficient professional basis|מספיק בסיס מקצועי)/i.test(String(text || ''));
 }
 
 function ensureMeetingCostAnswer(reply, language, { alreadyMentioned = false } = {}) {
@@ -301,7 +306,13 @@ function ensureMeetingCostAnswer(reply, language, { alreadyMentioned = false } =
   if (alreadyMentioned) {
     const withoutCost = stripMeetingCostMention(text);
     if (looksLikeMeetingCostFollowUp(withoutCost)) return withoutCost;
+    if (!withoutCost || looksLikeFarFetchedDecline(withoutCost)) {
+      return meetingCostFollowUpReply(language);
+    }
     return [withoutCost, meetingCostFollowUpReply(language)].filter(Boolean).join('\n\n');
+  }
+  if (looksLikeFarFetchedDecline(text)) {
+    return meetingCostReply(language);
   }
   if (looksLikeMeetingCostAnswer(text) || looksLikeMeetingCostMention(text)) return text;
   return [text, meetingCostReply(language)].filter(Boolean).join('\n\n');
@@ -400,6 +411,46 @@ function meetingDateTimeQuestion(language) {
     return 'איזה *תאריך ושעה* יתאימו לכם לפגישה?';
   }
   return 'What *date and time* would work best for the meeting?';
+}
+
+function meetingSlotChoiceQuestion(language) {
+  if (isHebrewLanguage(language)) {
+    return 'אנא שלחו אחת מהשעות האלה, או תאריך ושעה אחרים.';
+  }
+  return 'Please send one of these times, or another date and time.';
+}
+
+function hasMeetingSlotOffers(text) {
+  return /(available times|open times|please send one of these times|זמנים פנויים|שעות פנויות|שלחו אחת מהשעות|אנא שלחו אחת מהשעות)/i.test(String(text || ''));
+}
+
+function meetingWorkingDaySlotHeader(language, offers) {
+  const zoneLabel = meetingSlotOfferZoneLabel(offers, language);
+  if (isHebrewLanguage(language)) {
+    return `שעות פנויות בימי העבודה הקרובים${zoneLabel ? `, ${zoneLabel}` : ''}:`;
+  }
+  return `Open times on the next working days${zoneLabel ? `, ${zoneLabel}` : ''}:`;
+}
+
+function ensureMeetingSlotOffers(reply, language, offers, { keepQuestions = false } = {}) {
+  const normalized = limitMeetingSlotOffers(offers || [], 6);
+  const offerBlock = formatMeetingSlotOffers(normalized, language, 6);
+  if (!offerBlock) return String(reply || '').trim();
+  const source = keepQuestions
+    ? stripTimezoneAsk(stripModelBookingConfirm(reply))
+    : stripMeetingQuestions(stripTimezoneAsk(reply));
+  const withoutOldOffers = String(source || '')
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph && !hasMeetingSlotOffers(paragraph) && !/^\*?.{0,48}\d{1,2}\/\d{1,2}\/\d{4}/.test(paragraph) && !/^([01]?\d|2[0-3])[:.][0-5]\d$/.test(paragraph))
+    .join('\n\n')
+    .trim();
+  return [
+    withoutOldOffers,
+    meetingWorkingDaySlotHeader(language, normalized),
+    offerBlock,
+    meetingSlotChoiceQuestion(language),
+  ].filter(Boolean).join('\n\n');
 }
 
 function meetingDateQuestion(language, time) {
@@ -528,12 +579,35 @@ function conversationMeetingPlace(messages, { allowOfficeAlias = false, allowOut
   return null;
 }
 
+function lastOutboundMessageText(messages) {
+  for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
+    if (String(messages[index]?.direction || '') !== 'out') continue;
+    return String(messages[index]?.message || messages[index]?.text || messages[index]?.transcript || '');
+  }
+  return '';
+}
+
+function lastAssistantAskedOnlineConfirmation(messages) {
+  const text = lastOutboundMessageText(messages);
+  if (!text || asksMeetingLocation(text)) return false;
+  if (!/[?؟]/.test(text) && !/מתאים/.test(text)) return false;
+  return /(אונליין|online|teams|טימס).{0,80}(\?|מתאים)/i.test(text);
+}
+
+function lastAssistantAskedMeetingWhen(messages) {
+  const text = lastOutboundMessageText(messages);
+  return /(date and time|תאריך ושעה|which \*?date|which \*?time|איזה \*?תאריך|איזו \*?שעה|שעות פנויות|open times|available times|אנא שלחו אחת מהשעות)/i.test(text);
+}
+
 function resolveMeetingLocation({ session, output, inboundText, messages, countryIso, language }) {
   const hebrew = isHebrewLanguage(language);
   const saidAbroad = conversationSaidAbroad(messages, inboundText);
   const allowOfficeAlias = countryIso === 'IL' || hebrew;
   const inboundChoice = parseMeetingLocationChoice(inboundText, { allowOfficeAlias: true });
   if (inboundChoice) return inboundChoice;
+  if (lastAssistantAskedOnlineConfirmation(messages) && clientAgreedToMeetingProposal(inboundText)) {
+    return 'Teams';
+  }
   if (countryIso && countryIso !== 'IL') return 'Teams';
   if (saidAbroad) return 'Teams';
   if (clientSaidAbroad(inboundText)) return 'Teams';
@@ -545,7 +619,13 @@ function resolveMeetingLocation({ session, output, inboundText, messages, countr
   if (session?.meeting_location === 'Ramat Gan Office' && (countryIso === 'IL' || !countryIso || hebrew)) {
     return 'Ramat Gan Office';
   }
-  if (session?.meeting_location === 'Teams' && (!hebrew || historyChoice === 'Teams' || saidAbroad)) return 'Teams';
+  if (session?.meeting_location === 'Teams' && (
+    !hebrew
+    || historyChoice === 'Teams'
+    || saidAbroad
+    || lastAssistantAskedOnlineConfirmation(messages)
+    || lastAssistantAskedMeetingWhen(messages)
+  )) return 'Teams';
   if (hebrew) return null;
   const modelChoice = parseMeetingLocationChoice(output?.meeting?.location || output?.meeting?.meeting_location, { allowOfficeAlias: true });
   if (modelChoice && (countryIso === 'IL' || modelChoice === 'Teams')) return modelChoice;
@@ -648,7 +728,10 @@ function ensureMeetingCityQuestion(reply, language, countryIso) {
   return [text, meetingCityQuestion(language, countryIso)].filter(Boolean).join('\n\n');
 }
 
-function ensureMeetingDateTimeQuestion(reply, language) {
+function ensureMeetingDateTimeQuestion(reply, language, offers) {
+  if ((offers || []).some((offer) => offer?.times?.length)) {
+    return ensureMeetingSlotOffers(reply, language, offers);
+  }
   const text = stripMeetingQuestions(stripTimezoneAsk(reply));
   return [text, meetingDateTimeQuestion(language)].filter(Boolean).join('\n\n');
 }
@@ -718,6 +801,12 @@ module.exports = {
   meetingPlaceQuestion,
   meetingCityQuestion,
   meetingDateTimeQuestion,
+  meetingSlotChoiceQuestion,
+  hasMeetingSlotOffers,
+  ensureMeetingSlotOffers,
+  lastAssistantAskedOnlineConfirmation,
+  lastAssistantAskedMeetingWhen,
+  looksLikeFarFetchedDecline,
   meetingDateQuestion,
   meetingTimeQuestion,
   meetingLocationQuestion,

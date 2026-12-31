@@ -6,11 +6,13 @@ const {
   shouldCreateIntakeLead,
   shouldOfferIntakeMeeting,
   clientAskedForMeeting,
+  clientAskedForConsultation,
   clientAskedMeetingCost,
   clientAskedToBookMeeting,
   clientAskedToCancelMeeting,
   meetingCancelAckReply,
   farFetchedMeetingReply,
+  meetingCostFollowUpReply,
   formatMeetingDate,
   meetingBookedReply,
   meetingUnavailableReply,
@@ -43,15 +45,19 @@ const {
   keepOneMeetingQuestion,
   parseMeetingLocationChoice,
   clientSaidAbroad,
+  ensureMeetingSlotOffers,
+  hasMeetingSlotOffers,
+  lastAssistantAskedOnlineConfirmation,
 } = require('../lib/whatsappIntakeActions');
 const { ensureEmailMeetingLocationOffer } = require('../lib/emailIntakeFormat');
 const { resolveClientPlace, looksLikeCurrentLocationAnswer } = require('../lib/whatsappIntakePlace');
 const { createIntakeLead } = require('./whatsappIntakeLeadService');
-const { bookIntakeMeeting, upcomingOfficeSlots, clientSlotAvailable, offeredSlotsForDate, officeSlotsForAvailability, loadMeetingById, findLeadMeetingAt } = require('./whatsappIntakeMeetingService');
-const { resolveMeetingWhen, normalizeMeetingTime, normalizeMeetingDate, parseMeetingAvailability } = require('../lib/whatsappIntakeMeetingTime');
+const { bookIntakeMeeting, upcomingWorkingDaySlots, clientSlotAvailable, offeredSlotsForDate, officeSlotsForAvailability, loadMeetingById, findLeadMeetingAt } = require('./whatsappIntakeMeetingService');
+const { resolveMeetingWhen, normalizeMeetingTime, normalizeMeetingDate, parseMeetingAvailability, clientAgreedToMeetingProposal, clientSaidAnytime } = require('../lib/whatsappIntakeMeetingTime');
 const { clientLocalToJerusalem } = require('../lib/bookingTimezone');
 const store = require('./whatsappIntakeStore');
 const { conversationLanguage, conversationAlreadyMentionedMeetingCost } = require('../lib/whatsappIntakeFormat');
+const { interpretClientTurn } = require('../lib/whatsappIntakeClientTurn');
 
 async function loadLeadNumber(leadId) {
   if (!leadId) return null;
@@ -61,7 +67,8 @@ async function loadLeadNumber(leadId) {
 }
 
 function clientAcceptedMeeting(text) {
-  return /^(yes|yes please|sure|ok|okay|please|כן|כו|בטח|אשמח|כן בבקשה)[\s!.]*$/i.test(String(text || '').trim());
+  return clientAgreedToMeetingProposal(text)
+    || /^(please|כו|בטח|אשמח|כן בבקשה)[\s!.]*$/i.test(String(text || '').trim());
 }
 
 function clientDeclinedMeeting(text) {
@@ -71,7 +78,7 @@ function clientDeclinedMeeting(text) {
 function inboundContinuesMeetingBooking(text) {
   const value = String(text || '').trim();
   if (!value) return false;
-  if (clientAcceptedMeeting(value) || clientDeclinedMeeting(value)) return true;
+  if (clientAcceptedMeeting(value) || clientDeclinedMeeting(value) || clientSaidAnytime(value)) return true;
   if (clientAskedForMeeting(value) || clientAskedToBookMeeting(value) || clientAskedMeetingCost(value)) return true;
   if (parseMeetingLocationChoice(value, { allowOfficeAlias: true }) || clientSaidAbroad(value)) return true;
   if (looksLikeCurrentLocationAnswer(value)) return true;
@@ -84,17 +91,19 @@ function isMeetingFlowReply(text) {
     || asksMeetingPlace(text)
     || asksMeetingCity(text)
     || asksIsraelPresence(text)
+    || hasMeetingSlotOffers(text)
     || /(date and time|תאריך ושעה|which \*?date\*?|which \*?time\*?|איזה \*?תאריך\*?|איזו \*?שעה\*?|איזה \*?תאריך ושעה\*?)/i.test(String(text || ''));
 }
 
-function meetingBookingInProgress({ session, inboundText, meetingRequest, reply, askedToBook, messages }) {
+function meetingBookingInProgress({ session, inboundText, meetingRequest, reply, askedToBook, messages, turn }) {
   if (session?.intake_meeting_id) return false;
-  if (askedToBook) return true;
+  if (turn?.intent === 'decline' || turn?.cancelMeeting) return false;
+  if (askedToBook || turn?.askedToBook || turn?.intent === 'accept' || turn?.intent === 'anytime' || turn?.intent === 'datetime') return true;
   if (session?.meeting_offer_asked_at && clientDeclinedMeeting(inboundText) && !lastAssistantAskedLocation(messages) && !lastAssistantAskedIsrael(messages)) {
     return false;
   }
-  if (session?.meeting_offer_asked_at && inboundContinuesMeetingBooking(inboundText)) return true;
-  if (asksTimezone(reply) || asksMeetingLocation(reply) || asksMeetingPlace(reply) || asksMeetingCity(reply) || /(date and time|תאריך ושעה)/i.test(String(reply || ''))) {
+  if (session?.meeting_offer_asked_at && (turn?.agrees || turn?.anytime || turn?.location || inboundContinuesMeetingBooking(inboundText))) return true;
+  if (asksTimezone(reply) || asksMeetingLocation(reply) || asksMeetingPlace(reply) || asksMeetingCity(reply) || hasMeetingSlotOffers(reply) || /(date and time|תאריך ושעה)/i.test(String(reply || ''))) {
     return Boolean(session?.meeting_offer_asked_at || meetingRequest.requested || askedToBook);
   }
   return false;
@@ -151,7 +160,7 @@ function lastAssistantAskedIsrael(messages) {
 }
 
 function clientAnsweredYes(text) {
-  return /^(yes|yes please|yes i am|i am|כן|כן אני|נכון)[\s!.]*$/i.test(String(text || '').trim());
+  return clientAgreedToMeetingProposal(text);
 }
 
 function clientAnsweredNo(text) {
@@ -209,16 +218,10 @@ async function runIntakeCrmActions({
   const handedOver = handoverAlreadySaid(session, output);
   const eligible = categoryLooksEligible({ session, output, categoryConfig, messages, categoryName, channel });
   const meetingRequest = parseMeetingRequest(output, inboundText);
-  const askedCost = clientAskedMeetingCost(inboundText, session);
+  const turn = interpretClientTurn({ inboundText, messages, session, output });
+  const askedCost = turn.askedCost;
   const alreadyMentionedMeetingCost = conversationAlreadyMentionedMeetingCost(messages);
-  const earlierEmailAskedToBook = channel === 'email' && (messages || []).some((row) => {
-    if (String(row?.direction || '') !== 'in') return false;
-    const text = row.transcript || row.message || row.text || '';
-    return clientAskedToBookMeeting(text) || clientAskedForMeeting(text);
-  });
-  const askedToBook = clientAskedToBookMeeting(inboundText)
-    || clientAskedForMeeting(inboundText)
-    || earlierEmailAskedToBook;
+  const askedToBook = turn.askedToBook;
   let reply = stripModelBookingConfirm(stripTimezoneAsk(String(output?.reply || '').trim()));
   let nextSession = { ...session };
   const result = {
@@ -236,8 +239,15 @@ async function runIntakeCrmActions({
     return alreadyMentionedMeetingCost ? stripMeetingCostMention(text) : text;
   };
 
-  if (clientAskedToCancelMeeting(inboundText)) {
+  if (turn.cancelMeeting) {
     result.reply = meetingCancelAckReply(language);
+    result.session = nextSession;
+    return result;
+  }
+
+  const costOnly = turn.costOnly;
+  if (turn.followUpBeforeMeeting || (askedCost && (nextSession.intake_meeting_id || alreadyMentionedMeetingCost) && costOnly)) {
+    result.reply = meetingCostFollowUpReply(language);
     result.session = nextSession;
     return result;
   }
@@ -284,6 +294,11 @@ async function runIntakeCrmActions({
     if (country.timezone) nextSession.client_timezone = country.timezone;
     await persistClientCountry(session, country.iso, persist && !optionsPrepareOnly, sessionStore);
     await persistClientPlace(session, country, persist && !optionsPrepareOnly, sessionStore);
+  } else {
+    meetingRequest.country = null;
+    meetingRequest.timezone = null;
+    meetingRequest.countryName = null;
+    if (!looksLikeCurrentLocationAnswer(inboundText)) meetingRequest.city = null;
   }
 
   const meetingWhen = resolveMeetingWhen({
@@ -313,6 +328,9 @@ async function runIntakeCrmActions({
     language,
   });
   if (lastAssistantAskedIsrael(messages) && clientAnsweredNo(inboundText)) {
+    location = 'Teams';
+  }
+  if (lastAssistantAskedOnlineConfirmation(messages) && clientAgreedToMeetingProposal(inboundText)) {
     location = 'Teams';
   }
   if (saidAbroad && parseMeetingLocationChoice(inboundText, { allowOfficeAlias: true }) !== 'Ramat Gan Office') {
@@ -352,15 +370,8 @@ async function runIntakeCrmActions({
     nextSession.meeting_location = location;
     meetingRequest.location = location;
     await persistMeetingLocation(session, location, persist && !optionsPrepareOnly, sessionStore);
-  } else if (isHebrewLanguage(language)) {
+  } else if (isHebrewLanguage(language) && !nextSession.meeting_location) {
     nextSession.meeting_location = null;
-    if (persist && !optionsPrepareOnly && session?.id && session.meeting_location) {
-      try {
-        await sessionStore.updateSession(session.id, { meeting_location: null });
-      } catch (error) {
-        console.warn('Intake could not clear meeting location:', error.message);
-      }
-    }
   }
   const locationStep = meetingLocationStep({
     language,
@@ -376,10 +387,11 @@ async function runIntakeCrmActions({
     reply,
     askedToBook,
     messages,
+    turn,
   });
 
   const meetingRequested = askedToBook
-    || clientAskedForMeeting(inboundText)
+    || turn.intent === 'datetime'
     || /(date and time|תאריך ושעה)/i.test(reply);
   const collecting = intakeStillCollecting({ session: nextSession, output });
   const farFetched = factsLookFarFetched({
@@ -392,7 +404,7 @@ async function runIntakeCrmActions({
   // ייעוץ / consultation is common on a first message. Keep collecting until
   // eligibility is actually known. Decline only a far-fetched story, or a
   // meeting request after intake is already handed over and not eligible.
-  if (meetingRequested && (farFetched || (!eligible && !collecting))) {
+  if (!nextSession.intake_meeting_id && !costOnly && meetingRequested && (farFetched || (!eligible && !collecting))) {
     result.reply = withCostAnswer(farFetchedMeetingReply(language));
     result.session = nextSession;
     return result;
@@ -417,7 +429,7 @@ async function runIntakeCrmActions({
     }
   }
   if (bookingInProgress && channel === 'email' && !location) {
-    reply = ensureEmailMeetingLocationOffer(reply, language, { askDateTime: true });
+    reply = ensureEmailMeetingLocationOffer(reply, language, { askDateTime: Boolean(result.slots?.length), slotOffers: result.slots });
   } else if (bookingInProgress && locationStep === 'office_or_online') {
     reply = ensureMeetingLocationQuestion(reply, language);
   } else if (bookingInProgress && locationStep === 'israel_presence') {
@@ -453,7 +465,7 @@ async function runIntakeCrmActions({
   if (optionsPrepareOnly) {
     if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover, channel })) {
       result.reply = channel === 'email'
-        ? ensureEmailMeetingLocationOffer(reply, language, { askDateTime: askedToBook })
+        ? ensureEmailMeetingLocationOffer(reply, language, { askDateTime: true })
         : ensureMeetingOffer(reply, language);
       result.offeredMeeting = true;
     }
@@ -497,8 +509,16 @@ async function runIntakeCrmActions({
   const leadId = nextSession.intake_created_lead_id;
   const leadNumber = result.lead?.leadNumber || (persist ? await loadLeadNumber(leadId) : null);
 
-  if (eligible && leadId && persist && leadNumber && country?.timezone) {
-    result.slots = await upcomingOfficeSlots(leadNumber, country.timezone);
+  const bookingTimezone = country?.timezone
+    || meetingRequest.timezone
+    || nextSession.client_timezone
+    || ((location === 'Ramat Gan Office' || (isHebrewLanguage(language) && location === 'Teams' && !saidAbroad))
+      ? 'Asia/Jerusalem'
+      : null);
+  const slotTimezone = bookingTimezone
+    || (isHebrewLanguage(language) && !saidAbroad ? 'Asia/Jerusalem' : null);
+  if (eligible && leadId && persist && leadNumber && slotTimezone) {
+    result.slots = await upcomingWorkingDaySlots(leadNumber, slotTimezone);
   }
 
   if (meetingRequest.confirmed && eligible && leadId && country?.needsCity) {
@@ -521,14 +541,16 @@ async function runIntakeCrmActions({
     return result;
   }
 
-  if (eligible && leadId && meetingRequest.availability?.window && location && (country?.timezone || location === 'Ramat Gan Office')) {
-    const bookingTimezone = country?.timezone || nextSession.client_timezone || 'Asia/Jerusalem';
+  if (eligible && leadId && meetingRequest.availability?.window && location && (country?.timezone || location === 'Ramat Gan Office' || bookingTimezone)) {
+    const zone = bookingTimezone || country?.timezone || nextSession.client_timezone || 'Asia/Jerusalem';
     if (persist) {
-      const offers = await officeSlotsForAvailability(leadNumber || leadId, bookingTimezone, meetingRequest.availability).catch(() => []);
-      result.slots = offers;
-      result.reply = meetingAvailabilityReply(language, { offers, timezone: bookingTimezone });
+      const offers = meetingRequest.availability?.anytime
+        ? await upcomingWorkingDaySlots(leadNumber || leadId, zone).catch(() => result.slots || [])
+        : await officeSlotsForAvailability(leadNumber || leadId, zone, meetingRequest.availability).catch(() => []);
+      result.slots = offers?.length ? offers : (result.slots || []);
+      result.reply = meetingAvailabilityReply(language, { offers: result.slots, timezone: zone });
     } else {
-      result.reply = ensureMeetingDateTimeQuestion(reply, language);
+      result.reply = ensureMeetingDateTimeQuestion(reply, language, result.slots);
     }
     result.session = nextSession;
     return result;
@@ -570,10 +592,14 @@ async function runIntakeCrmActions({
     return result;
   }
 
-  if (meetingRequest.confirmed && eligible && leadId && (country?.timezone || location === 'Ramat Gan Office') && location) {
+  if (meetingRequest.confirmed && eligible && leadId && bookingTimezone && location) {
+    meetingRequest.timezone = meetingRequest.timezone || bookingTimezone;
+    if (!meetingRequest.country && (location === 'Ramat Gan Office' || bookingTimezone === 'Asia/Jerusalem')) {
+      meetingRequest.country = 'IL';
+    }
     if (persist) {
-      const bookingTimezone = country?.timezone || meetingRequest.timezone || nextSession.client_timezone || 'Asia/Jerusalem';
-      const storedWhen = jerusalemMeetingWhen(meetingRequest.date, meetingRequest.time, bookingTimezone);
+      const zone = bookingTimezone || 'Asia/Jerusalem';
+      const storedWhen = jerusalemMeetingWhen(meetingRequest.date, meetingRequest.time, zone);
       try {
         const leadRef = leadNumber || leadId;
         const alreadyCreated = await findLeadMeetingAt({
@@ -588,15 +614,15 @@ async function runIntakeCrmActions({
           result.session = nextSession;
           return result;
         }
-        const available = await clientSlotAvailable(leadRef, meetingRequest.date, meetingRequest.time, bookingTimezone);
+        const available = await clientSlotAvailable(leadRef, meetingRequest.date, meetingRequest.time, zone);
         if (!available) {
-          const offers = await offeredSlotsForDate(leadRef, meetingRequest.date, bookingTimezone).catch(() => []);
+          const offers = await offeredSlotsForDate(leadRef, meetingRequest.date, zone).catch(() => []);
           result.slots = offers;
           result.reply = meetingUnavailableReply(language, {
             date: meetingRequest.date,
             time: meetingRequest.time,
             offers: result.slots,
-            timezone: bookingTimezone,
+            timezone: zone,
           });
           result.session = nextSession;
           return result;
@@ -615,7 +641,7 @@ async function runIntakeCrmActions({
             date: meetingRequest.date,
             time: meetingRequest.time,
             location,
-            timezone: bookingTimezone,
+            timezone: zone,
           });
         }
       } catch (error) {
@@ -635,20 +661,28 @@ async function runIntakeCrmActions({
         const offers = await offeredSlotsForDate(
           leadNumber || leadId,
           meetingRequest.date,
-          country?.timezone || meetingRequest.timezone || 'Asia/Jerusalem',
+          zone,
         ).catch(() => []);
         result.slots = offers;
         result.reply = meetingUnavailableReply(language, {
           date: meetingRequest.date,
           time: meetingRequest.time,
           offers,
-          timezone: country?.timezone || meetingRequest.timezone || nextSession.client_timezone || null,
+          timezone: zone,
         });
       }
     } else {
       nextSession.intake_meeting_id = 'playground';
       result.meeting = { booked: true, simulated: true, meeting: meetingRequest };
       result.reply = bookedMeetingReply(language, meetingRequest, meetingRequest);
+    }
+    if (!result.meeting?.booked) {
+      result.reply = result.slots?.length
+        ? meetingAvailabilityReply(language, { offers: result.slots, timezone: bookingTimezone })
+        : stripModelBookingConfirm(result.reply || reply);
+      if (!String(result.reply || '').trim()) {
+        result.reply = ensureMeetingDateTimeQuestion('', language, result.slots);
+      }
     }
     result.session = nextSession;
     return result;
@@ -669,12 +703,28 @@ async function runIntakeCrmActions({
 
   if (!result.meeting?.booked) {
     result.reply = stripModelBookingConfirm(result.reply || reply);
+    const canAttachSlots = channel === 'email' || Boolean(location);
+    if (bookingInProgress && result.slots?.length && !hasMeetingSlotOffers(result.reply) && canAttachSlots) {
+      result.reply = channel === 'email' && !location
+        ? ensureEmailMeetingLocationOffer(result.reply, language, { askDateTime: true, slotOffers: result.slots })
+        : ensureMeetingSlotOffers(result.reply, language, result.slots, { keepQuestions: true });
+    }
+    if (!String(result.reply || '').trim()) {
+      result.reply = result.slots?.length && canAttachSlots
+        ? meetingAvailabilityReply(language, { offers: result.slots, timezone: bookingTimezone })
+        : (bookingInProgress ? ensureMeetingDateTimeQuestion('', language) : '');
+    }
   }
 
   if (!bookingInProgress && shouldOfferIntakeMeeting({ session: nextSession, output, categoryConfig, handedOver, messages, categoryName, allowBeforeHandover, channel })) {
     result.reply = channel === 'email'
-      ? ensureEmailMeetingLocationOffer(reply, language, { askDateTime: askedToBook })
-      : ensureMeetingOffer(reply, language);
+      ? ensureEmailMeetingLocationOffer(result.reply || reply, language, { askDateTime: true, slotOffers: result.slots })
+      : ensureMeetingOffer(result.reply || reply, language);
+    if (result.slots?.length && !hasMeetingSlotOffers(result.reply) && (channel === 'email' || location)) {
+      result.reply = channel === 'email'
+        ? ensureEmailMeetingLocationOffer(result.reply, language, { askDateTime: true, slotOffers: result.slots })
+        : ensureMeetingSlotOffers(result.reply, language, result.slots, { keepQuestions: true });
+    }
     result.offeredMeeting = true;
     if (persist) {
       try {

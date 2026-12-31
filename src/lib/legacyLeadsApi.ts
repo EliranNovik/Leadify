@@ -48,7 +48,7 @@ export interface CombinedLead {
   isMainContact?: boolean;
   contact_id?: string | null;
   portal_profile_image_path?: string | null;
-  /** Contact ID / passport. Also the WizCloud account key when a file was sent. */
+  /** Contact ID / passport. Optional for WizCloud — AccountKey falls back to lead_number. */
   id_passport?: string | null;
   status?: number | string | null;
   /** Set when lead is a sublead (new: UUID, legacy: numeric master id) */

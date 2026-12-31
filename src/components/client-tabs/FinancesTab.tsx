@@ -16,10 +16,21 @@ import {
   fetchContactPaymentHistory,
   loadPaidPaymentLinkPlanIds,
   loadPaymentPlanTaxReceipts,
+  snapshotIncomeAccountKeyOnPaymentLinks,
   type PaymentPlanTaxReceiptInfo,
 } from '../../lib/paymentLinkQueries';
 import { getOrCreatePaymentLinkToken } from '../../lib/proformaPaymentLink';
-import { retryPayperInvoice } from '../../lib/pelecardPaymentApi';
+import { getPelecardPaymentsApiBase, retryPayperInvoice } from '../../lib/pelecardPaymentApi';
+import { buildBackendApiUrl } from '../../lib/backendApiBase';
+import {
+  WIZCLOUD_DEMO_ACCOUNT_SEED,
+  WIZCLOUD_INCOME_ACCOUNT_SEED,
+  compareChartAccounts,
+  normalizeWizcloudIncomeAccountKey,
+  paymentPlanWizcloudFields,
+  type WizcloudChartAccount,
+} from '../../lib/wizcloudAccountTypes';
+import WizcloudAccountTypePicker from '../WizcloudAccountTypePicker';
 import { formatPelecardHistoryStatus } from '../../lib/pelecardErrors';
 import { tryAdvanceHandlerStartedAfterPayment } from '../../lib/advanceHandlerStartedOnPaid';
 import toast from 'react-hot-toast';
@@ -222,6 +233,8 @@ interface PaymentPlan {
   /** WhatsApp payment reminders recorded against this unpaid invoiced row. */
   payment_reminder_sent_count?: number;
   payment_reminder_sent_at?: string | null;
+  /** WizCloud income chart key (מפתח חשבון), e.g. 8003. */
+  wizcloudIncomeAccountKey?: string;
 }
 
 interface FinancePlan {
@@ -950,6 +963,13 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
   const [retryingTaxReceiptPlanIds, setRetryingTaxReceiptPlanIds] = useState<Set<number>>(
     () => new Set(),
   );
+  const [savingWizcloudDocumentPlanIds, setSavingWizcloudDocumentPlanIds] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const [wizcloudChartAccounts, setWizcloudChartAccounts] = useState<WizcloudChartAccount[]>(
+    [...WIZCLOUD_INCOME_ACCOUNT_SEED, ...WIZCLOUD_DEMO_ACCOUNT_SEED].sort(compareChartAccounts),
+  );
+  const [wizcloudAccountTypesLoading, setWizcloudAccountTypesLoading] = useState(true);
 
   /** The row whose manual "tax invoice sent" date is being picked, and that picker's state. */
   const [taxInvoicePayment, setTaxInvoicePayment] = useState<PaymentPlan | null>(null);
@@ -996,6 +1016,51 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
       cancelled = true;
     };
   }, [financePlan?.payments, taxInvoiceSentByNames]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        if (!cancelled) setWizcloudAccountTypesLoading(false);
+        return;
+      }
+      try {
+        const response = await fetch(buildBackendApiUrl('/api/wizcloud/account-types'), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const result = await response.json().catch(() => ({}));
+        const rows = Array.isArray(result?.accounts) && result.accounts.length
+          ? result.accounts
+          : Array.isArray(result?.types)
+            ? result.types
+            : [];
+        const accounts = rows
+          .map((row: { key?: unknown; id?: unknown; nameHe?: string; name?: string; sortCode?: unknown; live?: unknown }) => {
+            const key = String(row.key || row.id || '').trim();
+            if (!key) return null;
+            return {
+              key,
+              nameHe: String(row.nameHe || row.name || key),
+              sortCode: Number.isFinite(Number(row.sortCode)) ? Number(row.sortCode) : null,
+              live: row.live === true,
+            };
+          })
+          .filter((row): row is WizcloudChartAccount => Boolean(row));
+        if (!cancelled && response.ok && accounts.length > 0) {
+          setWizcloudChartAccounts([...accounts].sort(compareChartAccounts));
+        }
+      } catch (error) {
+        console.warn('[Finances] WizCloud account types:', error);
+      } finally {
+        if (!cancelled) setWizcloudAccountTypesLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const isPaidViaPaymentLink = (p: PaymentPlan) =>
     Boolean(p.paid) && linkPaidPlanIds.has(p.id);
@@ -2816,6 +2881,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                 invoice_send_automation_sent_at: plan.invoice_send_automation_sent_at || null,
                 ...paymentPlanInvoiceSentState(plan),
                 ...paymentPlanTaxInvoiceFields(plan),
+                ...paymentPlanWizcloudFields(plan),
                 ...paymentReminderSentFields(plan),
               };
             });
@@ -2923,6 +2989,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                 invoice_send_automation_sent_at: plan.invoice_send_automation_sent_at || null,
                 ...paymentPlanInvoiceSentState(plan),
                 ...paymentPlanTaxInvoiceFields(plan),
+                ...paymentPlanWizcloudFields(plan),
                 ...paymentReminderSentFields(plan),
               };
             });
@@ -3437,6 +3504,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
               invoice_send_automation_sent_at: plan.invoice_send_automation_sent_at || null,
               ...paymentPlanInvoiceSentState(plan),
               ...paymentPlanTaxInvoiceFields(plan),
+              ...paymentPlanWizcloudFields(plan),
               ...paymentReminderSentFields(plan),
             };
           });
@@ -3539,6 +3607,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
               invoice_send_automation_sent_at: plan.invoice_send_automation_sent_at || null,
               ...paymentPlanInvoiceSentState(plan),
               ...paymentPlanTaxInvoiceFields(plan),
+              ...paymentPlanWizcloudFields(plan),
               ...paymentReminderSentFields(plan),
             };
           });
@@ -7482,6 +7551,86 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     );
   };
 
+  const handleWizcloudAccountTypeChange = async (payment: PaymentPlan, nextRaw: string) => {
+    const nextKey = normalizeWizcloudIncomeAccountKey(nextRaw, { allowDefault: false });
+    const planId = Number(payment.id);
+    const previous = normalizeWizcloudIncomeAccountKey(payment.wizcloudIncomeAccountKey, { allowDefault: false });
+    if (!Number.isFinite(planId) || !nextKey || nextKey === previous) {
+      return;
+    }
+    setFinancePlan((prev) =>
+      prev
+        ? {
+            ...prev,
+            payments: prev.payments.map((row) =>
+              String(row.id) === String(payment.id) ? { ...row, wizcloudIncomeAccountKey: nextKey } : row,
+            ),
+          }
+        : prev,
+    );
+    setSavingWizcloudDocumentPlanIds((prev) => new Set(prev).add(planId));
+    try {
+      const table = payment.isLegacy ? 'finances_paymentplanrow' : 'payment_plans';
+      const { error } = await supabase.from(table).update({ wizcloud_income_account_key: nextKey }).eq('id', planId);
+      if (error) {
+        if (/wizcloud_income_account_key/i.test(error.message || '')) {
+          toast.error('Run sql/2026-12-30_wizcloud_document_id.sql on the database first');
+        } else {
+          toast.error(error.message || 'Could not save WizCloud account');
+        }
+        setFinancePlan((prev) =>
+          prev
+            ? {
+                ...prev,
+                payments: prev.payments.map((row) =>
+                  String(row.id) === String(payment.id) ? { ...row, wizcloudIncomeAccountKey: previous } : row,
+                ),
+              }
+            : prev,
+        );
+        return;
+      }
+      await snapshotIncomeAccountKeyOnPaymentLinks({
+        paymentPlanId: planId,
+        incomeAccountKey: nextKey,
+      });
+    } catch (err) {
+      console.error('handleWizcloudAccountTypeChange:', err);
+      toast.error(err instanceof Error ? err.message : 'Could not save WizCloud account');
+    } finally {
+      setSavingWizcloudDocumentPlanIds((prev) => {
+        const next = new Set(prev);
+        next.delete(planId);
+        return next;
+      });
+    }
+  };
+
+  const renderWizcloudDocumentCell = (payment: PaymentPlan) => {
+    if (isOfficePaidExpense(payment)) {
+      return <span className="text-slate-400">—</span>;
+    }
+    const info = getTaxReceiptForPlan(payment);
+    const issued = Boolean(
+      info?.wizcloud_invoice_link?.trim() ||
+        info?.wizcloud_invoice_status === 'success' ||
+        info?.payper_invoice_link?.trim(),
+    );
+    const planId = Number(payment.id);
+    const saving = Number.isFinite(planId) && savingWizcloudDocumentPlanIds.has(planId);
+    return (
+      <WizcloudAccountTypePicker
+        accounts={wizcloudChartAccounts}
+        value={payment.wizcloudIncomeAccountKey || ''}
+        disabled={issued || saving}
+        loading={wizcloudAccountTypesLoading}
+        onChange={(key) => {
+          void handleWizcloudAccountTypeChange(payment, key);
+        }}
+      />
+    );
+  };
+
   const getTaxReceiptForPlan = (payment: PaymentPlan): PaymentPlanTaxReceiptInfo | null => {
     const planId = Number(payment.id);
     if (!Number.isFinite(planId)) return null;
@@ -7507,7 +7656,18 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     if (!info?.secure_token?.trim() || !isPaidViaPaymentLink(payment)) return false;
     if (info.wizcloud_invoice_link?.trim() || info.payper_invoice_link?.trim()) return false;
     const status = info.wizcloud_invoice_status || info.payper_invoice_status;
-    return status === 'failed' || status === 'skipped_no_email' || !status;
+    return status === 'failed' || status === 'skipped_no_email' || status === 'skipped' || !status;
+  };
+
+  const httpHref = (value?: string | null) => {
+    const href = String(value || '').trim();
+    return /^https?:\/\//i.test(href) ? href : '';
+  };
+
+  const taxReceiptOpenHref = (token?: string | null) => {
+    const secureToken = String(token || '').trim();
+    if (!secureToken) return '';
+    return `${getPelecardPaymentsApiBase()}/tax-receipt/${encodeURIComponent(secureToken)}`;
   };
 
   const handleRetryTaxReceipt = async (payment: PaymentPlan) => {
@@ -7653,8 +7813,13 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     const paidViaLink = isPaidViaPaymentLink(payment);
     const manual = paymentPlanTaxInvoiceState(payment);
 
-    const receiptLink = info?.wizcloud_invoice_link?.trim() || info?.payper_invoice_link?.trim();
     const receiptNumber = info?.wizcloud_invoice_number || info?.payper_invoice_number;
+    const receiptLink =
+      httpHref(info?.wizcloud_invoice_link) ||
+      httpHref(info?.payper_invoice_link) ||
+      ((info?.wizcloud_invoice_status === 'success' || info?.payper_invoice_status === 'success')
+        ? taxReceiptOpenHref(info?.secure_token)
+        : '');
     if (receiptLink) {
       return (
         <a
@@ -7671,14 +7836,6 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
     }
 
     const status = info?.wizcloud_invoice_status || info?.payper_invoice_status;
-    if (status === 'success') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
-          <PaperAirplaneIcon className="h-4 w-4" aria-hidden />
-          Sent
-        </span>
-      );
-    }
     if (status === 'pending') {
       return (
         <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-700">
@@ -7687,7 +7844,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
         </span>
       );
     }
-    if (status === 'failed' || status === 'skipped_no_email') {
+    if (status === 'failed' || status === 'skipped_no_email' || status === 'skipped') {
       return (
         <span className="inline-flex items-center gap-0.5">
           <span className="inline-flex items-center gap-1 rounded-full bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700">
@@ -8232,7 +8389,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                   });
                   const dueDatePaymentId = dueDatePayment ? dueDatePayment.id : sortedContactPayments[0]?.id;
                   const contactAccentColor = getContactAccentColor(contactName);
-                  const paymentTableColCount = (paymentRowPickMode ? 1 : 0) + 10;
+                  const paymentTableColCount = (paymentRowPickMode ? 1 : 0) + 11;
                   const contactPlanHeader = (
                     <ContactPlanHeader
                       contactName={contactName}
@@ -8327,7 +8484,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                     >
                       {paymentLayout === 'table' ? (
                             <div className="finances-payments-table-shell overflow-x-auto">
-                              <table className="finances-payments-table table w-full min-w-[960px] text-sm">
+                              <table className="finances-payments-table table w-full min-w-[1100px] text-sm">
                                 <thead>
                                   <tr className="border-0">
                                     <th
@@ -8349,6 +8506,7 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                                     <th className="border-0 bg-transparent font-semibold text-slate-500">Payment date</th>
                                     <th className="border-0 bg-transparent font-semibold text-slate-500">Type</th>
                                     <th className="border-0 bg-transparent font-semibold text-slate-500">Proforma</th>
+                                    <th className="border-0 bg-transparent font-semibold text-slate-500">Account type</th>
                                     <th className="border-0 bg-transparent font-semibold text-slate-500">Tax receipt</th>
                                     <th className="border-0 bg-transparent font-semibold text-slate-500">Notes</th>
                                     <th className="border-0 bg-transparent text-right font-semibold text-slate-500">Actions</th>
@@ -8510,6 +8668,9 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                                               Create
                                             </button>
                                           )}
+                                        </td>
+                                        <td className="whitespace-nowrap align-middle">
+                                          {renderWizcloudDocumentCell(p)}
                                         </td>
                                         <td className="whitespace-nowrap align-middle">
                                           {renderTaxReceiptCell(p)}
@@ -9149,6 +9310,10 @@ const FinancesTab: React.FC<FinancesTabProps> = ({ client, onClientUpdate, onPay
                                                 </button>
                                               )}
                                             </div>
+                                          </div>
+                                          <div className="flex items-center justify-between py-3">
+                                            <span className="text-xs font-medium text-gray-400 uppercase tracking-wider">ACCOUNT TYPE</span>
+                                            <div className="text-sm">{renderWizcloudDocumentCell(p)}</div>
                                           </div>
                                           <div className="flex items-center justify-between py-3">
                                             <span className="text-xs font-medium text-gray-400 uppercase tracking-wider">TAX RECEIPT</span>

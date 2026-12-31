@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import { buildBackendApiUrl } from '../lib/backendApiBase';
+import { resolveCustomerAccountKey } from '../lib/wizcloudCustomerAccountKey';
 import MobileBottomSheet from './MobileBottomSheet';
 
 type FieldKey = 'phone' | 'email' | 'address' | 'country';
@@ -70,6 +71,11 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
   const [contacts, setContacts] = useState<WizcloudContactChoice[]>([]);
   const [sendIds, setSendIds] = useState<Set<number>>(new Set());
   const [fieldsById, setFieldsById] = useState<Record<number, FieldFlags>>({});
+  const [leadContext, setLeadContext] = useState<{
+    leadNumber: string;
+    leadId: string | number;
+    isLegacy: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (!open || leadId == null || leadId === '') return;
@@ -82,6 +88,19 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
         const isLegacy = leadType === 'legacy' || rawId.startsWith('legacy_');
         const column = isLegacy ? 'lead_id' : 'newlead_id';
         const id = isLegacy ? Number(rawId.replace(/^legacy_/, '')) : rawId;
+        const leadTable = isLegacy ? 'leads_lead' : 'leads';
+        const { data: leadRow } = await supabase
+          .from(leadTable)
+          .select('id, lead_number')
+          .eq('id', id)
+          .maybeSingle();
+        if (!cancelled) {
+          setLeadContext({
+            leadNumber: textValue(leadRow?.lead_number),
+            leadId: leadRow?.id ?? id,
+            isLegacy,
+          });
+        }
         const { data, error } = await supabase
           .from('lead_leadcontact')
           .select(`
@@ -145,7 +164,9 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
         setContacts(choices);
         const nextSend = new Set<number>();
         const nextFields: Record<number, FieldFlags> = {};
-        const preferred = choices.find((contact) => contact.isMain && contact.idPassport) || choices.find((contact) => contact.idPassport);
+        const preferred =
+          choices.find((contact) => contact.isMain && contact.name) ||
+          choices.find((contact) => contact.name);
         for (const contact of choices) {
           nextFields[contact.id] = allFieldsOn();
           if (preferred && contact.id === preferred.id) nextSend.add(contact.id);
@@ -188,7 +209,7 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
   const fieldValue = (contact: WizcloudContactChoice, key: FieldKey) => contact[key];
 
   const handleSend = async () => {
-    const chosen = contacts.filter((contact) => sendIds.has(contact.id) && contact.idPassport && contact.name);
+    const chosen = contacts.filter((contact) => sendIds.has(contact.id) && contact.name);
     if (!chosen.length || sending) return;
     setSending(true);
     try {
@@ -244,14 +265,22 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
     }
   };
 
-  const canSend = contacts.some((contact) => sendIds.has(contact.id) && contact.idPassport && contact.name);
+  const canSend = contacts.some((contact) => sendIds.has(contact.id) && contact.name);
+
+  const accountKeyFor = (contact: WizcloudContactChoice) =>
+    resolveCustomerAccountKey({
+      idPassport: contact.idPassport,
+      leadNumber: leadContext?.leadNumber,
+      leadId: leadContext?.leadId,
+      isLegacy: leadContext?.isLegacy,
+    });
 
   return (
     <MobileBottomSheet
       open={open}
       onClose={onClose}
       title="Send to WizCloud"
-      subtitle="Choose the contacts and the details to create a file for."
+      subtitle="Choose the contacts and the details to create a file for. Passport is optional — without it we use the lead number."
       desktopLayout="drawer-right"
       zIndex={340}
       sheetClassName="md:max-w-[min(100%,28rem)]"
@@ -273,9 +302,10 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
       ) : (
         <div className="flex flex-col gap-3">
           {contacts.map((contact) => {
-            const ready = Boolean(contact.idPassport && contact.name);
+            const ready = Boolean(contact.name);
             const selected = sendIds.has(contact.id);
             const flags = fieldsById[contact.id] || allFieldsOn();
+            const account = accountKeyFor(contact);
             return (
               <section key={contact.id} className="rounded-xl border border-base-300 bg-base-100 p-3">
                 <label className="flex items-start gap-3">
@@ -292,7 +322,13 @@ const WizcloudContactSendModal: React.FC<WizcloudContactSendModalProps> = ({
                       {contact.isMain ? <span className="ml-2 text-xs font-medium text-primary">Main</span> : null}
                     </span>
                     <span className="mt-0.5 block text-xs text-gray-500">
-                      {contact.idPassport ? `ID ${contact.idPassport}` : 'Add an ID before this contact can be sent'}
+                      {account.source === 'passport'
+                        ? `ID ${account.key}`
+                        : account.key
+                          ? `Lead account ${account.key}`
+                          : ready
+                            ? 'This lead needs a lead number before it can be sent'
+                            : 'Add a name before this contact can be sent'}
                     </span>
                   </span>
                 </label>

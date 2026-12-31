@@ -2,6 +2,7 @@ const { DateTime } = require('luxon');
 const {
   countryIsoFromAlias,
   extractCountryHint,
+  looksLikeBareAcknowledgement,
   lookupCountryRecord,
 } = require('./whatsappIntakeCountry');
 
@@ -274,9 +275,12 @@ function findPlaceInText(text, { countryIso = null } = {}) {
 
 function extractPlaceHint(text) {
   const value = String(text || '').trim();
-  if (!value) return null;
+  if (!value || looksLikeBareAcknowledgement(value)) return null;
   const fromMatch = value.match(/(?:from|in|live in|located in|based in|currently in|מ|גר ב|גרה ב|נמצא ב|נמצאת ב)\s+([A-Za-z\u0590-\u05FF][A-Za-z\u0590-\u05FF\s.',-]{1,60})/i);
-  if (fromMatch) return fromMatch[1].trim();
+  if (fromMatch) {
+    const hint = fromMatch[1].trim();
+    return looksLikeBareAcknowledgement(hint) ? null : hint;
+  }
   if (value.length <= 60 && !/\d/.test(value) && !/[?؟]/.test(value)) return value;
   return extractCountryHint(value);
 }
@@ -294,7 +298,7 @@ function looksLikeFamilyOrigin(text) {
 function looksLikeCurrentLocationAnswer(text) {
   const value = normalizeLocationText(text);
   if (!value) return false;
-  if (looksLikeFamilyOrigin(value)) return false;
+  if (looksLikeFamilyOrigin(value) || looksLikeBareAcknowledgement(value)) return false;
   if (/(i am in|i'm in|i live in|currently in|based in|located in|אני ב|אני נמצא|אני נמצאת|גר ב|גרה ב|נמצא ב|נמצאת ב)/i.test(value)) {
     return true;
   }

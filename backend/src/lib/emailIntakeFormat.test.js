@@ -93,6 +93,7 @@ describe('email intake format', () => {
     assert.match(EMAIL_REPLY_FORMAT_RULES, /If the client asks to book a meeting, asks for availability, or asks for a consultation/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /start the meeting in this email/i);
     assert.match(EMAIL_REPLY_FORMAT_RULES, /Never tell the client that their email was cut off/i);
+    assert.match(EMAIL_REPLY_FORMAT_RULES, /never say a meeting is booked unless the system created it/i);
   });
 
   it('removes cutoff excuses from client-facing email replies', () => {
@@ -366,6 +367,31 @@ describe('email intake format', () => {
     assert.match(polished, /\*date and time\*/i);
     assert.doesNotMatch(polished, /\*meeting\*/i);
     assert.doesNotMatch(polished, /you need An/);
+    const withSlots = ensureEmailMeetingLocationOffer(
+      'I understand that you need an initial consultation.',
+      'en',
+      {
+        askDateTime: true,
+        slotOffers: [
+          { date: '2027-01-03', times: ['10:00', '14:00'] },
+          { date: '2027-01-04', times: ['11:00', '15:00'] },
+        ],
+      },
+    );
+    assert.match(withSlots, /Ramat Gan/);
+    assert.match(withSlots, /Open times on the next working days/);
+    assert.match(withSlots, /10:00/);
+    assert.doesNotMatch(withSlots, /What \*date and time\*/);
+    const polishedSlots = polishEmailIntakeReply(withSlots);
+    assert.match(polishedSlots, /Open times on the next working days/);
+    assert.match(polishedSlots, /10:00/);
+    assert.doesNotMatch(polishedSlots, /What date and time would work best/);
+    const combinedSlots = combineEmailIntakeAndMeeting(
+      'Thank you.\n\n1. Did your grandfather hold German citizenship?\n2. When did he leave Germany?\n3. Do you have documents?',
+      withSlots,
+    );
+    assert.match(combinedSlots, /Open times on the next working days/);
+    assert.doesNotMatch(combinedSlots, /Did your grandfather hold German citizenship/);
   });
 
   it('tells email intake to skip questions when the first email is already clear', () => {

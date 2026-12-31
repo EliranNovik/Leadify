@@ -1,14 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
   DocumentTextIcon,
+  EnvelopeIcon,
   ExclamationCircleIcon,
+  ShieldCheckIcon,
   XCircleIcon,
 } from '@heroicons/react/24/outline';
-import { fetchPaymentStatus, type PaymentStatusResponse } from '../lib/pelecardPaymentApi';
+import { fetchPaymentStatus, getPelecardPaymentsApiBase, type PaymentStatusResponse } from '../lib/pelecardPaymentApi';
 import CheckoutSessionExpiredCard from '../components/payment/CheckoutSessionExpiredCard';
 import PortalFooter from './portal/components/PortalFooter';
+import { formatMoneyAmount } from '../lib/paymentPageUtils';
 import {
   getPelecardFailureCopy,
   getPelecardCancelledCopy,
@@ -22,6 +26,49 @@ type ResultVariant = 'success' | 'failed' | 'cancelled';
 
 interface PaymentResultPageProps {
   variant: ResultVariant;
+}
+
+const PAGE_BG_STYLE: React.CSSProperties = { background: '#f3f4f6' };
+const PRIMARY_BTN =
+  'inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#3b28c7] px-6 py-3.5 text-[15px] font-semibold text-white shadow-sm transition hover:bg-[#3222b0] active:scale-[0.99]';
+const SECONDARY_BTN =
+  'inline-flex w-full items-center justify-center rounded-full border border-gray-200 bg-white px-6 py-3.5 text-[15px] font-semibold text-gray-700 transition hover:bg-gray-50';
+
+function ResultCard({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="relative w-full max-w-[440px] overflow-hidden rounded-[28px] border border-gray-200/80 bg-white px-6 py-8 shadow-[0_24px_60px_-28px_rgba(15,23,42,0.28)] sm:px-8 sm:py-9">
+      <div
+        className="pointer-events-none absolute inset-x-0 top-0 h-24 opacity-90"
+        style={{
+          background:
+            'radial-gradient(120% 80% at 50% -20%, rgba(59,40,199,0.10), transparent 70%)',
+        }}
+      />
+      <div className="relative">{children}</div>
+    </div>
+  );
+}
+
+function StatusBadge({
+  tone,
+  children,
+}: {
+  tone: 'success' | 'wait' | 'warn' | 'cancel';
+  children: React.ReactNode;
+}) {
+  const ring =
+    tone === 'success'
+      ? 'bg-emerald-50 text-emerald-600 ring-emerald-100'
+      : tone === 'wait'
+        ? 'bg-violet-50 text-[#3b28c7] ring-violet-100'
+        : tone === 'cancel'
+          ? 'bg-amber-50 text-amber-600 ring-amber-100'
+          : 'bg-amber-50 text-amber-600 ring-amber-100';
+  return (
+    <div className={`mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full ring-8 ${ring}`}>
+      {children}
+    </div>
+  );
 }
 
 const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
@@ -385,63 +432,89 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
 
   const total = statusData?.total_amount;
   const currency = statusData?.currency;
+  const amountLabel =
+    total != null ? formatMoneyAmount(Number(total), getCurrencySymbol(currency)) : null;
+  const paidAtLabel = statusData?.paid_at
+    ? new Intl.DateTimeFormat('en-GB', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      }).format(new Date(statusData.paid_at))
+    : null;
 
   const showExpiredScreen = sessionExpired && !backendPaid && !showConfirming;
+  const storedInvoiceLink = String(invoiceLink || '').trim();
+  const taxReceiptHref = /^https?:\/\//i.test(storedInvoiceLink)
+    ? storedInvoiceLink
+    : showSuccess &&
+        paymentId &&
+        (statusData?.wizcloud_invoice_status === 'success' ||
+          statusData?.payper_invoice_status === 'success' ||
+          Boolean(invoiceNumber))
+      ? `${getPelecardPaymentsApiBase()}/tax-receipt/${encodeURIComponent(paymentId)}`
+      : '';
+  const invoicePreparing =
+    !taxReceiptHref &&
+    (statusData?.wizcloud_invoice_status === 'pending' ||
+      statusData?.payper_invoice_status === 'pending');
 
   return (
-    <div
-      className={`min-h-screen flex flex-col ${
-        showExpiredScreen ? 'bg-gray-100' : 'bg-gradient-to-br from-slate-50 to-violet-50'
-      }`}
-    >
-      <div className="w-full py-6 flex justify-center items-center">
-        <span
-          className="text-3xl font-extrabold tracking-tight"
-          style={{ color: '#3b28c7', letterSpacing: '-0.03em' }}
-        >
-          RMQ 2.0
-        </span>
-      </div>
+    <div className="payment-page flex min-h-screen flex-col" style={PAGE_BG_STYLE}>
+      <header className="flex justify-center px-6 pt-6 sm:pt-8">
+        <img
+          src="/DPL-LOGO1.png"
+          alt="Decker Pex & Co. Law Offices"
+          className="h-9 w-auto object-contain sm:h-10"
+          draggable={false}
+        />
+      </header>
 
-      <div className="flex flex-1 flex-col items-center justify-center px-4 pb-12">
-        <div className="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full">
+      <main className="flex flex-1 flex-col items-center justify-center px-4 py-8 sm:py-12">
+        <ResultCard>
           {showConfirming ? (
-            <div className="flex flex-col items-center gap-4 py-8">
-              <span className="loading loading-spinner loading-lg text-primary" />
-              <h2 className="text-xl font-bold text-gray-900">
-                {openFinancePending ? 'Waiting for your bank…' : 'Confirming your payment…'}
-              </h2>
-              <p className="text-sm text-gray-600 text-center">
+            <div className="text-center">
+              <StatusBadge tone="wait">
+                <span
+                  className="h-7 w-7 animate-spin rounded-full border-[3px] border-violet-200 border-t-[#3b28c7]"
+                  aria-hidden
+                />
+              </StatusBadge>
+              <h1 className="text-[1.65rem] font-semibold tracking-tight text-gray-900">
+                {openFinancePending ? 'Waiting for your bank' : 'Confirming payment'}
+              </h1>
+              <p className="mx-auto mt-2 max-w-sm text-[15px] leading-relaxed text-gray-500">
                 {openFinancePending
-                  ? 'Your bank received the transfer request. Open your bank app and approve it — this can take a few minutes.'
-                  : 'Please wait — we are verifying the charge with the payment provider.'}
+                  ? 'Approve the transfer in your bank app. This can take a few minutes.'
+                  : 'We are verifying the charge with the payment provider.'}
               </p>
-              <p className="text-xs text-gray-400 text-center">
+              <p className="mt-6 text-xs leading-relaxed text-gray-400">
                 {openFinancePending
-                  ? 'Do not start a second payment. Keep this page open until you see a thank-you screen or a clear result.'
-                  : 'Do not close this window. You will see a thank-you screen when it is confirmed.'}
+                  ? 'Keep this page open. Do not start a second payment.'
+                  : 'Keep this window open until you see a confirmation.'}
               </p>
             </div>
           ) : showWaitingTimeout ? (
             <div className="text-center">
-              <ExclamationCircleIcon className="w-16 h-16 text-amber-500 mx-auto mb-4" />
-              <h2 className="text-2xl font-bold text-gray-900 mb-2">
-                {openFinancePending ? 'Still waiting for your bank' : 'Still confirming your payment'}
-              </h2>
-              <p className="text-gray-600 mb-4 leading-relaxed">
+              <StatusBadge tone="warn">
+                <ExclamationCircleIcon className="h-8 w-8" aria-hidden />
+              </StatusBadge>
+              <h1 className="text-[1.65rem] font-semibold tracking-tight text-gray-900">
+                {openFinancePending ? 'Still waiting for your bank' : 'Still confirming'}
+              </h1>
+              <p className="mx-auto mt-2 mb-7 max-w-sm text-[15px] leading-relaxed text-gray-500">
                 {openFinancePending
-                  ? 'The bank has not finished this transfer yet. If you already approved it, you can wait a bit longer. If you left the bank app or it timed out, try again on the same link — by card or bank transfer.'
-                  : 'We have not received a final confirmation yet. You can wait a bit longer or try again on the same payment link.'}
+                  ? 'The bank has not finished this transfer yet. If you already approved it, wait a bit longer. Otherwise try again on the same link.'
+                  : 'We have not received a final confirmation yet. You can wait a bit longer or try again.'}
               </p>
-              <div className="flex flex-col gap-2">
+              <div className="flex flex-col gap-2.5">
                 {paymentId ? (
-                  <Link to={`/payment/${paymentId}?fresh=1`} className="btn btn-primary h-14 min-h-14 w-full rounded-xl text-base font-semibold">
+                  <Link to={`/payment/${paymentId}?fresh=1`} className={PRIMARY_BTN}>
                     Try again
                   </Link>
                 ) : null}
                 <button
                   type="button"
-                  className="btn btn-ghost w-full rounded-xl"
+                  className={SECONDARY_BTN}
                   onClick={() => setKeepWaitingKey((n) => n + 1)}
                 >
                   Keep waiting
@@ -450,64 +523,108 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
             </div>
           ) : showSuccess ? (
             <div className="text-center">
-              <CheckCircleIcon
-                className="w-20 h-20 mx-auto mb-6 text-primary"
-                style={{ color: '#3b28c7' }}
-              />
-              <h2 className="text-2xl font-bold text-gray-900 mb-2">Payment successful</h2>
-              <p className="text-gray-600 mb-4">
-                Thank you. Your payment has been received.
+              <StatusBadge tone="success">
+                <CheckCircleIcon className="h-8 w-8" strokeWidth={1.8} aria-hidden />
+              </StatusBadge>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-emerald-600">
+                Payment received
               </p>
-              {total != null && (
-                <p className="text-2xl font-bold text-green-600 mb-6">
-                  {getCurrencySymbol(currency)}
-                  {Number(total).toLocaleString()}
+              <h1 className="mt-1.5 text-[1.85rem] font-semibold tracking-tight text-gray-900">
+                Thank you
+              </h1>
+              <p className="mt-2 text-[15px] leading-relaxed text-gray-500">
+                Your payment has been received successfully.
+              </p>
+
+              {amountLabel ? (
+                <div className="mt-6 rounded-2xl border border-gray-100 bg-gray-50/80 px-5 py-4 text-left">
+                  <div className="flex items-baseline justify-between gap-4">
+                    <span className="text-sm text-gray-500">Amount paid</span>
+                    <span className="text-[1.65rem] font-semibold tracking-tight text-gray-900">
+                      {amountLabel}
+                    </span>
+                  </div>
+                  {statusData?.description ? (
+                    <p className="mt-2 truncate text-sm text-gray-600">{statusData.description}</p>
+                  ) : null}
+                  <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 border-t border-gray-200/80 pt-3 text-xs text-gray-500">
+                    {paidAtLabel ? <span>{paidAtLabel}</span> : null}
+                    {invoiceNumber ? <span>Invoice #{invoiceNumber}</span> : null}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="mt-6 space-y-2.5">
+                {taxReceiptHref ? (
+                  <a
+                    href={taxReceiptHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={PRIMARY_BTN}
+                  >
+                    <DocumentTextIcon className="h-5 w-5" aria-hidden />
+                    {invoiceNumber ? `View invoice #${invoiceNumber}` : 'View tax invoice'}
+                    <ArrowTopRightOnSquareIcon className="h-4 w-4 opacity-80" aria-hidden />
+                  </a>
+                ) : invoicePreparing ? (
+                  <div className="inline-flex w-full items-center justify-center gap-2 rounded-full border border-gray-200 bg-white px-4 py-3 text-sm text-gray-500">
+                    <span
+                      className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-gray-200 border-t-[#3b28c7]"
+                      aria-hidden
+                    />
+                    Preparing your tax invoice…
+                  </div>
+                ) : null}
+              </div>
+
+              {confirmationEmailSent ? (
+                <p className="mt-5 inline-flex items-center gap-2 text-sm text-gray-600">
+                  <EnvelopeIcon className="h-4 w-4 text-[#3b28c7]" aria-hidden />
+                  A confirmation was sent to your email
                 </p>
-              )}
-              {confirmationEmailSent && (
-                <p className="text-sm text-gray-600 mb-4 rounded-lg bg-violet-50 px-4 py-3 border border-violet-100">
-                  A confirmation email has been sent to your email address.
-                </p>
-              )}
-              {invoiceLink && (
-                <a
-                  href={invoiceLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn-outline btn-primary w-full mb-4 gap-2"
-                >
-                  <DocumentTextIcon className="w-5 h-5" />
-                  {invoiceNumber ? `View tax invoice #${invoiceNumber}` : 'View tax invoice-receipt'}
-                </a>
-              )}
-              {!invoiceLink &&
-                (statusData?.wizcloud_invoice_status || statusData?.payper_invoice_status) === 'pending' && (
-                <p className="text-sm text-gray-500 mb-4">Preparing your tax invoice…</p>
-              )}
-              <p className="text-xs text-gray-500">You can safely close this window.</p>
+              ) : null}
+
+              <p className="mt-6 flex items-center justify-center gap-1.5 text-xs text-gray-400">
+                <ShieldCheckIcon className="h-3.5 w-3.5" aria-hidden />
+                You can safely close this window
+              </p>
             </div>
           ) : showCancelled ? (
             <div className="text-center">
-              <XCircleIcon className="w-16 h-16 text-amber-500 mx-auto mb-4" />
-              <h2 className="text-2xl font-bold text-gray-900 mb-2">{cancelledCopy.title}</h2>
-              <p className="text-gray-600 mb-4 leading-relaxed">{cancelledCopy.explanation}</p>
-              {cancelledCopy.actions.length > 0 && (
-                <ul className="text-sm text-gray-600 text-left mb-6 space-y-2 list-disc pl-5">
+              <StatusBadge tone="cancel">
+                <XCircleIcon className="h-8 w-8" aria-hidden />
+              </StatusBadge>
+              <h1 className="text-[1.65rem] font-semibold tracking-tight text-gray-900">
+                {cancelledCopy.title}
+              </h1>
+              <p className="mx-auto mt-2 mb-6 max-w-sm text-[15px] leading-relaxed text-gray-500">
+                {cancelledCopy.explanation}
+              </p>
+              {cancelledCopy.actions.length > 0 ? (
+                <ul className="mb-7 space-y-2 text-left text-sm text-gray-600">
                   {cancelledCopy.actions.map((action) => (
-                    <li key={action}>{action}</li>
+                    <li key={action} className="flex gap-2">
+                      <span className="mt-2 h-1 w-1 shrink-0 rounded-full bg-gray-400" />
+                      <span>{action}</span>
+                    </li>
                   ))}
                 </ul>
-              )}
-              {paymentId && (
-                <Link to={`/payment/${paymentId}?fresh=1`} className="btn btn-primary h-14 min-h-14 w-full rounded-xl text-base font-semibold">
+              ) : null}
+              {paymentId ? (
+                <Link to={`/payment/${paymentId}?fresh=1`} className={PRIMARY_BTN}>
                   Back to payment
                 </Link>
-              )}
+              ) : null}
             </div>
           ) : urlSessionExpired ? (
-            <div className="flex flex-col items-center gap-4 py-8 text-center">
-              <span className="loading loading-spinner loading-lg text-primary" />
-              <p className="text-sm text-gray-600">Refreshing checkout…</p>
+            <div className="py-6 text-center">
+              <StatusBadge tone="wait">
+                <span
+                  className="h-7 w-7 animate-spin rounded-full border-[3px] border-violet-200 border-t-[#3b28c7]"
+                  aria-hidden
+                />
+              </StatusBadge>
+              <p className="text-sm text-gray-500">Refreshing checkout…</p>
             </div>
           ) : sessionExpired ? (
             <CheckoutSessionExpiredCard
@@ -515,31 +632,35 @@ const PaymentResultPage: React.FC<PaymentResultPageProps> = ({ variant }) => {
             />
           ) : showFailed ? (
             <div className="text-center">
-              <ExclamationCircleIcon className="w-16 h-16 text-amber-500 mx-auto mb-4" />
-              <h2 className="text-2xl font-bold text-gray-900 mb-2">{failureCopy.title}</h2>
-              <p className="text-gray-600 mb-4 leading-relaxed">{failureCopy.explanation}</p>
-              {failureCopy.actions.length > 0 && (
-                <ul className="text-sm text-gray-600 text-left mb-6 space-y-2 list-disc pl-5">
+              <StatusBadge tone="warn">
+                <ExclamationCircleIcon className="h-8 w-8" aria-hidden />
+              </StatusBadge>
+              <h1 className="text-[1.65rem] font-semibold tracking-tight text-gray-900">
+                {failureCopy.title}
+              </h1>
+              <p className="mx-auto mt-2 mb-6 max-w-sm text-[15px] leading-relaxed text-gray-500">
+                {failureCopy.explanation}
+              </p>
+              {failureCopy.actions.length > 0 ? (
+                <ul className="mb-7 space-y-2 text-left text-sm text-gray-600">
                   {failureCopy.actions.map((action) => (
-                    <li key={action}>{action}</li>
+                    <li key={action} className="flex gap-2">
+                      <span className="mt-2 h-1 w-1 shrink-0 rounded-full bg-gray-400" />
+                      <span>{action}</span>
+                    </li>
                   ))}
                 </ul>
-              )}
-              {paymentId && statusData?.status !== 'paid' && (
-                <Link
-                  to={`/payment/${paymentId}?fresh=1`}
-                  className="btn btn-primary h-14 min-h-14 w-full rounded-xl text-base font-semibold"
-                >
+              ) : null}
+              {paymentId && statusData?.status !== 'paid' ? (
+                <Link to={`/payment/${paymentId}?fresh=1`} className={PRIMARY_BTN}>
                   Try again
                 </Link>
-              )}
+              ) : null}
             </div>
           ) : null}
-        </div>
-      </div>
-      {showExpiredScreen ? (
-        <PortalFooter tone="gray" logoSrc="/DPL-LOGO1.png" className="max-lg:!mt-10 lg:!mt-0" />
-      ) : null}
+        </ResultCard>
+      </main>
+      <PortalFooter tone="gray" logoSrc="/DPL-LOGO1.png" className="max-lg:!mt-10 lg:!mt-0" />
     </div>
   );
 };

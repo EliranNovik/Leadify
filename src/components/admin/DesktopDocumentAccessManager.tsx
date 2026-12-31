@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import toast from 'react-hot-toast';
 import {
   ArrowPathIcon,
   ArrowUpTrayIcon,
   ArrowsRightLeftIcon,
   DocumentPlusIcon,
+  EllipsisVerticalIcon,
   FolderPlusIcon,
   FunnelIcon,
   LockClosedIcon,
@@ -22,13 +24,16 @@ import {
   restoreDesktopDriveTrash,
   revokeDesktopDriveAccess,
   saveDesktopDriveAccess,
+  viewDesktopDrivePassword,
   type DesktopDriveActivityRow,
   type DesktopDriveEmployeeRow,
+  type DesktopDriveIssuedAccess,
   type DesktopDriveTrashRow,
 } from '../../lib/desktopDriveAdminApi';
 
-type AccessFilter = 'all' | 'on' | 'off' | 'fired';
+type AccessFilter = 'all' | 'on' | 'off';
 type FlagFilter = 'all' | 'yes' | 'no';
+type EmployeeFilter = 'active' | 'inactive' | 'all';
 
 function isAccessOn(row: DesktopDriveEmployeeRow) {
   return Boolean(row.credential?.enabled && !row.credential?.revoked_at);
@@ -153,22 +158,29 @@ export default function DesktopDocumentAccessManager() {
   const [activity, setActivity] = useState<DesktopDriveActivityRow[]>([]);
   const [trash, setTrash] = useState<DesktopDriveTrashRow[]>([]);
   const [restoringId, setRestoringId] = useState<string | null>(null);
-  const [issued, setIssued] = useState<{ username: string; password: string; bookmark: string; onboarding: string } | null>(null);
+  const [issued, setIssued] = useState<DesktopDriveIssuedAccess[] | null>(null);
+  const issuedRef = useRef<HTMLDivElement | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [rowMenu, setRowMenu] = useState<{ employeeId: number; top: number; left: number } | null>(null);
   const [search, setSearch] = useState('');
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [employeeFilter, setEmployeeFilter] = useState<EmployeeFilter>('active');
   const [accessFilter, setAccessFilter] = useState<AccessFilter>('all');
   const [writeFilter, setWriteFilter] = useState<FlagFilter>('all');
   const [deleteFilter, setDeleteFilter] = useState<FlagFilter>('all');
 
-  const filtersActive = accessFilter !== 'all' || writeFilter !== 'all' || deleteFilter !== 'all';
+  const filtersActive =
+    employeeFilter !== 'active' || accessFilter !== 'all' || writeFilter !== 'all' || deleteFilter !== 'all';
 
   const visibleRows = useMemo(() => {
     const term = search.trim().toLowerCase();
     return rows.filter((row) => {
+      if (employeeFilter === 'active' && !row.active) return false;
+      if (employeeFilter === 'inactive' && row.active) return false;
       if (accessFilter === 'on' && !isAccessOn(row)) return false;
-      if (accessFilter === 'off' && (isAccessOn(row) || row.fired)) return false;
-      if (accessFilter === 'fired' && !row.fired) return false;
+      if (accessFilter === 'off' && isAccessOn(row)) return false;
       if (writeFilter === 'yes' && !row.credential?.can_write) return false;
       if (writeFilter === 'no' && row.credential?.can_write) return false;
       if (deleteFilter === 'yes' && !row.credential?.can_delete) return false;
@@ -180,7 +192,16 @@ export default function DesktopDocumentAccessManager() {
         .toLowerCase();
       return haystack.includes(term);
     });
-  }, [rows, search, accessFilter, writeFilter, deleteFilter]);
+  }, [rows, search, employeeFilter, accessFilter, writeFilter, deleteFilter]);
+
+  const selectedVisibleRows = useMemo(
+    () => visibleRows.filter((row) => selectedIds.has(row.employeeId)),
+    [visibleRows, selectedIds],
+  );
+  const allVisibleSelected =
+    visibleRows.length > 0 && visibleRows.every((row) => selectedIds.has(row.employeeId));
+  const someVisibleSelected = visibleRows.some((row) => selectedIds.has(row.employeeId));
+  const actionsBusy = busyId !== null || bulkBusy;
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -206,6 +227,29 @@ export default function DesktopDocumentAccessManager() {
     void reload();
   }, [reload]);
 
+  useEffect(() => {
+    if (!issued) return;
+    issuedRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [issued]);
+
+  useEffect(() => {
+    if (!rowMenu) return;
+    const close = () => setRowMenu(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [rowMenu]);
+
   const save = async (
     row: DesktopDriveEmployeeRow,
     patch: { enabled?: boolean; canWrite?: boolean; canDelete?: boolean; rotatePassword?: boolean },
@@ -220,19 +264,46 @@ export default function DesktopDocumentAccessManager() {
         rotatePassword: patch.rotatePassword === true,
       });
       if (result.password) {
-        setIssued({
-          username: result.username,
-          password: result.password,
-          bookmark: result.bookmark,
-          onboarding: result.onboarding,
-        });
-        toast.success('App password generated — copy it now, it will not be shown again');
+        setIssued([
+          {
+            employeeId: row.employeeId,
+            name: row.name,
+            username: result.username,
+            password: result.password,
+            bookmark: result.bookmark,
+            onboarding: result.onboarding,
+          },
+        ]);
+        toast.success('App password generated — copy it now, or view it later from this page');
+      } else if (patch.rotatePassword) {
+        toast.error('The new password was not returned. Click Rotate password again.');
       } else {
         toast.success('Desktop access updated');
       }
       await reload();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Could not save');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const viewPassword = async (row: DesktopDriveEmployeeRow) => {
+    setBusyId(row.employeeId);
+    try {
+      const result = await viewDesktopDrivePassword(row.employeeId);
+      setIssued([
+        {
+          employeeId: row.employeeId,
+          name: row.name,
+          username: result.username,
+          password: result.password,
+          bookmark: result.bookmark,
+          onboarding: result.onboarding,
+        },
+      ]);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not view password');
     } finally {
       setBusyId(null);
     }
@@ -248,6 +319,107 @@ export default function DesktopDocumentAccessManager() {
       toast.error(error instanceof Error ? error.message : 'Could not revoke');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const toggleSelected = (employeeId: number) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(employeeId)) next.delete(employeeId);
+      else next.add(employeeId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (allVisibleSelected) {
+        visibleRows.forEach((row) => next.delete(row.employeeId));
+      } else {
+        visibleRows.forEach((row) => next.add(row.employeeId));
+      }
+      return next;
+    });
+  };
+
+  const runBulk = async (
+    action: 'enable' | 'readOnly' | 'write',
+  ) => {
+    const selected = selectedVisibleRows;
+    if (!selected.length) {
+      toast.error('Select at least one employee');
+      return;
+    }
+
+    const targets =
+      action === 'enable'
+        ? selected.filter((row) => row.active && !isAccessOn(row))
+        : selected.filter((row) => isAccessOn(row));
+
+    if (!targets.length) {
+      toast.error(
+        action === 'enable'
+          ? 'Select active employees whose access is off'
+          : 'Select employees whose access is on',
+      );
+      return;
+    }
+
+    const skipped = selected.length - targets.length;
+    const confirmText =
+      action === 'enable'
+        ? `Enable desktop access for ${targets.length} employee${targets.length === 1 ? '' : 's'}? Each will get a new app password.`
+        : action === 'readOnly'
+          ? `Set ${targets.length} employee${targets.length === 1 ? '' : 's'} to read only?`
+          : `Allow write for ${targets.length} employee${targets.length === 1 ? '' : 's'}?`;
+    if (!window.confirm(skipped ? `${confirmText}\n\n${skipped} selected employee${skipped === 1 ? '' : 's'} will be skipped.` : confirmText)) {
+      return;
+    }
+
+    setBulkBusy(true);
+    const issuedRows: DesktopDriveIssuedAccess[] = [];
+    let failed = 0;
+    try {
+      for (const row of targets) {
+        try {
+          const result = await saveDesktopDriveAccess({
+            employeeId: row.employeeId,
+            enabled: true,
+            canWrite: action === 'readOnly' ? false : action === 'write' ? true : (row.credential?.can_write ?? true),
+            canDelete: row.credential?.can_delete ?? false,
+            rotatePassword: action === 'enable',
+          });
+          if (action === 'enable' && result.password) {
+            issuedRows.push({
+              employeeId: row.employeeId,
+              name: row.name,
+              username: result.username,
+              password: result.password,
+              bookmark: result.bookmark,
+              onboarding: result.onboarding,
+            });
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+      if (issuedRows.length) setIssued(issuedRows);
+      if (failed) {
+        toast.error(`${failed} employee${failed === 1 ? '' : 's'} could not be updated`);
+      } else if (action === 'enable') {
+        toast.success(
+          issuedRows.length
+            ? `Enabled ${issuedRows.length} employee${issuedRows.length === 1 ? '' : 's'} — copy the app passwords now`
+            : 'Desktop access enabled',
+        );
+      } else {
+        toast.success(action === 'readOnly' ? 'Selected employees are read only' : 'Write enabled for selected employees');
+      }
+      setSelectedIds(new Set());
+      await reload();
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -314,6 +486,7 @@ export default function DesktopDocumentAccessManager() {
                     type="button"
                     className="btn btn-ghost btn-xs"
                     onClick={() => {
+                      setEmployeeFilter('active');
                       setAccessFilter('all');
                       setWriteFilter('all');
                       setDeleteFilter('all');
@@ -324,6 +497,18 @@ export default function DesktopDocumentAccessManager() {
                 ) : null}
               </div>
               <label className="form-control mb-3">
+                <span className="label-text mb-1 text-xs">Employees</span>
+                <select
+                  className="select select-bordered select-sm"
+                  value={employeeFilter}
+                  onChange={(event) => setEmployeeFilter(event.target.value as EmployeeFilter)}
+                >
+                  <option value="active">Active</option>
+                  <option value="inactive">Non-active</option>
+                  <option value="all">All</option>
+                </select>
+              </label>
+              <label className="form-control mb-3">
                 <span className="label-text mb-1 text-xs">Access</span>
                 <select
                   className="select select-bordered select-sm"
@@ -333,7 +518,6 @@ export default function DesktopDocumentAccessManager() {
                   <option value="all">All</option>
                   <option value="on">On</option>
                   <option value="off">Off</option>
-                  <option value="fired">Fired</option>
                 </select>
               </label>
               <label className="form-control mb-3">
@@ -367,35 +551,141 @@ export default function DesktopDocumentAccessManager() {
         <span className="text-xs text-slate-500">
           {loading ? 'Loading…' : `${visibleRows.length} of ${rows.length}`}
         </span>
+        {selectedVisibleRows.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-slate-600">
+              {selectedVisibleRows.length} selected
+            </span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm rounded-full px-4"
+              disabled={actionsBusy}
+              onClick={() => void runBulk('enable')}
+            >
+              {bulkBusy ? 'Working…' : 'Enable'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm rounded-full px-4"
+              disabled={actionsBusy}
+              onClick={() => void runBulk('readOnly')}
+            >
+              Read only
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm rounded-full px-4"
+              disabled={actionsBusy}
+              onClick={() => void runBulk('write')}
+            >
+              Write
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={actionsBusy}
+              onClick={() => setSelectedIds(new Set())}
+            >
+              Clear selection
+            </button>
+          </div>
+        ) : null}
       </div>
 
-      {issued && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
-          <div className="font-semibold text-amber-900">Show this password once</div>
-          <div className="mt-2 font-mono text-slate-800">Username: {issued.username}</div>
-          <div className="font-mono text-slate-800">Password: {issued.password}</div>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() =>
-                downloadText('Leadify Documents.duck', mountainDuckBookmarkXml(issued.username, status?.host))
-              }
-            >
-              Download Mountain Duck bookmark
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() =>
-                downloadText(
-                  'Leadify-Documents-setup.txt',
-                  desktopDriveOnboardingSheet(issued.username, status?.host),
-                )
-              }
-            >
-              Download setup sheet
-            </button>
+      {issued && issued.length > 0 && (
+        <div
+          ref={issuedRef}
+          className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-amber-900">
+              {issued.length === 1
+                ? 'App password for Mountain Duck'
+                : `App passwords for ${issued.length} employees`}
+            </div>
+            {issued.length > 1 ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => {
+                  const text = issued
+                    .map((item) => `${item.name || item.username}\t${item.username}\t${item.password}`)
+                    .join('\n');
+                  void navigator.clipboard.writeText(text).then(
+                    () => toast.success('All passwords copied'),
+                    () => toast.error('Could not copy passwords'),
+                  );
+                }}
+              >
+                Copy all
+              </button>
+            ) : null}
+          </div>
+          <div className="mt-3 space-y-4">
+            {issued.map((item) => (
+              <div key={`${item.username}-${item.password}`} className="rounded-lg border border-amber-100 bg-white/70 p-3">
+                {item.name ? <div className="mb-2 font-medium text-slate-900">{item.name}</div> : null}
+                <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-center">
+                  <div className="rounded-lg bg-white px-3 py-2 font-mono text-slate-900">
+                    Username: {item.username}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(item.username).then(
+                        () => toast.success('Username copied'),
+                        () => toast.error('Could not copy username'),
+                      );
+                    }}
+                  >
+                    Copy username
+                  </button>
+                  <div className="rounded-lg bg-white px-3 py-2 font-mono text-base font-semibold tracking-wide text-slate-900">
+                    Password: {item.password}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(item.password).then(
+                        () => toast.success('Password copied'),
+                        () => toast.error('Could not copy password'),
+                      );
+                    }}
+                  >
+                    Copy password
+                  </button>
+                </div>
+                {issued.length === 1 ? (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        downloadText('Leadify Documents.duck', mountainDuckBookmarkXml(item.username, status?.host))
+                      }
+                    >
+                      Download Mountain Duck bookmark
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        downloadText(
+                          'Leadify-Documents-setup.txt',
+                          desktopDriveOnboardingSheet(item.username, status?.host),
+                        )
+                      }
+                    >
+                      Download setup sheet
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+          <div className="mt-3">
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => setIssued(null)}>
               Hide
             </button>
@@ -407,6 +697,19 @@ export default function DesktopDocumentAccessManager() {
         <table className="table table-sm">
           <thead>
             <tr>
+              <th className="w-10">
+                <input
+                  type="checkbox"
+                  className="checkbox checkbox-sm"
+                  checked={allVisibleSelected}
+                  ref={(element) => {
+                    if (element) element.indeterminate = someVisibleSelected && !allVisibleSelected;
+                  }}
+                  disabled={loading || visibleRows.length === 0 || actionsBusy}
+                  onChange={toggleSelectAllVisible}
+                  aria-label="Select all visible employees"
+                />
+              </th>
               <th>Employee</th>
               <th>Username</th>
               <th>Access</th>
@@ -419,11 +722,11 @@ export default function DesktopDocumentAccessManager() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={7}>Loading…</td>
+                <td colSpan={8}>Loading…</td>
               </tr>
             ) : visibleRows.length === 0 ? (
               <tr>
-                <td colSpan={7} className="text-slate-500">
+                <td colSpan={8} className="text-slate-500">
                   No employees match this search.
                 </td>
               </tr>
@@ -432,55 +735,51 @@ export default function DesktopDocumentAccessManager() {
                 const cred = row.credential;
                 const enabled = isAccessOn(row);
                 return (
-                  <tr key={row.employeeId} className={row.fired ? 'opacity-50' : ''}>
+                  <tr key={row.employeeId} className={row.active ? '' : 'opacity-50'}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        className="checkbox checkbox-sm"
+                        checked={selectedIds.has(row.employeeId)}
+                        disabled={actionsBusy}
+                        onChange={() => toggleSelected(row.employeeId)}
+                        aria-label={`Select ${row.name}`}
+                      />
+                    </td>
                     <td>
                       <div className="font-medium">{row.name}</div>
                       <div className="text-xs text-slate-500">{row.email || 'No CRM email'}</div>
                     </td>
                     <td className="font-mono text-xs">{cred?.username || '—'}</td>
-                    <td>{enabled ? 'On' : row.fired ? 'Fired' : 'Off'}</td>
+                    <td>{enabled ? 'On' : row.active ? 'Off' : 'Inactive'}</td>
                     <td>{cred?.can_write ? 'Yes' : 'No'}</td>
                     <td>{cred?.can_delete ? 'Yes' : 'No'}</td>
                     <td className="text-xs">{cred?.last_used_at ? new Date(cred.last_used_at).toLocaleString() : '—'}</td>
-                    <td className="whitespace-nowrap">
+                    <td className="w-12 text-right">
                       <button
                         type="button"
-                        className="btn btn-xs btn-primary mr-1 rounded-full px-4"
-                        disabled={busyId === row.employeeId || row.fired}
-                        onClick={() => void save(row, { enabled: true, rotatePassword: !enabled })}
+                        className="btn btn-ghost btn-xs btn-circle"
+                        disabled={actionsBusy}
+                        aria-label={`Actions for ${row.name}`}
+                        aria-expanded={rowMenu?.employeeId === row.employeeId}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          const menuHeight = enabled ? 196 : 44;
+                          const openUp = rect.bottom + 4 + menuHeight > window.innerHeight;
+                          setRowMenu((current) =>
+                            current?.employeeId === row.employeeId
+                              ? null
+                              : {
+                                  employeeId: row.employeeId,
+                                  top: openUp ? Math.max(8, rect.top - menuHeight - 4) : rect.bottom + 4,
+                                  left: Math.max(8, rect.right - 176),
+                                },
+                          );
+                        }}
                       >
-                        {enabled ? 'Rotate password' : 'Enable'}
+                        <EllipsisVerticalIcon className="h-5 w-5" />
                       </button>
-                      {enabled && (
-                        <button
-                          type="button"
-                          className="btn btn-xs mr-1 rounded-full px-4"
-                          disabled={busyId === row.employeeId}
-                          onClick={() => void save(row, { canWrite: !cred?.can_write })}
-                        >
-                          {cred?.can_write ? 'Read only' : 'Allow write'}
-                        </button>
-                      )}
-                      {enabled && (
-                        <button
-                          type="button"
-                          className="btn btn-xs mr-1 rounded-full px-4"
-                          disabled={busyId === row.employeeId}
-                          onClick={() => void save(row, { canDelete: !cred?.can_delete })}
-                        >
-                          {cred?.can_delete ? 'Disable delete' : 'Allow delete'}
-                        </button>
-                      )}
-                      {enabled && (
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-ghost rounded-full px-4"
-                          disabled={busyId === row.employeeId}
-                          onClick={() => void revoke(row)}
-                        >
-                          Revoke
-                        </button>
-                      )}
                     </td>
                   </tr>
                 );
@@ -617,6 +916,105 @@ export default function DesktopDocumentAccessManager() {
           </div>
         </div>
       </div>
+      {rowMenu && typeof document !== 'undefined'
+        ? createPortal(
+            (() => {
+              const row = rows.find((item) => item.employeeId === rowMenu.employeeId);
+              if (!row) return null;
+              const cred = row.credential;
+              const enabled = isAccessOn(row);
+              const itemClass =
+                'flex w-full px-3 py-2 text-left text-sm text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50';
+              return (
+                <div
+                  className="fixed z-[80] w-44 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-xl"
+                  style={{ top: rowMenu.top, left: rowMenu.left }}
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  {!enabled ? (
+                    <button
+                      type="button"
+                      className={itemClass}
+                      disabled={actionsBusy || !row.active}
+                      onClick={() => {
+                        setRowMenu(null);
+                        void save(row, { enabled: true, rotatePassword: true });
+                      }}
+                    >
+                      Enable
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className={itemClass}
+                        disabled={actionsBusy}
+                        onClick={() => {
+                          setRowMenu(null);
+                          void viewPassword(row);
+                        }}
+                      >
+                        View password
+                      </button>
+                      <button
+                        type="button"
+                        className={itemClass}
+                        disabled={actionsBusy || !row.active}
+                        onClick={() => {
+                          if (
+                            !window.confirm(
+                              `Generate a new app password for ${row.name}? The current Mountain Duck password will stop working.`,
+                            )
+                          ) {
+                            return;
+                          }
+                          setRowMenu(null);
+                          void save(row, { enabled: true, rotatePassword: true });
+                        }}
+                      >
+                        Rotate password
+                      </button>
+                      <button
+                        type="button"
+                        className={itemClass}
+                        disabled={actionsBusy}
+                        onClick={() => {
+                          setRowMenu(null);
+                          void save(row, { canWrite: !cred?.can_write });
+                        }}
+                      >
+                        {cred?.can_write ? 'Read only' : 'Allow write'}
+                      </button>
+                      <button
+                        type="button"
+                        className={itemClass}
+                        disabled={actionsBusy}
+                        onClick={() => {
+                          setRowMenu(null);
+                          void save(row, { canDelete: !cred?.can_delete });
+                        }}
+                      >
+                        {cred?.can_delete ? 'Disable delete' : 'Allow delete'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`${itemClass} text-rose-600`}
+                        disabled={actionsBusy}
+                        onClick={() => {
+                          setRowMenu(null);
+                          void revoke(row);
+                        }}
+                      >
+                        Revoke
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })(),
+            document.body,
+          )
+        : null}
     </div>
   );
 }

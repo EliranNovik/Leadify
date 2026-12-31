@@ -9,7 +9,7 @@ export function compactIdPassport(value: string | null | undefined): string {
     .trim();
 }
 
-/** True when the typed query can be a contact ID / passport or WizCloud account key. */
+/** True when the typed query can be a contact ID / passport (not a lead number like L211325). */
 export function looksLikeIdPassportQuery(query: string): boolean {
   const raw = String(query || '').trim();
   if (!raw || raw.includes('@') || raw.includes('/')) return false;

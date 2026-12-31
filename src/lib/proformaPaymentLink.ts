@@ -4,7 +4,7 @@ import {
   isLegacyLeadRef,
   parseLegacyLeadNumericId,
 } from './paymentLinkLeadRef';
-import { insertPaymentLinkRecord } from './paymentLinkQueries';
+import { insertPaymentLinkRecord, readPlanIncomeAccountKey } from './paymentLinkQueries';
 import {
   applyCheckoutSnapshotToPaymentLink,
   buildPaymentLinkDescription,
@@ -65,6 +65,7 @@ export function paymentLinkExpiresAtIso(from = new Date()): string {
 }
 
 type LiveCheckoutLinkRow = {
+  payment_plan_id?: number | null;
   id: string | number;
   secure_token?: string | null;
   status?: string | null;
@@ -106,7 +107,7 @@ export async function findLatestLivePaymentLink(options: {
   let query = supabase
     .from('payment_links')
     .select(
-      'id, secure_token, status, expires_at, created_at, amount, vat_amount, total_amount, description, currency, client_id, legacy_id, is_legacy_payment_plan, pelecard_status_code, pelecard_raw_response',
+      'id, payment_plan_id, secure_token, status, expires_at, created_at, amount, vat_amount, total_amount, description, currency, client_id, legacy_id, is_legacy_payment_plan, pelecard_status_code, pelecard_raw_response',
     )
     .eq('payment_plan_id', options.paymentPlanId)
     .in('status', ['pending', 'processing', 'failed', 'cancelled', 'expired'])
@@ -269,7 +270,24 @@ async function persistLiveLinkSnapshot(
     }
   }
 
+  const planId = Number(existing.payment_plan_id);
+  if (Number.isFinite(planId)) {
+    const incomeAccountKey = await readPlanIncomeAccountKey(
+      planId,
+      Boolean(existing.is_legacy_payment_plan),
+    );
+    if (incomeAccountKey) updates.wizcloud_income_account_key = incomeAccountKey;
+  }
+
   const { error } = await supabase.from('payment_links').update(updates).eq('id', existing.id);
+  if (error && /wizcloud_income_account_key/i.test(error.message || '')) {
+    delete updates.wizcloud_income_account_key;
+    const retry = await supabase.from('payment_links').update(updates).eq('id', existing.id);
+    if (retry.error) {
+      console.error('[ensureProformaPaymentLink] update live link failed:', retry.error);
+    }
+    return;
+  }
   if (error) {
     console.error('[ensureProformaPaymentLink] update live link failed:', error);
   }

@@ -186,8 +186,21 @@ function filterSlotsForAvailability(offers, availability) {
     .filter((offer) => offer.times.length);
 }
 
+function inboundContinuesMeetingWhen(text) {
+  const inbound = String(text || '').trim();
+  if (!inbound) return false;
+  return Boolean(
+    normalizeMeetingTime(inbound)
+    || normalizeMeetingDate(inbound)
+    || clientAgreedToMeetingProposal(inbound)
+    || clientSaidAnytime(inbound)
+    || parseMeetingAvailability(inbound)?.window,
+  );
+}
+
 function collectMeetingTexts({ inboundText, messages }) {
   const texts = [inboundText];
+  if (!inboundContinuesMeetingWhen(inboundText)) return texts.filter(Boolean);
   for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
     if (String(messages[index]?.direction || '') !== 'in') continue;
     texts.push(messages[index]?.message || messages[index]?.text || messages[index]?.transcript);
@@ -203,21 +216,71 @@ function looksLikeLocationOnlyReply(text) {
   return /^(בבקשה\s+)?(אונליין|מקוון)|^(online\s+)?please|^(אונליין|מקוון)\s+בבקשה/i.test(primary);
 }
 
+function looksLikeSlotOfferText(text) {
+  return /(available times|open times|please send one of these times|זמנים פנויים|שעות פנויות|שלחו אחת מהשעות|אנא שלחו אחת מהשעות)/i.test(String(text || ''));
+}
+
+function slotOfferEntries(text) {
+  const lines = String(text || '').split(/\n+/).map((line) => line.replace(/\*/g, '').trim()).filter(Boolean);
+  const entries = [];
+  let currentDate = null;
+  for (const line of lines) {
+    const dateMatch = line.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+    if (dateMatch) {
+      currentDate = `${dateMatch[3]}-${String(dateMatch[2]).padStart(2, '0')}-${String(dateMatch[1]).padStart(2, '0')}`;
+      continue;
+    }
+    const timeMatch = line.match(/^([01]?\d|2[0-3])[:.]([0-5]\d)$/);
+    if (timeMatch && currentDate) {
+      entries.push({ date: currentDate, time: padTime(Number(timeMatch[1]), Number(timeMatch[2])) });
+    }
+  }
+  return entries;
+}
+
 function dateFromLatestSlotOffer(messages, time) {
   const outbound = [...(messages || [])].reverse().filter((row) => String(row?.direction || '') === 'out');
+  const offeredTime = String(time || '').slice(0, 5);
   for (const row of outbound) {
     const text = String(row?.message || row?.text || row?.transcript || '');
-    if (!/(available times|please send one of these times|זמנים פנויים|שלחו אחת מהשעות)/i.test(text)) continue;
-    const dates = [...text.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)].map(
-      (match) => `${match[3]}-${String(match[2]).padStart(2, '0')}-${String(match[1]).padStart(2, '0')}`,
-    );
+    if (!looksLikeSlotOfferText(text)) continue;
+    const entries = slotOfferEntries(text);
+    if (entries.length && offeredTime) {
+      const matchingDates = [...new Set(entries.filter((entry) => entry.time === offeredTime).map((entry) => entry.date))];
+      return matchingDates.length === 1 ? matchingDates[0] : null;
+    }
+    const dates = entries.length
+      ? entries.map((entry) => entry.date)
+      : [...text.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)].map(
+        (match) => `${match[3]}-${String(match[2]).padStart(2, '0')}-${String(match[1]).padStart(2, '0')}`,
+      );
     const uniqueDates = [...new Set(dates)];
     if (uniqueDates.length !== 1) return null;
-    const offeredTime = String(time || '').slice(0, 5);
     if (offeredTime && !text.includes(offeredTime)) return null;
     return uniqueDates[0];
   }
   return null;
+}
+
+function clientAgreedToMeetingProposal(text) {
+  return /^(yes|yes please|yes i am|i am|sure|ok|okay|okey|fine|please|כן|כן אני|נכון|כו|בטח|אשמח|כן בבקשה|בסדר|בסדר גמור|סבבה|אוקיי|אוקי)[\s!.]*$/i.test(String(text || '').trim());
+}
+
+function clientSaidAnytime(text) {
+  return /(לא\s*משנה|לא אכפת|מתי שתרצו|מתי שנוח|כל שעה|לו\s*משני|any\s*time|anytime|doesn'?t matter|does not matter|whenever|i'?m flexible|\bflexible\b)/i.test(String(text || ''));
+}
+
+function lastOutboundProposedMeetingWhen(messages, { timezone = 'Asia/Jerusalem', now = null } = {}) {
+  const outbound = [...(messages || [])].reverse().find((row) => String(row?.direction || '') === 'out');
+  if (!outbound) return null;
+  const text = String(outbound.message || outbound.text || outbound.transcript || '');
+  if (!text || looksLikeSlotOfferText(text)) return null;
+  const times = text.match(/\b([01]?\d|2[0-3])[:.]([0-5]\d)\b/g) || [];
+  if (times.length !== 1) return null;
+  const date = normalizeMeetingDate(text, { timezone, now });
+  const time = normalizeMeetingTime(text);
+  if (!date || !time) return null;
+  return { date, time };
 }
 
 function resolveMeetingWhen({ output, inboundText, messages, timezone, now = null } = {}) {
@@ -229,6 +292,17 @@ function resolveMeetingWhen({ output, inboundText, messages, timezone, now = nul
       clientGaveTime: false,
       confirmed: false,
       availability: parseMeetingAvailability(inboundText, { timezone, now }),
+    };
+  }
+
+  if (clientSaidAnytime(inboundText)) {
+    return {
+      date: null,
+      time: null,
+      clientGaveDate: false,
+      clientGaveTime: false,
+      confirmed: false,
+      availability: { ...parseMeetingAvailability(inboundText, { timezone, now }), window: true, anytime: true },
     };
   }
 
@@ -260,6 +334,14 @@ function resolveMeetingWhen({ output, inboundText, messages, timezone, now = nul
   }
 
   if (time && !date) date = dateFromLatestSlotOffer(messages, time);
+
+  if ((!date || !time) && clientAgreedToMeetingProposal(inboundText)) {
+    const proposed = lastOutboundProposedMeetingWhen(messages, { timezone, now });
+    if (proposed?.date && proposed?.time) {
+      date = proposed.date;
+      time = proposed.time;
+    }
+  }
 
   const clientGaveDate = Boolean(date);
   const clientGaveTime = Boolean(time);
@@ -314,4 +396,8 @@ module.exports = {
   intervalSlotTimes,
   pickOfferedSlotTimes,
   clientFriendlySlotTimes,
+  clientAgreedToMeetingProposal,
+  clientSaidAnytime,
+  lastOutboundProposedMeetingWhen,
+  looksLikeSlotOfferText,
 };

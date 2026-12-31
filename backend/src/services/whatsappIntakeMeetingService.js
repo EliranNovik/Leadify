@@ -11,7 +11,10 @@ function normalizeSlotTime(value) {
   return String(value || '').trim().slice(0, 5);
 }
 
-const MAX_OFFERED_SLOTS = 5;
+const MAX_OFFERED_SLOTS = 6;
+const OFFER_WORKING_DAYS = 2;
+const TIMES_PER_WORKING_DAY = 3;
+const WORKING_DAY_LOOKAHEAD = 14;
 
 async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
   const slots = [];
@@ -26,6 +29,30 @@ async function upcomingOfficeSlots(leadRef, timezone, days = 5) {
       if (times.length) {
         slots.push({ date, times, timezone: result.timezone || zone });
         remaining -= times.length;
+      }
+    } catch (error) {
+      console.warn('WhatsApp intake slot lookup failed:', error.message);
+    }
+  }
+  return slots;
+}
+
+async function upcomingWorkingDaySlots(leadRef, timezone, {
+  workingDays = OFFER_WORKING_DAYS,
+  timesPerDay = TIMES_PER_WORKING_DAY,
+  skipToday = true,
+} = {}) {
+  const slots = [];
+  const zone = timezone || 'Asia/Jerusalem';
+  let cursor = DateTime.now().setZone(zone).startOf('day');
+  if (skipToday) cursor = cursor.plus({ days: 1 });
+  for (let i = 0; i < WORKING_DAY_LOOKAHEAD && slots.length < workingDays; i += 1) {
+    const date = cursor.plus({ days: i }).toFormat('yyyy-MM-dd');
+    try {
+      const result = await bookingApi().getOfficeAvailableSlots(leadRef, date, zone);
+      const times = pickOfferedSlotTimes((result.slots || []).map(normalizeSlotTime), timesPerDay);
+      if (times.length) {
+        slots.push({ date, times, timezone: result.timezone || zone });
       }
     } catch (error) {
       console.warn('WhatsApp intake slot lookup failed:', error.message);
@@ -190,6 +217,7 @@ async function bookIntakeMeeting({ session, leadNumber, leadId, meeting, notes, 
 
 module.exports = {
   upcomingOfficeSlots,
+  upcomingWorkingDaySlots,
   clientSlotAvailable,
   offeredSlotsForDate,
   officeSlotsForAvailability,

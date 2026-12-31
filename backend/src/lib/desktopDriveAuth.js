@@ -102,7 +102,7 @@ async function authenticateDesktopDrive(req, res, next) {
 
     const { data: employee, error: employeeError } = await serviceSupabase
       .from('tenants_employee')
-      .select('id, fired, display_name')
+      .select('id, display_name')
       .eq('id', cred.employee_id)
       .maybeSingle();
 
@@ -111,18 +111,31 @@ async function authenticateDesktopDrive(req, res, next) {
       return res.status(500).type('text/plain').send('Desktop drive authentication failed');
     }
 
-    if (employee?.fired === true) {
+    if (!employee) {
+      noteIpFailure(ip);
+      return davUnauthorized(res, 'Invalid username or password');
+    }
+
+    const { data: staffUsers, error: staffError } = await serviceSupabase
+      .from('users')
+      .select('id')
+      .eq('employee_id', cred.employee_id)
+      .eq('is_active', true)
+      .eq('is_staff', true)
+      .limit(1);
+
+    if (staffError) {
+      console.error('Desktop drive staff lookup failed:', staffError);
+      return res.status(500).type('text/plain').send('Desktop drive authentication failed');
+    }
+
+    if (!staffUsers?.length) {
       await serviceSupabase
         .from('drive_device_credentials')
         .update({ enabled: false, revoked_at: new Date().toISOString() })
         .eq('id', cred.id);
       noteIpFailure(ip);
       return davUnauthorized(res, 'Desktop access has been revoked');
-    }
-
-    if (!employee) {
-      noteIpFailure(ip);
-      return davUnauthorized(res, 'Invalid username or password');
     }
 
     const ok = await bcrypt.compare(parsed.password, cred.password_hash || '');

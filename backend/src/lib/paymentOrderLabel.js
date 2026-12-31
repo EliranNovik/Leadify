@@ -1,5 +1,18 @@
 /** Map payment plan order id / text to display label (matches PaymentPage / FinancesTab). */
-function paymentOrderLabel(order) {
+
+const HEBREW_ORDER_LABELS = {
+  'first payment': 'תשלום ראשון',
+  'intermediate payment': 'תשלום ביניים',
+  'final payment': 'תשלום אחרון',
+  'single payment': 'תשלום חד פעמי',
+  'one-time payment': 'תשלום חד פעמי',
+  'expense (no vat)': 'הוצאה ללא מע"מ',
+  'expense': 'הוצאה',
+  'legal services': 'שירותים משפטיים',
+  payment: 'תשלום',
+};
+
+function paymentOrderLabelEnglish(order) {
   if (order == null || order === '') return 'Payment';
   if (typeof order === 'string') {
     const lower = order.toLowerCase();
@@ -8,6 +21,7 @@ function paymentOrderLabel(order) {
       lower.includes('intermediate') ||
       lower.includes('final') ||
       lower.includes('single') ||
+      lower.includes('one-time') ||
       lower.includes('expense')
     ) {
       return order;
@@ -35,4 +49,10 @@ function paymentOrderLabel(order) {
   return 'Payment';
 }
 
-module.exports = { paymentOrderLabel };
+function paymentOrderLabel(order, language = 'en') {
+  const english = paymentOrderLabelEnglish(order);
+  if (!String(language || '').toLowerCase().startsWith('he')) return english;
+  return HEBREW_ORDER_LABELS[english.toLowerCase()] || english;
+}
+
+module.exports = { paymentOrderLabel, paymentOrderLabelEnglish };

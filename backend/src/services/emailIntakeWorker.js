@@ -9,6 +9,7 @@ const {
   emailLooksClearEnough,
   ensureEmailFollowUpQuestions,
   ensureEmailMeetingInterestAsk,
+  inboundLooksLikeMeetingDetail,
   selectCurrentEmailIntakeMessages,
   shapeClearEmailIntakeReply,
   replyLanguage,
@@ -25,6 +26,7 @@ const {
   fileEmailIntakeAttachmentsToLead,
 } = require('./emailIntakeAttachmentService');
 const { runIntakeCrmActions } = require('./whatsappIntakeCrmActions');
+const { clientAskedToBookMeeting, clientAskedForConsultation } = require('../lib/whatsappIntakeActions');
 const { createEmailIntakeLead, ensureSmallWithoutMeetingLead, ensurePartnerReferralLead } = require('./emailIntakeLeadService');
 const { resumeEmailAfterWhatsAppPause } = require('./emailWhatsAppContinueService');
 const {
@@ -405,20 +407,25 @@ async function processInboundJob(job) {
       }),
     });
   } else if (!skipIntakeShaping) {
-    output.reply = ensureEmailFollowUpQuestions(output.reply, {
-      inboundText,
-      categoryName,
-      categoryConfig,
-      categoryId,
-      missingInformation: output.intake.missingInformation,
-      language: replyLanguage(updated, inboundText),
-      clearEnough,
-      phase: questionState.phase,
-    });
-    output.reply = ensureEmailMeetingInterestAsk(
-      output.reply,
-      replyLanguage(updated, inboundText),
-    );
+    const alreadyBooking = clientAskedToBookMeeting(inboundText)
+      || clientAskedForConsultation(inboundText)
+      || inboundLooksLikeMeetingDetail(inboundText);
+    if (!alreadyBooking) {
+      output.reply = ensureEmailFollowUpQuestions(output.reply, {
+        inboundText,
+        categoryName,
+        categoryConfig,
+        categoryId,
+        missingInformation: output.intake.missingInformation,
+        language: replyLanguage(updated, inboundText),
+        clearEnough,
+        phase: questionState.phase,
+      });
+      output.reply = ensureEmailMeetingInterestAsk(
+        output.reply,
+        replyLanguage(updated, inboundText),
+      );
+    }
   }
   const modelReply = output.reply;
   if (emailOfficeDeclined) {
@@ -457,11 +464,10 @@ async function processInboundJob(job) {
         if (lead?.leadId && lead.skipped !== 'existing_case') {
           updated.intake_created_lead_id = lead.leadId;
         } else if (!lead?.leadId) {
-          throw new Error('Small without meeting lead was not created');
+          console.warn('Email intake Small without meeting lead was not created');
         }
       } catch (error) {
         console.warn('Email intake could not create the Small without meeting lead:', error.message || error);
-        throw error;
       }
     }
   } else {
@@ -487,10 +493,18 @@ async function processInboundJob(job) {
     if (crm.session?.intake_meeting_id) {
       updated.intake_meeting_id = crm.session.intake_meeting_id;
     }
-    if (crm.reply) {
+    const intakeActions = require('../lib/whatsappIntakeActions');
+    if (typeof crm.reply === 'string' && crm.reply.trim()) {
       output.reply = !clearEnough && questionState.phase === 'collecting'
         ? combineEmailIntakeAndMeeting(modelReply, crm.reply)
         : crm.reply;
+    } else if (typeof crm.reply === 'string' && !crm.meeting?.booked) {
+      output.reply = crm.slots?.length
+        ? intakeActions.meetingAvailabilityReply(replyLanguage(updated, inboundText), { offers: crm.slots })
+        : intakeActions.stripModelBookingConfirm(modelReply);
+      if (!String(output.reply || '').trim()) {
+        output.reply = intakeActions.meetingDateTimeQuestion(replyLanguage(updated, inboundText));
+      }
     }
     if (persistCrm && mode === 'autopilot' && updated.intake_created_lead_id) {
       try {
