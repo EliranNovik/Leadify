@@ -36,9 +36,9 @@ export function canonicalWhatsAppPhone(phone: string | null | undefined): string
 
   if (digits.startsWith('9720') && digits.length >= 13) {
     digits = `972${digits.slice(4)}`;
-  } else if (digits.startsWith('0')) {
+  } else if (digits.startsWith('0') && digits.length >= 9 && digits.length <= 11) {
     digits = `972${digits.slice(1)}`;
-  } else if (!digits.startsWith('972') && digits.length >= 9 && digits.length <= 10) {
+  } else if (!digits.startsWith('972') && digits.length === 9 && digits.startsWith('5')) {
     digits = `972${digits}`;
   }
 

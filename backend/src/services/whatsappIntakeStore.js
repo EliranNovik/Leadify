@@ -3,6 +3,8 @@ const { DEFAULT_CONFIG, DEFAULT_SYSTEM_PROMPT } = require('../lib/whatsappIntake
 const { canonicalWhatsAppPhone, collectWhatsAppPhoneVariants } = require('../lib/whatsappPhone');
 const { isTerminalLifecycle } = require('../lib/whatsappIntakeLifecycle');
 const { COMPANY_LINE_ID } = require('../lib/whatsappIntakeDefaults');
+const { extractParenthesizedSourceCode } = require('../lib/whatsappInboundSourceCode');
+const { formatIntakeSourceNotes } = require('../lib/whatsappIntakeSourceNotes');
 
 async function loadConfig() {
   const { data, error } = await supabase
@@ -34,11 +36,31 @@ async function saveConfig(patch, userId) {
     updated_at: new Date().toISOString(),
     updated_by: userId || null,
   };
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('whatsapp_intake_config')
     .upsert(next)
     .select('*')
     .single();
+  if (error && /outreach_template_ids|schema cache|column/i.test(error.message || '')) {
+    const { outreach_template_ids: _ignoredIds, ...withoutOutreachTemplateIds } = next;
+    ({ data, error } = await supabase
+      .from('whatsapp_intake_config')
+      .upsert(withoutOutreachTemplateIds)
+      .select('*')
+      .single());
+  }
+  if (error && /outreach_template_id|schema cache|column/i.test(error.message || '')) {
+    const {
+      outreach_template_id: _ignored,
+      outreach_template_ids: _ignoredIds,
+      ...withoutOutreachTemplate
+    } = next;
+    ({ data, error } = await supabase
+      .from('whatsapp_intake_config')
+      .upsert(withoutOutreachTemplate)
+      .select('*')
+      .single());
+  }
   if (error) throw error;
   return data;
 }
@@ -306,6 +328,88 @@ async function loadCategoryConfig() {
   return data || [];
 }
 
+async function loadSourceConfig() {
+  const { data, error } = await supabase.from('whatsapp_intake_source_config').select('*');
+  if (error) {
+    if (!/does not exist|schema cache/i.test(error.message || '')) {
+      console.warn('WhatsApp intake source config unavailable:', error.message);
+    }
+    return [];
+  }
+  return data || [];
+}
+
+async function loadActiveLeadSources() {
+  const { data, error } = await supabase
+    .from('misc_leadsource')
+    .select('id, name, code, active')
+    .eq('active', true)
+    .order('name');
+  if (error) throw error;
+  return (data || []).filter((row) => String(row.name || '').trim());
+}
+
+function inboundSourceText(messages) {
+  const inbound = [...(messages || [])].reverse().find((row) => String(row?.direction || '') === 'in');
+  if (!inbound) return '';
+  return [inbound.transcript, inbound.message, inbound.caption, inbound.text].filter(Boolean).join('\n');
+}
+
+async function resolveSourceIdFromLead(leadId) {
+  if (!leadId) return null;
+  const { data, error } = await supabase
+    .from('leads')
+    .select('source_id')
+    .eq('id', leadId)
+    .maybeSingle();
+  if (error || data?.source_id == null) return null;
+  const id = Number(data.source_id);
+  return Number.isFinite(id) && id > 0 ? id : null;
+}
+
+async function resolveSourceIdFromCode(messages) {
+  const code = extractParenthesizedSourceCode(inboundSourceText(messages));
+  if (code == null) return null;
+  const { data, error } = await supabase
+    .from('misc_leadsource')
+    .select('id')
+    .eq('code', code)
+    .maybeSingle();
+  if (error || data?.id == null) return null;
+  const id = Number(data.id);
+  return Number.isFinite(id) && id > 0 ? id : null;
+}
+
+async function resolveIntakeSourceNotes({ session, messages, leadId } = {}) {
+  const configs = await loadSourceConfig();
+  if (!configs.length) return null;
+  let sourceId = Number(session?.source_id);
+  if (!Number.isFinite(sourceId) || sourceId <= 0) {
+    sourceId = await resolveSourceIdFromLead(leadId || session?.intake_created_lead_id);
+  }
+  if (!Number.isFinite(sourceId) || sourceId <= 0) {
+    sourceId = await resolveSourceIdFromCode(messages);
+  }
+  if (!Number.isFinite(sourceId) || sourceId <= 0) return null;
+  const row = configs.find((item) => Number(item.source_id) === sourceId);
+  if (!row) return null;
+  let sourceName = null;
+  try {
+    const { data } = await supabase
+      .from('misc_leadsource')
+      .select('name')
+      .eq('id', sourceId)
+      .maybeSingle();
+    sourceName = data?.name || null;
+  } catch {
+    sourceName = null;
+  }
+  return formatIntakeSourceNotes({
+    ...row,
+    source_name: sourceName,
+  });
+}
+
 async function acquireSendLock(conversationId, owner, seconds = 20) {
   const now = new Date();
   const until = new Date(now.getTime() + seconds * 1000).toISOString();
@@ -355,6 +459,9 @@ module.exports = {
   loadConversationMessages,
   loadActiveCategories,
   loadCategoryConfig,
+  loadSourceConfig,
+  loadActiveLeadSources,
+  resolveIntakeSourceNotes,
   acquireSendLock,
   releaseSendLock,
   isTerminalLifecycle,

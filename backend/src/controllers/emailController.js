@@ -106,6 +106,16 @@ const emailController = {
       }
 
       const result = await graphMailboxSyncService.sendEmail(sendUserId, message);
+      const context = message.context || {};
+      if (context.clientId || context.contactEmail) {
+        const { stopIntakeForLead } = require('../services/whatsappIntakeEmployeeGuard');
+        stopIntakeForLead({
+          leadId: context.clientId || null,
+          email: context.contactEmail || null,
+        }).catch((error) => {
+          console.warn('Intake stop after employee email failed:', error.message || error);
+        });
+      }
       res.status(200).json({ success: true, data: result });
     } catch (error) {
       console.error('❌ Send email error:', error);

@@ -260,6 +260,12 @@ describe('whatsapp intake send and takeover guards', () => {
   it('keeps the intake introduction only on the first reply to a number', () => {
     const followUp = 'I am the virtual intake assistant for Decker, Pex, Levi.\n\nThank you for that detail.\n\nWhich *documents* do you already have?';
     assert.equal(conversationAlreadyIntroduced([{ direction: 'out', sender_name: 'Intake Assistant', message: 'Hello' }]), true);
+    assert.equal(conversationAlreadyIntroduced([{
+      direction: 'out',
+      sender_name: 'Intake Assistant',
+      message_type: 'template',
+      message: 'I am the firm’s virtual intake assistant. Please reply to this message.',
+    }]), false);
     assert.equal(
       formatIntakeWhatsAppReply(followUp, { alreadyIntroduced: true }),
       'Thank you for that detail.\n\nWhich *documents* do you already have?',

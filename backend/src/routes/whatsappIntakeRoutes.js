@@ -16,6 +16,7 @@ router.get('/runtime', requireStaff, controller.getRuntime);
 router.get('/test-conversation', requireStaff, controller.getTestConversation);
 router.get('/session', requireStaff, controller.getSession);
 router.post('/takeover', requireStaff, controller.takeover);
+router.post('/stop-for-lead', requireStaff, controller.stopForLead);
 router.post('/pause', requireStaff, controller.pause);
 router.post('/resume', requireStaff, controller.resume);
 router.post('/override-category', requireStaff, controller.overrideCategory);
@@ -25,6 +26,7 @@ router.post('/approve-suggestion', requireStaff, controller.approveSuggestion);
 router.get('/admin/config', requireSuperuser, controller.getAdminConfig);
 router.post('/admin/config', requireSuperuser, controller.saveAdminConfig);
 router.post('/admin/category-config', requireSuperuser, controller.saveCategoryConfig);
+router.post('/admin/source-config', requireSuperuser, controller.saveSourceConfig);
 router.post('/admin/playground', requireSuperuser, controller.playground);
 
 module.exports = router;

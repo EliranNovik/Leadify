@@ -147,6 +147,31 @@ export async function postWhatsAppIntakeAction(path: string, body: Record<string
   return intakeFetch(path, { method: 'POST', body: JSON.stringify(body) });
 }
 
+export async function stopIntakeAfterEmployeeInteraction(opts: {
+  leadId?: string | number | null;
+  phone?: string | null;
+  email?: string | null;
+}): Promise<void> {
+  const leadId = opts.leadId != null && String(opts.leadId).trim() !== ''
+    ? String(opts.leadId)
+    : '';
+  const phone = String(opts.phone || '').trim();
+  const email = String(opts.email || '').trim();
+  if (!leadId && !phone && !email) return;
+  try {
+    await intakeFetch('/api/whatsapp-intake/stop-for-lead', {
+      method: 'POST',
+      body: JSON.stringify({
+        leadId: leadId || null,
+        phone: phone || null,
+        email: email || null,
+      }),
+    });
+  } catch (error) {
+    console.warn('Intake stop after employee interaction failed:', error);
+  }
+}
+
 function factLines(facts: Array<{ text?: string } | string> | null | undefined): string[] {
   return (facts || [])
     .map((fact) => (typeof fact === 'string' ? fact : String(fact?.text || '')).trim())

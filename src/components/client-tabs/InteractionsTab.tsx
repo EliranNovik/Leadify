@@ -155,6 +155,7 @@ import {
 } from '../../lib/whatsappBusinessLine';
 import { useWhatsAppBusinessLines } from '../whatsapp/WhatsAppBusinessLineBadge';
 import { preserveWhatsAppLineBreaks } from '../../lib/whatsappOutgoingMessageStyle';
+import { stopIntakeAfterEmployeeInteraction } from '../../lib/whatsappIntakeApi';
 import { interactionsDevLog, interactionsDevWarn } from '../../lib/interactions/devLog';
 import {
   fileAttachmentsForUi,
@@ -1577,6 +1578,13 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
   
   // Determine if this is a legacy lead
   const isLegacyLead = client.lead_type === 'legacy' || client.id.toString().startsWith('legacy_');
+  const stopIntakeBecauseEmployeeInteracted = () => {
+    void stopIntakeAfterEmployeeInteraction({
+      leadId: isLegacyLead ? null : client.id,
+      phone: client.phone || client.mobile || null,
+      email: client.email || null,
+    });
+  };
   
   // Prefer a rich cached timeline (with emails). Incomplete session/manual-only snapshots cause a
   // late reorder when emails arrive ~1s later — hold spinner until the full server merge instead.
@@ -7718,6 +7726,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
           );
         }
 
+        stopIntakeBecauseEmployeeInteracted();
         void fetchInteractions({ bypassCache: true });
         void fetchEmailsForModal();
         if (onClientUpdate) {
@@ -9388,6 +9397,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
         setEmailImportTime(`${pad(next.getHours())}:${pad(next.getMinutes())}`);
       }
       toast.success('Email added on the date you chose.');
+      stopIntakeBecauseEmployeeInteracted();
       window.setTimeout(() => {
         document
           .querySelector(`[data-interaction-id="${CSS.escape(String(placedId))}"]`)
@@ -9554,6 +9564,7 @@ const InteractionsTab: React.FC<ClientTabProps> = ({
       // NOTE: Manual email interactions are saved to leads_leadinteractions (legacy) or manual_interactions (new)
       // They should NOT be saved to the emails table - only real synced emails from Outlook go there
       toast.success('Interaction saved!');
+      stopIntakeBecauseEmployeeInteracted();
 
       // Keep parent interactionsCache in sync so remounting the tab does not hydrate from stale cache
       // (sessionStorage already updates via persist effect; new-lead path often skips fetchInteractions).

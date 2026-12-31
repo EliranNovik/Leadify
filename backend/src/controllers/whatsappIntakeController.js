@@ -32,6 +32,7 @@ const {
 } = require('../lib/whatsappIntakeTestMode');
 const { DEFAULT_SYSTEM_PROMPT } = require('../lib/whatsappIntakeDefaults');
 const { enrichIntakeActivity } = require('../lib/whatsappIntakeActivity');
+const { collectTemplateIds, keepWebhookLeadState, mergeIntakeFacts } = require('../lib/whatsappWebhookLeadIntake');
 
 function publicRuntime(config) {
   const testPhones = authorizedTestPhones(config);
@@ -141,6 +142,8 @@ exports.getAdminConfig = async (req, res) => {
     const config = await store.loadConfig();
     const categories = await store.loadActiveCategories();
     const categoryConfig = await store.loadCategoryConfig();
+    const sources = await store.loadActiveLeadSources();
+    const sourceConfig = await store.loadSourceConfig();
     const { data: failedJobs } = await supabase
       .from('whatsapp_intake_jobs')
       .select('*')
@@ -167,6 +170,8 @@ exports.getAdminConfig = async (req, res) => {
       },
       categories,
       categoryConfig,
+      sources,
+      sourceConfig,
       failedJobs: activity.failedJobs,
       audit: activity.audit,
     });
@@ -183,10 +188,20 @@ exports.saveAdminConfig = async (req, res) => {
       'max_questions_per_message', 'debounce_ms', 'job_retry_limit', 'web_search_copilot',
       'web_search_autopilot', 'opt_out_phrases', 'completion_required_fields',
       'responsible_user_ids', 'test_mode_enabled', 'test_phone', 'test_mode',
+      'outreach_template_id',
+      'outreach_template_ids',
     ];
     const patch = {};
     for (const key of allowed) {
       if (req.body[key] !== undefined) patch[key] = req.body[key];
+    }
+    if (patch.outreach_template_ids !== undefined || patch.outreach_template_id !== undefined) {
+      const ids = collectTemplateIds(
+        patch.outreach_template_ids,
+        patch.outreach_template_id,
+      );
+      patch.outreach_template_ids = ids;
+      patch.outreach_template_id = ids[0] || null;
     }
     if (patch.test_phone !== undefined || req.body.test_phones !== undefined) {
       patch.test_phone = serializeTestPhones(req.body.test_phones ?? patch.test_phone);
@@ -340,6 +355,48 @@ exports.saveCategoryConfig = async (req, res) => {
   }
 };
 
+exports.saveSourceConfig = async (req, res) => {
+  try {
+    const sourceId = Number(req.body.source_id);
+    if (!Number.isFinite(sourceId) || sourceId <= 0) {
+      return res.status(400).json({ success: false, error: 'source_id is required' });
+    }
+    const sources = await store.loadActiveLeadSources();
+    if (!sources.some((row) => Number(row.id) === sourceId)) {
+      return res.status(400).json({ success: false, error: 'Unknown source' });
+    }
+    const { data: existing } = await supabase
+      .from('whatsapp_intake_source_config')
+      .select('*')
+      .eq('source_id', sourceId)
+      .maybeSingle();
+    const row = {
+      source_id: sourceId,
+      remarks: req.body.remarks !== undefined ? (req.body.remarks || null) : (existing?.remarks || null),
+      differences: req.body.differences !== undefined ? (req.body.differences || null) : (existing?.differences || null),
+      updated_at: new Date().toISOString(),
+      updated_by: req.adminUserRow?.id || null,
+    };
+    const { data, error } = await supabase
+      .from('whatsapp_intake_source_config')
+      .upsert(row)
+      .select('*')
+      .single();
+    if (error) {
+      if (/does not exist|schema cache/i.test(error.message || '')) {
+        return res.status(400).json({
+          success: false,
+          error: 'Run sql/2026-12-31_whatsapp_intake_source_config.sql, then save the source notes again.',
+        });
+      }
+      throw error;
+    }
+    res.json({ success: true, sourceConfig: data });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+};
+
 async function mutateSession(req, res, mutator) {
   try {
     const config = await store.loadConfig();
@@ -357,6 +414,22 @@ exports.takeover = (req, res) => mutateSession(req, res, async (bundle) => {
   await store.cancelOpenJobs(bundle.conversation.id, 'human_takeover');
   return store.updateSession(bundle.session.id, { lifecycle: 'human_owned' });
 });
+
+exports.stopForLead = async (req, res) => {
+  try {
+    const leadId = req.body?.leadId || req.body?.clientId || null;
+    const phone = req.body?.phone || req.body?.phoneNumber || null;
+    const email = req.body?.email || null;
+    if (!leadId && !phone && !email) {
+      return res.status(400).json({ success: false, error: 'leadId, phone, or email is required' });
+    }
+    const { stopIntakeForLead } = require('../services/whatsappIntakeEmployeeGuard');
+    await stopIntakeForLead({ leadId, phone, email });
+    res.json({ success: true, stopped: true });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+};
 
 exports.pause = (req, res) => mutateSession(req, res, async (bundle) => {
   await store.invalidatePendingSuggestions(bundle.session.id, 'paused');
@@ -586,8 +659,8 @@ exports.playground = async (req, res) => {
       });
     }
 
-    const output = validated.value;
-    const categoryId = session.category_override_id || output.classification.categoryId;
+    const output = keepWebhookLeadState(session, validated.value);
+    const categoryId = session.category_override_id || output.classification.categoryId || session.category_id;
     const nextSession = {
       ...session,
       lifecycle: output.intakeStatus,
@@ -595,7 +668,10 @@ exports.playground = async (req, res) => {
       category_id: categoryId,
       confidence: output.classification.confidence,
       inquiry_summary: output.intake.summary || session.inquiry_summary,
-      confirmed_facts: output.intake.confirmedFacts,
+      confirmed_facts: mergeIntakeFacts(
+        session.confirmed_facts,
+        output.intake.confirmedFacts,
+      ),
       missing_information: output.intake.missingInformation,
       language: require('../lib/intakeReplyLanguage').resolveIntakeLanguage({
         messages,

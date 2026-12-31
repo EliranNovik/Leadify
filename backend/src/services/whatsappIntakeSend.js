@@ -10,6 +10,8 @@ const { selectCurrentIntakeMessages } = require('../lib/whatsappIntakeHistory');
 const { TYPING_GRAPH_VERSION, typingIndicatorPayload } = require('../lib/whatsappIntakeTyping');
 const { resolveIntakeCrmLink } = require('../lib/whatsappIntakeCrmLink');
 const { isAuthorizedTestPhone } = require('../lib/whatsappIntakeTestMode');
+const { intakeOwnsLinkedLead } = require('../lib/whatsappIntakeEligibility');
+const { webhookSessionOwnsCase } = require('../lib/whatsappWebhookLeadIntake');
 
 const WHATSAPP_API_URL = 'https://graph.facebook.com/v19.0';
 const WHATSAPP_TYPING_API_URL = `https://graph.facebook.com/${TYPING_GRAPH_VERSION}`;
@@ -35,10 +37,20 @@ async function companyLineWindowOpen(phone) {
   return Array.isArray(data) && data.length > 0;
 }
 
-async function authorizeAutomatedSend({ config, conversation, session, phone, generation, reply, sendKind, requireOpenWindow = true }) {
+async function authorizeAutomatedSend({
+  config,
+  conversation,
+  session,
+  phone,
+  generation,
+  reply,
+  sendKind,
+  requireOpenWindow = true,
+  allowSendInCopilot = false,
+}) {
   const mode = automationModeForPhone(phone, config);
   if (mode === 'disabled') return { ok: false, error: 'Worker disabled' };
-  if (sendKind === 'autopilot' && mode !== 'autopilot') {
+  if (sendKind === 'autopilot' && mode !== 'autopilot' && !(allowSendInCopilot && mode === 'copilot')) {
     return { ok: false, error: 'Autopilot is not enabled for this conversation' };
   }
   if (!session || !canSendAutomatedReply(session.lifecycle)) {
@@ -46,9 +58,8 @@ async function authorizeAutomatedSend({ config, conversation, session, phone, ge
   }
   if (!isAuthorizedTestPhone(phone, config)) {
     const crmLink = await resolveIntakeCrmLink(phone);
-    const ownsLead = session?.intake_created_lead_id
-      && crmLink.leadId
-      && String(session.intake_created_lead_id) === String(crmLink.leadId);
+    const ownsLead = intakeOwnsLinkedLead(session, crmLink.leadId)
+      || webhookSessionOwnsCase(session, crmLink);
     if (crmLink.linked && !ownsLead) {
       return { ok: false, error: 'Existing CRM case' };
     }
@@ -93,7 +104,18 @@ async function showIntakeTyping(messageId) {
   }
 }
 
-async function sendIntakeText({ conversation, session, suggestion, phone, reply, sendKind, config, preserveReply = false }) {
+async function sendIntakeText({
+  conversation,
+  session,
+  suggestion,
+  phone,
+  reply,
+  sendKind,
+  config,
+  preserveReply = false,
+  requireOpenWindow = true,
+  allowSendInCopilot = false,
+}) {
   const priorMessages = await store.loadConversationMessages(phone);
   const currentMessages = selectCurrentIntakeMessages(priorMessages, session);
   const questionState = intakeQuestionState(currentMessages, session);
@@ -123,6 +145,8 @@ async function sendIntakeText({ conversation, session, suggestion, phone, reply,
       generation: session.generation,
       reply,
       sendKind,
+      requireOpenWindow,
+      allowSendInCopilot,
     });
     if (!authz.ok) return authz;
 
@@ -235,6 +259,23 @@ async function loadActiveTemplates(templateIds) {
   return (data || []).filter((row) => row.active !== false && row.name);
 }
 
+async function loadTemplateFamily(templateIds) {
+  const loaded = await loadActiveTemplates(templateIds);
+  const names = [...new Set(loaded.map((row) => String(row.name || '').trim()).filter(Boolean))];
+  if (!names.length) return loaded;
+  const { data, error } = await supabase
+    .from('whatsapp_templates_v2')
+    .select('id, name, language, content, params, active')
+    .in('name', names);
+  if (error) return loaded;
+  const byId = new Map();
+  for (const row of [...loaded, ...(data || [])]) {
+    if (!row || row.active === false || !row.name) continue;
+    byId.set(Number(row.id), row);
+  }
+  return [...byId.values()];
+}
+
 function templateBodyParameters(template, session) {
   const count = Number(template?.params) || 0;
   if (count <= 0) return [];
@@ -245,7 +286,17 @@ function templateBodyParameters(template, session) {
   }));
 }
 
-async function sendIntakeTemplate({ conversation, session, suggestion, phone, templateId, sendKind, config }) {
+async function sendIntakeTemplate({
+  conversation,
+  session,
+  suggestion,
+  phone,
+  templateId,
+  sendKind,
+  config,
+  allowSendInCopilot = false,
+  markPartnerReferral = true,
+}) {
   const loaded = await loadActiveTemplate(templateId);
   if (loaded.error) return { ok: false, error: loaded.error };
   const template = loaded.template;
@@ -267,6 +318,7 @@ async function sendIntakeTemplate({ conversation, session, suggestion, phone, te
       reply: preview,
       sendKind,
       requireOpenWindow: false,
+      allowSendInCopilot,
     });
     if (!authz.ok) return authz;
 
@@ -350,14 +402,17 @@ async function sendIntakeTemplate({ conversation, session, suggestion, phone, te
         message_type: 'template',
         business_phone_number_id: phoneNumberId,
       });
-      await store.updateSession(session.id, {
+      const sessionPatch = {
         ai_reply_count: Number(session.ai_reply_count || 0) + 1,
-        partner_referral_sent_at: new Date().toISOString(),
-        partner_referral_template_id: template.id,
-        lifecycle: 'ready_for_review',
-        requires_human: true,
-        handover_reason: 'partner_referral',
-      });
+      };
+      if (markPartnerReferral) {
+        sessionPatch.partner_referral_sent_at = new Date().toISOString();
+        sessionPatch.partner_referral_template_id = template.id;
+        sessionPatch.lifecycle = 'ready_for_review';
+        sessionPatch.requires_human = true;
+        sessionPatch.handover_reason = 'partner_referral';
+      }
+      await store.updateSession(session.id, sessionPatch);
     }
 
     return { ok: deliveryState === 'sent', deliveryState, whatsappMessageId, error: errorText, preview };
@@ -375,4 +430,5 @@ module.exports = {
   showIntakeTyping,
   loadActiveTemplate,
   loadActiveTemplates,
+  loadTemplateFamily,
 };

@@ -192,6 +192,16 @@ async function processInboundJob(job) {
     await store.finishJob(job.id, 'succeeded');
     return;
   }
+
+  const employeeLeadId = session.intake_created_lead_id || conversation.lead_id || null;
+  if (employeeLeadId) {
+    const { stopIntakeIfEmployeeInteracted } = require('./whatsappIntakeEmployeeGuard');
+    const takeover = await stopIntakeIfEmployeeInteracted({ leadId: employeeLeadId });
+    if (takeover.stopped) {
+      await store.finishJob(job.id, 'succeeded');
+      return;
+    }
+  }
   if (['closed', 'opted_out', 'ineligible'].includes(session.lifecycle) && !isAuthorizedTestEmail(senderEmail, config)) {
     await store.finishJob(job.id, 'succeeded');
     return;

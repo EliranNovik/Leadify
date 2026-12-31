@@ -38,6 +38,10 @@ function messageText(row) {
   return intakeMessageText(row) || String(row?.message || row?.text || row?.caption || '');
 }
 
+function isWhatsAppTemplateMessage(row) {
+  return String(row?.message_type || '').toLowerCase() === 'template';
+}
+
 function isIntakeAssistantOutbound(row) {
   if (String(row?.direction || '') !== 'out') return false;
   const sender = String(row?.sender_name || row?.sender || '').trim().toLowerCase();
@@ -50,6 +54,7 @@ function conversationAlreadyIntroduced(messages, session) {
   if (session?.email_intake_conversation_id) return true;
   return (messages || []).some((row) => {
     if (String(row?.direction || '') !== 'out') return false;
+    if (isWhatsAppTemplateMessage(row)) return false;
     const sender = String(row.sender_name || row.sender || '').trim().toLowerCase();
     if (sender === 'intake assistant') return true;
     return INTRO_RE.test(messageText(row));
@@ -59,6 +64,7 @@ function conversationAlreadyIntroduced(messages, session) {
 function conversationAlreadyMentionedLegalReview(messages) {
   return (messages || []).some((row) => {
     if (String(row?.direction || '') !== 'out') return false;
+    if (isWhatsAppTemplateMessage(row)) return false;
     return LEGAL_REVIEW_RE.test(messageText(row));
   });
 }
@@ -66,6 +72,7 @@ function conversationAlreadyMentionedLegalReview(messages) {
 function conversationAlreadyMentionedMeetingCost(messages) {
   return (messages || []).some((row) => {
     if (String(row?.direction || '') !== 'out') return false;
+    if (isWhatsAppTemplateMessage(row)) return false;
     return looksLikeMeetingCostMention(messageText(row));
   });
 }
@@ -74,6 +81,7 @@ function countIntakeQuestionsAsked(messages) {
   let count = 0;
   for (const row of messages || []) {
     if (!isIntakeAssistantOutbound(row)) continue;
+    if (isWhatsAppTemplateMessage(row)) continue;
     count += (messageText(row).match(/[?؟]/g) || []).length;
   }
   return count;
@@ -325,6 +333,7 @@ function formatIntakeWhatsAppReply(text, {
 
 module.exports = {
   MAX_INTAKE_QUESTIONS,
+  isWhatsAppTemplateMessage,
   conversationAlreadyIntroduced,
   conversationAlreadyMentionedLegalReview,
   conversationAlreadyMentionedMeetingCost,

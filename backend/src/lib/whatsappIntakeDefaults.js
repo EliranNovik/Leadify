@@ -124,6 +124,8 @@ const DEFAULT_CONFIG = {
   test_mode_enabled: false,
   test_phone: null,
   test_mode: 'copilot',
+  outreach_template_id: null,
+  outreach_template_ids: [],
 };
 
 const WHATSAPP_REPLY_FORMAT_RULES = `WhatsApp presentation

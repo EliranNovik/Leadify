@@ -34,12 +34,20 @@ function detectIntakeLanguage(text) {
   return detectTextLanguage(text) || '';
 }
 
+const BARE_GREETING_RE = /^(hello|hi|hey|good (morning|afternoon|evening)|shalom|thanks?|thank you|ok|okay|שלום|היי|הי|תודה|אוקיי)[\s,!.]*$/i;
+
+function isBareGreeting(text) {
+  return BARE_GREETING_RE.test(String(text || '').trim());
+}
+
 function latestInboundLanguage(messages) {
   for (let index = (messages || []).length - 1; index >= 0; index -= 1) {
     const row = messages[index];
     if (String(row?.direction || '') !== 'in') continue;
+    const text = row?.transcript || row?.mediaAnalysis || row?.caption || row?.message || row?.text;
+    if (isBareGreeting(text)) return '';
     const detected = normalizeIntakeLanguage(row?.detectedLanguage)
-      || detectIntakeLanguage(row?.transcript || row?.mediaAnalysis || row?.caption || row?.message || row?.text);
+      || detectIntakeLanguage(text);
     if (detected) return detected;
     break;
   }
@@ -52,7 +60,8 @@ function resolveIntakeLanguage({
   modelLanguage,
   inboundText,
 } = {}) {
-  const inbound = latestInboundLanguage(messages) || detectIntakeLanguage(inboundText);
+  const inbound = latestInboundLanguage(messages)
+    || (isBareGreeting(inboundText) ? '' : detectIntakeLanguage(inboundText));
   if (inbound) return inbound;
   return normalizeIntakeLanguage(modelLanguage)
     || normalizeIntakeLanguage(sessionLanguage)
@@ -72,6 +81,7 @@ function replyMatchesLanguage(reply, language) {
 module.exports = {
   normalizeIntakeLanguage,
   detectIntakeLanguage,
+  isBareGreeting,
   latestInboundLanguage,
   resolveIntakeLanguage,
   replyMatchesLanguage,

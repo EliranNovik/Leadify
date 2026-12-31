@@ -1,4 +1,6 @@
 const supabase = require('../config/supabase');
+const { startWhatsAppIntakeForWebhookLead } = require('../services/whatsappWebhookLeadIntakeService');
+const { requestTickSoon } = require('../services/whatsappIntakeScheduler');
 
 // Helper function to check if webhook is enabled
 async function isWebhookEnabled() {
@@ -569,6 +571,15 @@ async function fetchLeadDetailsFromGraph(leadgenId, pageId) {
   return leadDetails;
 }
 
+async function startWebhookWhatsAppIntake(leadId) {
+  try {
+    const started = await startWhatsAppIntakeForWebhookLead(leadId);
+    if (started?.started) requestTickSoon(200);
+  } catch (error) {
+    console.warn('WhatsApp intake outreach did not start for webhook lead:', error.message || error);
+  }
+}
+
 const webhookController = {
   /**
    * Catch form data and create a new lead
@@ -673,7 +684,7 @@ const webhookController = {
       const formData = {
         name: bodyData?.name,
         email: bodyData?.email,
-        phone: bodyData?.phone,
+        phone: bodyData?.phone || bodyData?.phone_number || bodyData?.mobile || bodyData?.tel,
         topic: bodyData?.topic,
         facts: factsValue,
         source: bodyData?.source || 'webhook',
@@ -1069,6 +1080,8 @@ const webhookController = {
         'inbound_request_body',
       );
 
+      await startWebhookWhatsAppIntake(createdLead.id);
+
       res.status(201).json({ 
         success: true, 
         data: {
@@ -1232,7 +1245,8 @@ const webhookController = {
         getField('message') ||
         null;
 
-      const phone = getField('phone_number') || getField('phone') || null;
+      const phone = getField('phone_number') || getField('phone') || getField('mobile') || null;
+      const facebookLanguage = getField('language') || getField('preferred_language') || 'EN';
       
       // Try multiple variations of source_code field name (Facebook may send it with spaces, underscores, etc.)
       const sourceCodeRaw = 
@@ -1304,7 +1318,7 @@ const webhookController = {
         p_lead_email: email.toLowerCase(),
         p_lead_phone: phone || null,
         p_lead_topic: about || null,
-        p_lead_language: 'EN',
+        p_lead_language: facebookLanguage,
         p_lead_source: 'Facebook',
         p_created_by: 'facebook@webhook',
         p_source_code: source_code,
@@ -1331,6 +1345,8 @@ const webhookController = {
         source_id: createdLead.source_id,
         source_name: createdLead.source_name
       });
+
+      await startWebhookWhatsAppIntake(createdLead.id);
     } catch (error) {
       console.error('❌ Facebook webhook processing error:', error);
       // Already acknowledged, just log and exit

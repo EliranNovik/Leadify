@@ -7,6 +7,18 @@ const {
 const { officeDeclineReply, resolveOfficeDeclineReply } = require('./whatsappIntakePartnerReferral');
 
 describe('intake reply language', () => {
+  it('keeps the lead language when the first WhatsApp reply is only a greeting', () => {
+    assert.equal(resolveIntakeLanguage({
+      messages: [{ direction: 'in', message: 'Hi' }],
+      sessionLanguage: 'he',
+      inboundText: 'Hi',
+    }), 'he');
+    assert.equal(resolveIntakeLanguage({
+      messages: [{ direction: 'in', message: 'thanks' }],
+      sessionLanguage: 'he',
+    }), 'he');
+  });
+
   it('keeps Arabic when the latest client message is Arabic', () => {
     assert.equal(resolveIntakeLanguage({
       messages: [{ direction: 'in', message: 'مرحبا، شكراً على ردكم.' }],

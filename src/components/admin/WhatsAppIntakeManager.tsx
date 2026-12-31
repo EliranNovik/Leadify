@@ -1,15 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
-import { Activity, BookOpen, FlaskConical, LayoutDashboard, Save, Tags } from 'lucide-react';
+import { Activity, BookOpen, FlaskConical, LayoutDashboard, Radio, Save, Tags } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { buildApiUrl } from '../../lib/api';
-import { fetchWhatsAppTemplates, filterTemplates, type WhatsAppTemplate } from '../../lib/whatsappTemplates';
+import { fetchWhatsAppTemplates, filterActiveTemplates, filterTemplates, type WhatsAppTemplate } from '../../lib/whatsappTemplates';
 import WhatsAppIntakePlayground from './WhatsAppIntakePlayground';
 import EmailIntakePlayground from './EmailIntakePlayground';
 import WhatsAppIntakeActivity from './WhatsAppIntakeActivity';
+import TemplateOptionCard from '../whatsapp/TemplateOptionCard';
 
 type Config = Record<string, any>;
-type IntakeTab = 'overview' | 'instructions' | 'categories' | 'testing' | 'activity';
+type IntakeTab = 'overview' | 'instructions' | 'categories' | 'sources' | 'testing' | 'activity';
+type SourceDraft = { remarks: string; differences: string };
 type IntakeChannel = 'whatsapp' | 'email';
 
 const INSTRUCTION_FIELDS: Array<{ key: string; label: string; hint: string }> = [
@@ -44,6 +46,92 @@ async function adminFetch(path: string, init?: RequestInit) {
 
 function categoryParentName(category: any): string {
   return String(category?.misc_maincategory?.name || 'Other').trim() || 'Other';
+}
+
+function flattenTemplateText(value: string | null | undefined): string {
+  return String(value || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function templateLanguageCode(lang?: string | null): string {
+  const value = String(lang || 'en').toLowerCase();
+  if (value === 'en_us' || value === 'en-us') return 'en';
+  return value.split(/[-_]/)[0] || 'en';
+}
+
+function templateLanguageLabel(lang?: string | null): string {
+  const labels: Record<string, string> = {
+    en: 'English',
+    he: 'Hebrew',
+    fr: 'French',
+    ar: 'Arabic',
+    ru: 'Russian',
+    de: 'German',
+    es: 'Spanish',
+    it: 'Italian',
+    pt: 'Portuguese',
+  };
+  const code = templateLanguageCode(lang);
+  return labels[code] || String(lang || 'EN').toUpperCase();
+}
+
+function outreachTemplateFamilyKey(row: WhatsAppTemplate): string {
+  return String(row.name360 || row.title || '').trim().toLowerCase();
+}
+
+function outreachTemplateFamilyIds(all: WhatsAppTemplate[], selected: WhatsAppTemplate): number[] {
+  const key = outreachTemplateFamilyKey(selected);
+  const family = key
+    ? all.filter((row) => outreachTemplateFamilyKey(row) === key)
+    : [selected];
+  return [...new Set(family.map((row) => Number(row.id)).filter((id) => Number.isFinite(id) && id > 0))];
+}
+
+function selectedOutreachTemplateIds(config: Config): number[] {
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  const push = (value: unknown) => {
+    const id = Number(value);
+    if (!Number.isFinite(id) || id <= 0 || seen.has(id)) return;
+    seen.add(id);
+    ids.push(id);
+  };
+  for (const value of Array.isArray(config?.outreach_template_ids) ? config.outreach_template_ids : []) {
+    push(value);
+  }
+  push(config?.outreach_template_id);
+  return ids;
+}
+
+function applyOutreachTemplates(config: Config, ids: number[]): Config {
+  return {
+    ...config,
+    outreach_template_ids: ids,
+    outreach_template_id: ids[0] || null,
+  };
+}
+
+function groupOutreachTemplateFamilies(rows: WhatsAppTemplate[]): WhatsAppTemplate[][] {
+  const map = new Map<string, WhatsAppTemplate[]>();
+  for (const row of rows) {
+    const key = outreachTemplateFamilyKey(row) || `id:${row.id}`;
+    const list = map.get(key) || [];
+    list.push(row);
+    map.set(key, list);
+  }
+  return [...map.values()];
+}
+
+function sortOutreachTemplates(rows: WhatsAppTemplate[]): WhatsAppTemplate[] {
+  const rank = (row: WhatsAppTemplate) => {
+    const code = templateLanguageCode(row.language);
+    if (code === 'he') return 0;
+    if (code === 'en') return 1;
+    return 2;
+  };
+  return [...rows].sort((a, b) => rank(a) - rank(b) || Number(a.id) - Number(b.id));
 }
 
 function categoryTemplateIds(row: any): number[] {
@@ -108,6 +196,12 @@ const WhatsAppIntakeManager: React.FC = () => {
   const [testEmailDraft, setTestEmailDraft] = useState('');
   const [categories, setCategories] = useState<any[]>([]);
   const [categoryConfig, setCategoryConfig] = useState<any[]>([]);
+  const [sources, setSources] = useState<any[]>([]);
+  const [sourceConfig, setSourceConfig] = useState<any[]>([]);
+  const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null);
+  const [sourceDrafts, setSourceDrafts] = useState<Record<number, SourceDraft>>({});
+  const [sourceSearch, setSourceSearch] = useState('');
+  const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
   const [failedJobs, setFailedJobs] = useState<any[]>([]);
   const [audit, setAudit] = useState<any[]>([]);
   const [saving, setSaving] = useState(false);
@@ -122,6 +216,9 @@ const WhatsAppIntakeManager: React.FC = () => {
   const [emailTemplates, setEmailTemplates] = useState<EmailReferralTemplate[]>([]);
   const [templateSearch, setTemplateSearch] = useState('');
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [outreachTemplateSearch, setOutreachTemplateSearch] = useState('');
+  const [outreachTemplateMenuOpen, setOutreachTemplateMenuOpen] = useState(false);
+  const [outreachTemplateLanguage, setOutreachTemplateLanguage] = useState('');
   const [emailTemplateSearch, setEmailTemplateSearch] = useState('');
   const [emailTemplateMenuOpen, setEmailTemplateMenuOpen] = useState(false);
   const [serviceSearch, setServiceSearch] = useState('');
@@ -132,6 +229,19 @@ const WhatsAppIntakeManager: React.FC = () => {
     setConfig(json.config);
     setCategories(json.categories || []);
     setCategoryConfig(json.categoryConfig || []);
+    setSources(json.sources || []);
+    setSourceConfig(json.sourceConfig || []);
+    const nextSourceDrafts: Record<number, SourceDraft> = {};
+    for (const row of json.sourceConfig || []) {
+      nextSourceDrafts[Number(row.source_id)] = {
+        remarks: String(row.remarks || ''),
+        differences: String(row.differences || ''),
+      };
+    }
+    setSourceDrafts(nextSourceDrafts);
+    if (!selectedSourceId && (json.sources || []).length) {
+      setSelectedSourceId(Number(json.sources[0].id));
+    }
     setFailedJobs(json.failedJobs || []);
     setAudit(json.audit || []);
     const drafts: Record<number, string> = {};
@@ -210,6 +320,23 @@ const WhatsAppIntakeManager: React.FC = () => {
     setSelectedCategoryId(Number(filteredCategories[0].id));
   }, [filteredCategories, selectedCategoryId]);
 
+  useEffect(() => {
+    if (!sources.length) return;
+    if (sources.some((source) => Number(source.id) === Number(selectedSourceId))) return;
+    setSelectedSourceId(Number(sources[0].id));
+  }, [sources, selectedSourceId]);
+
+  useEffect(() => {
+    if (!config || !templates.length) return;
+    const ids = selectedOutreachTemplateIds(config);
+    if (!ids.length) return;
+    const seed = templates.find((row) => ids.includes(Number(row.id)));
+    if (!seed) return;
+    const familyIds = outreachTemplateFamilyIds(templates, seed);
+    if (!familyIds.some((id) => !ids.includes(id))) return;
+    setConfig((current) => (current ? applyOutreachTemplates(current, familyIds) : current));
+  }, [templates, config?.outreach_template_id, config?.outreach_template_ids]);
+
   const selectedCategory = filteredCategories.find((category) => Number(category.id) === Number(selectedCategoryId))
     || categories.find((category) => Number(category.id) === Number(selectedCategoryId))
     || null;
@@ -238,8 +365,50 @@ const WhatsAppIntakeManager: React.FC = () => {
   const selectedServiceLabel = selectedCategory
     ? `${categoryParentName(selectedCategory)} · ${selectedCategory.name}`
     : '';
+  const selectedSource = sources.find((source) => Number(source.id) === Number(selectedSourceId)) || null;
+  const selectedSourceDraft: SourceDraft = selectedSourceId
+    ? (sourceDrafts[Number(selectedSourceId)] || { remarks: '', differences: '' })
+    : { remarks: '', differences: '' };
+  const selectedSourceLabel = selectedSource
+    ? `${selectedSource.name}${selectedSource.code != null ? ` · ${selectedSource.code}` : ''}`
+    : '';
+  const sourceMenuQuery = sourceSearch.trim().toLowerCase();
+  const sourceOptions = sources.filter((source) => {
+    if (!sourceMenuQuery) return true;
+    const name = String(source?.name || '');
+    const code = source?.code != null ? String(source.code) : '';
+    return `${name} ${code}`.toLowerCase().includes(sourceMenuQuery);
+  });
 
   if (!config) return <div className="p-6">Loading WhatsApp Intake settings…</div>;
+
+  const selectedOutreachIds = selectedOutreachTemplateIds(config);
+  const selectedOutreachTemplates = sortOutreachTemplates(
+    selectedOutreachIds
+      .map((id) => templates.find((row) => Number(row.id) === id))
+      .filter(Boolean) as WhatsAppTemplate[],
+  );
+  const activeOutreachTemplates = filterActiveTemplates(templates);
+  const outreachTemplateLanguages = Array.from(
+    new Set(activeOutreachTemplates.map((row) => templateLanguageCode(row.language))),
+  ).sort();
+  const outreachTemplateNeedle = outreachTemplateSearch.trim().toLowerCase();
+  const outreachTemplateOptions = groupOutreachTemplateFamilies(
+    activeOutreachTemplates.filter((row) => {
+      if (outreachTemplateLanguage && templateLanguageCode(row.language) !== outreachTemplateLanguage) {
+        return false;
+      }
+      if (!outreachTemplateNeedle) return true;
+      const haystack = [
+        row.title,
+        row.name360,
+        flattenTemplateText(row.content),
+        row.language,
+        templateLanguageLabel(row.language),
+      ].join(' ').toLowerCase();
+      return haystack.includes(outreachTemplateNeedle);
+    }),
+  );
 
   const setTestPhones = (phones: string[]) => {
     setConfig({ ...config, test_phones: phones, test_phone: phones.join('\n') });
@@ -342,6 +511,38 @@ const WhatsAppIntakeManager: React.FC = () => {
     }
   };
 
+  const saveSource = async (
+    sourceId: number,
+    patch: { remarks?: string; differences?: string },
+  ) => {
+    try {
+      const current = sourceConfig.find((row) => Number(row.source_id) === Number(sourceId));
+      const draft = sourceDrafts[sourceId];
+      const json = await adminFetch('/api/whatsapp-intake/admin/source-config', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_id: sourceId,
+          remarks: patch.remarks !== undefined ? patch.remarks : (draft?.remarks ?? current?.remarks ?? ''),
+          differences: patch.differences !== undefined ? patch.differences : (draft?.differences ?? current?.differences ?? ''),
+        }),
+      });
+      toast.success('Source intake notes saved');
+      setSourceConfig((prev) => {
+        const next = prev.filter((row) => Number(row.source_id) !== Number(sourceId));
+        return [...next, json.sourceConfig];
+      });
+      setSourceDrafts((prev) => ({
+        ...prev,
+        [sourceId]: {
+          remarks: String(json.sourceConfig?.remarks || ''),
+          differences: String(json.sourceConfig?.differences || ''),
+        },
+      }));
+    } catch (error) {
+      toast.error((error as Error).message);
+    }
+  };
+
   const instruction = INSTRUCTION_FIELDS.find((field) => field.key === instructionKey) || INSTRUCTION_FIELDS[0];
   const modelOptions = MODEL_OPTIONS.some((option) => option.value === config.model)
     ? MODEL_OPTIONS
@@ -351,6 +552,7 @@ const WhatsAppIntakeManager: React.FC = () => {
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'instructions', label: 'Instructions', icon: BookOpen },
     { id: 'categories', label: 'Categories', icon: Tags },
+    { id: 'sources', label: 'Sources', icon: Radio },
     { id: 'testing', label: 'Testing', icon: FlaskConical },
     { id: 'activity', label: 'Activity', icon: Activity },
   ];
@@ -582,6 +784,160 @@ const WhatsAppIntakeManager: React.FC = () => {
                   ))}
                 </select>
               </label>
+              <div className="space-y-2">
+                <span className="label-text">Webhook first-contact template</span>
+                <p className="text-xs text-gray-500">
+                  Pick either language and both Hebrew and English are saved. Hebrew leads get the Hebrew template; all other leads get English. After they reply, intake continues with the same WhatsApp rules (including Small without meeting).
+                </p>
+                {!outreachTemplateMenuOpen && selectedOutreachTemplates.length > 0 && (
+                  <div className="rounded-2xl bg-gray-200 p-2 space-y-2">
+                    {selectedOutreachTemplates.map((row) => (
+                      <TemplateOptionCard
+                        key={row.id}
+                        template={row}
+                        isSelected
+                        onClick={() => {
+                          setOutreachTemplateSearch('');
+                          setOutreachTemplateMenuOpen(true);
+                        }}
+                      />
+                    ))}
+                    <div className="flex gap-2 px-1 pb-1">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => {
+                          setOutreachTemplateSearch('');
+                          setOutreachTemplateMenuOpen(true);
+                        }}
+                      >
+                        Change
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => setConfig(applyOutreachTemplates(config, []))}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {!outreachTemplateMenuOpen && selectedOutreachTemplates.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-outline w-full justify-start font-normal"
+                    onClick={() => {
+                      setOutreachTemplateSearch('');
+                      setOutreachTemplateMenuOpen(true);
+                    }}
+                  >
+                    Choose a first-contact template
+                  </button>
+                )}
+                {outreachTemplateMenuOpen && (
+                  <div className="rounded-2xl bg-gray-200 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-gray-800">Templates</span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => {
+                          setOutreachTemplateMenuOpen(false);
+                          setOutreachTemplateSearch('');
+                        }}
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        className="input input-sm w-full rounded-xl border-0 bg-white text-sm"
+                        placeholder="Search title or message text"
+                        value={outreachTemplateSearch}
+                        autoFocus
+                        onChange={(e) => setOutreachTemplateSearch(e.target.value)}
+                      />
+                      <select
+                        className="select select-sm rounded-xl border-0 bg-white min-w-[8.5rem]"
+                        value={outreachTemplateLanguage}
+                        onChange={(e) => setOutreachTemplateLanguage(e.target.value)}
+                      >
+                        <option value="">All languages</option>
+                        {outreachTemplateLanguages.map((lang) => (
+                          <option key={lang} value={lang}>
+                            {templateLanguageLabel(lang)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="max-h-80 overflow-y-auto space-y-2 pr-1">
+                      <button
+                        type="button"
+                        className="w-full rounded-2xl bg-white px-3 py-2.5 text-left text-sm text-gray-500 hover:shadow-sm"
+                        onClick={() => {
+                          setConfig(applyOutreachTemplates(config, []));
+                          setOutreachTemplateMenuOpen(false);
+                          setOutreachTemplateSearch('');
+                        }}
+                      >
+                        No template
+                      </button>
+                      {outreachTemplateOptions.length === 0 ? (
+                        <p className="px-3 py-6 text-center text-sm text-gray-500">
+                          No templates match these filters.
+                        </p>
+                      ) : outreachTemplateOptions.map((members) => {
+                        const seed = members[0];
+                        const family = sortOutreachTemplates(
+                          outreachTemplateFamilyKey(seed)
+                            ? templates.filter((row) => outreachTemplateFamilyKey(row) === outreachTemplateFamilyKey(seed))
+                            : members,
+                        );
+                        const familyIds = outreachTemplateFamilyIds(templates, seed);
+                        const isSelected = familyIds.length > 0
+                          && familyIds.every((id) => selectedOutreachIds.includes(id));
+                        const preview = family.find((row) => templateLanguageCode(row.language) === 'en')
+                          || family.find((row) => templateLanguageCode(row.language) === outreachTemplateLanguage)
+                          || seed;
+                        return (
+                          <button
+                            key={familyIds.join('-') || seed.id}
+                            type="button"
+                            className={`w-full rounded-2xl bg-white p-3.5 text-left transition-shadow ${
+                              isSelected ? 'shadow-md' : 'shadow-none hover:shadow-sm'
+                            }`}
+                            onClick={() => {
+                              setConfig(applyOutreachTemplates(config, familyIds));
+                              setOutreachTemplateMenuOpen(false);
+                              setOutreachTemplateSearch('');
+                            }}
+                          >
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {family.map((row) => (
+                                <span
+                                  key={row.id}
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 text-gray-600"
+                                >
+                                  {templateLanguageLabel(row.language)}
+                                </span>
+                              ))}
+                            </div>
+                            <div className="mt-2 font-semibold text-gray-900 text-sm">
+                              {preview.title || preview.name360 || 'Untitled'}
+                            </div>
+                            {preview.content?.trim() ? (
+                              <div className="mt-1 text-sm text-gray-500 line-clamp-3 whitespace-pre-wrap">
+                                {preview.content}
+                              </div>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </section>
 
@@ -929,6 +1285,105 @@ const WhatsAppIntakeManager: React.FC = () => {
               </div>
             ) : (
               <p className="text-sm text-gray-500">Select a service to edit its intake notes.</p>
+            )}
+          </div>
+        </section>
+      )}
+
+      {activeTab === 'sources' && (
+        <section className="card bg-base-100 shadow-sm border border-base-200">
+          <div className="card-body gap-4">
+            <div>
+              <h3 className="font-semibold">Lead sources</h3>
+              <p className="text-sm text-gray-500">
+                Choose a CRM source, then add remarks and differences the intake assistant should use for leads from that landing source.
+              </p>
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="form-control relative md:col-span-2">
+                <span className="label-text mb-1">Source</span>
+                <input
+                  className="input input-bordered"
+                  placeholder="Search source"
+                  value={sourceMenuOpen ? sourceSearch : selectedSourceLabel}
+                  onFocus={() => {
+                    setSourceMenuOpen(true);
+                    setSourceSearch('');
+                  }}
+                  onChange={(e) => {
+                    setSourceSearch(e.target.value);
+                    setSourceMenuOpen(true);
+                  }}
+                  onBlur={() => {
+                    window.setTimeout(() => setSourceMenuOpen(false), 120);
+                  }}
+                />
+                {sourceMenuOpen && (
+                  <div className="absolute z-20 top-full mt-1 max-h-56 w-full overflow-auto rounded-xl border border-base-300 bg-base-100 shadow-lg">
+                    {sourceOptions.length === 0 ? (
+                      <p className="px-3 py-2 text-sm text-gray-500">No matching sources</p>
+                    ) : sourceOptions.map((source) => (
+                      <button
+                        key={source.id}
+                        type="button"
+                        className={`block w-full px-3 py-2 text-left text-sm hover:bg-base-200 ${
+                          Number(source.id) === Number(selectedSourceId) ? 'bg-base-200 font-medium' : ''
+                        }`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setSelectedSourceId(Number(source.id));
+                          setSourceSearch('');
+                          setSourceMenuOpen(false);
+                        }}
+                      >
+                        {source.name}{source.code != null ? ` · ${source.code}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </label>
+            </div>
+            {selectedSource ? (
+              <div className="space-y-4">
+                <div className="text-sm font-medium">
+                  {selectedSource.name}
+                  {selectedSource.code != null ? <span className="ml-2 text-gray-500">code {selectedSource.code}</span> : null}
+                </div>
+                <label className="form-control">
+                  <span className="label-text mb-1">Remarks</span>
+                  <textarea
+                    className="textarea textarea-bordered w-full min-h-[10rem]"
+                    value={selectedSourceDraft.remarks}
+                    placeholder="What the assistant should keep in mind for leads from this source"
+                    onChange={(e) => setSourceDrafts((prev) => ({
+                      ...prev,
+                      [Number(selectedSource.id)]: {
+                        remarks: e.target.value,
+                        differences: prev[Number(selectedSource.id)]?.differences || '',
+                      },
+                    }))}
+                    onBlur={(e) => void saveSource(Number(selectedSource.id), { remarks: e.target.value })}
+                  />
+                </label>
+                <label className="form-control">
+                  <span className="label-text mb-1">Differences</span>
+                  <textarea
+                    className="textarea textarea-bordered w-full min-h-[10rem]"
+                    value={selectedSourceDraft.differences}
+                    placeholder="How this landing source differs from others: typical request, audience, language, or details already known"
+                    onChange={(e) => setSourceDrafts((prev) => ({
+                      ...prev,
+                      [Number(selectedSource.id)]: {
+                        remarks: prev[Number(selectedSource.id)]?.remarks || '',
+                        differences: e.target.value,
+                      },
+                    }))}
+                    onBlur={(e) => void saveSource(Number(selectedSource.id), { differences: e.target.value })}
+                  />
+                </label>
+              </div>
+            ) : (
+              <p className="text-sm text-gray-500">Select a source to edit its intake notes.</p>
             )}
           </div>
         </section>
